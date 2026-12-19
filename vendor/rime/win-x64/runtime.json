@@ -1,0 +1,501 @@
+{
+    "schema":  1,
+    "platform":  "win-x64",
+    "name":  "Rime shared runtime (librime 1.17.0 bundled by Weasel 0.17.4)",
+    "upstream":  "https://github.com/rime/weasel",
+    "provenance":  "Copied unmodified from Weasel 0.17.4 installed at C:\\Program Files\\Rime\\weasel-0.17.4 for offline reproducible release builds",
+    "rime_dll_sha256":  "86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b",
+    "file_count":  98,
+    "files":  [
+                  {
+                      "path":  "rime.dll",
+                      "bytes":  3739136,
+                      "sha256":  "86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b"
+                  },
+                  {
+                      "path":  "WEASEL-LICENSE.txt",
+                      "bytes":  35821,
+                      "sha256":  "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b"
+                  },
+                  {
+                      "path":  "data/bopomofo.schema.yaml",
+                      "bytes":  6422,
+                      "sha256":  "c650b046d80fd04777a78347f207e261be52c7ff41edab005ae55702ad7fc3fc"
+                  },
+                  {
+                      "path":  "data/bopomofo_express.schema.yaml",
+                      "bytes":  822,
+                      "sha256":  "aa4af76992a92422d359fa235ee2469ab922e0b91ab385fc2c1fa0a413f51295"
+                  },
+                  {
+                      "path":  "data/bopomofo_tw.schema.yaml",
+                      "bytes":  895,
+                      "sha256":  "fc1eb4bd5ac40a3b2cce72d665f28a5105e70b47ef8d5f9aa8e474ecd3f8bf52"
+                  },
+                  {
+                      "path":  "data/cangjie5.base.dict.yaml",
+                      "bytes":  243180,
+                      "sha256":  "8ec10bb681e6d3f2b3d33445d65b40a7c0e7ce2d63861a588238d1df91579d96"
+                  },
+                  {
+                      "path":  "data/cangjie5.dict.yaml",
+                      "bytes":  1030,
+                      "sha256":  "105d6f5ba6a21c9a2d8ce29c503f6f12a1c314ae4c723f1238b7493625995404"
+                  },
+                  {
+                      "path":  "data/cangjie5.extended.dict.yaml",
+                      "bytes":  619849,
+                      "sha256":  "acff5edefd03aeae4755c168467fbd963090ec046e7ad0a745583d29b9e24fd0"
+                  },
+                  {
+                      "path":  "data/cangjie5.schema.yaml",
+                      "bytes":  2560,
+                      "sha256":  "eb9397f2c6fb8b0d73e5d67d8a68821a9eefad41d2b30fa080e5fa320d314695"
+                  },
+                  {
+                      "path":  "data/cangjie5.stem.dict.yaml",
+                      "bytes":  14281,
+                      "sha256":  "21e49d45116ecd3863b1e9aa50eeb77715ee3a0143bcb45a4b44ccf9989c2458"
+                  },
+                  {
+                      "path":  "data/cangjie5_char.dict.yaml",
+                      "bytes":  250,
+                      "sha256":  "861b2e4b1ecc96ce1f84d68e353b8dfeb17ea0923de6203e3446f407f3962caa"
+                  },
+                  {
+                      "path":  "data/cangjie5_express.schema.yaml",
+                      "bytes":  2659,
+                      "sha256":  "7e75c9f0314107de77b17535e4357f5605a0f0d55e0fd797ad7c8df37dae0e31"
+                  },
+                  {
+                      "path":  "data/default.yaml",
+                      "bytes":  1667,
+                      "sha256":  "7af98a181046a9f06dad71bb8dd76af270a7d556f94e0cd564cae3c2e5b9f1ce"
+                  },
+                  {
+                      "path":  "data/detenele.schema.yaml",
+                      "bytes":  6975,
+                      "sha256":  "d715a5930e4d3e2f85a39abe0717698fc7ff0090effa1de69345ae174d549169"
+                  },
+                  {
+                      "path":  "data/essay.txt",
+                      "bytes":  6330007,
+                      "sha256":  "d009268ce49a492118f04f20030924ba094a7fe9bd1ddee5f53861e86b265282"
+                  },
+                  {
+                      "path":  "data/key_bindings.yaml",
+                      "bytes":  3193,
+                      "sha256":  "e4a1141fe078627e7c4887f81417be2b753b73701410e9a734266d09034a329a"
+                  },
+                  {
+                      "path":  "data/luna_pinyin.dict.yaml",
+                      "bytes":  960667,
+                      "sha256":  "409038f67ca9b39ba067649ba374a97c8e37aed6a694d2ff2be8c071d608cfc4"
+                  },
+                  {
+                      "path":  "data/luna_pinyin.schema.yaml",
+                      "bytes":  2949,
+                      "sha256":  "231942019a396c5999c27b511559df129de4bedc6a275d2563cf017735485a90"
+                  },
+                  {
+                      "path":  "data/luna_pinyin_fluency.schema.yaml",
+                      "bytes":  556,
+                      "sha256":  "c6f05530bd516d3623959146e0469fc44f0a630f4122828a6d01de2ea3804b48"
+                  },
+                  {
+                      "path":  "data/luna_pinyin_simp.schema.yaml",
+                      "bytes":  441,
+                      "sha256":  "17e9cf74d76d9b079a6a71dc8462aed69a12ffabe79fbd3820f471c1c8e7aec2"
+                  },
+                  {
+                      "path":  "data/luna_pinyin_tw.schema.yaml",
+                      "bytes":  444,
+                      "sha256":  "3eb10d825560dbf65a71283c530958951ab54ab6c7bd91881064534ab6404e88"
+                  },
+                  {
+                      "path":  "data/luna_quanpin.schema.yaml",
+                      "bytes":  420,
+                      "sha256":  "7f48d43a55791a848e0d95f3a43326b9a7f13fee9d7934e0bf7b1354b3a096ca"
+                  },
+                  {
+                      "path":  "data/pinyin.yaml",
+                      "bytes":  5040,
+                      "sha256":  "5474f43c5d70061f96e2070a9751091b45fa7196a6f329944762141ba819821b"
+                  },
+                  {
+                      "path":  "data/punctuation.yaml",
+                      "bytes":  2212,
+                      "sha256":  "c9e5147fda24d1a13085075df5a2e73deecb643069be3751c6d4d793ceb2de5b"
+                  },
+                  {
+                      "path":  "data/stroke.dict.yaml",
+                      "bytes":  3566752,
+                      "sha256":  "d9bf5d103a4c2c3aadf445dc09250e2ef62f9ab799c0624126899a495e8ab38e"
+                  },
+                  {
+                      "path":  "data/stroke.schema.yaml",
+                      "bytes":  3170,
+                      "sha256":  "fdb325b6a92110a2db299ff80258db570e88c98bc072fcad53fcd569403ad6d2"
+                  },
+                  {
+                      "path":  "data/symbols.yaml",
+                      "bytes":  28792,
+                      "sha256":  "1a51b57c5061214daaec0ec3ec27caf4f65e09c6b7a9c6a7a19d0d538802de68"
+                  },
+                  {
+                      "path":  "data/terra_pinyin.dict.yaml",
+                      "bytes":  1898844,
+                      "sha256":  "10344f575297e6479af619e397d87977d9fdb5a78673fa9331c071aabf0461cf"
+                  },
+                  {
+                      "path":  "data/terra_pinyin.schema.yaml",
+                      "bytes":  5281,
+                      "sha256":  "86079bc74f4ba9504684d83bc25cf13264fb7e16f031b6a898c715bbe3eb0f87"
+                  },
+                  {
+                      "path":  "data/terra_pinyin_12345.schema.yaml",
+                      "bytes":  1323,
+                      "sha256":  "8b7b42687e693b584b9a8e253c6523a8d23082b285c53193840cee9dd03d1c59"
+                  },
+                  {
+                      "path":  "data/weasel.yaml",
+                      "bytes":  18051,
+                      "sha256":  "1b66cded8397f9566006d741c67b05022a3de6b822708521da7cdf82d1de229d"
+                  },
+                  {
+                      "path":  "data/zhuyin.yaml",
+                      "bytes":  1178,
+                      "sha256":  "1a0ba890292c19413a2ad7fbb847330e246c99425721112f40dfdd07c28756c1"
+                  },
+                  {
+                      "path":  "data/opencc/hk2s.json",
+                      "bytes":  677,
+                      "sha256":  "2e796ccc70df15aaa6f6a52098ade1dbb0143ba0ad7d07a8f11a2cceef8ee77e"
+                  },
+                  {
+                      "path":  "data/opencc/hk2t.json",
+                      "bytes":  473,
+                      "sha256":  "c3ff1dcc28474e7a7da6b6c398db91bad6e2e43600b20f8459f7e583c341db65"
+                  },
+                  {
+                      "path":  "data/opencc/HKVariants.ocd2",
+                      "bytes":  4893,
+                      "sha256":  "62750cb79eef18a407030b05bd4abe0e102bec2254d04b2d2310792f44519321"
+                  },
+                  {
+                      "path":  "data/opencc/HKVariantsRev.ocd2",
+                      "bytes":  4923,
+                      "sha256":  "87d4483565860dc96ea5af26f0716864966c4600cc03d5dde73b9487d826021a"
+                  },
+                  {
+                      "path":  "data/opencc/HKVariantsRevPhrases.ocd2",
+                      "bytes":  7030,
+                      "sha256":  "0fd9bc1f9e9250224b0737e320a850fc630f37b7c475a1dcb1081416ade13efa"
+                  },
+                  {
+                      "path":  "data/opencc/jp2t.json",
+                      "bytes":  565,
+                      "sha256":  "f2b06bd405c02548354924363ba19f01d72de589af9f7619728df6cfa9458bc7"
+                  },
+                  {
+                      "path":  "data/opencc/JPShinjitaiCharacters.ocd2",
+                      "bytes":  4263,
+                      "sha256":  "970d1ff54460ed4ef3c0e7dab7cd176c917ded0aaeef4299e77de32d94995914"
+                  },
+                  {
+                      "path":  "data/opencc/JPShinjitaiPhrases.ocd2",
+                      "bytes":  7462,
+                      "sha256":  "e3d06b628271327797fa57528a7eef8830f4a1f153e1c5a588f89d77831f7259"
+                  },
+                  {
+                      "path":  "data/opencc/JPVariants.ocd2",
+                      "bytes":  8015,
+                      "sha256":  "384c073d6a53bbeed6016c5a5d54cc4ab209163288b0a61b0276e4f0797f7462"
+                  },
+                  {
+                      "path":  "data/opencc/JPVariantsRev.ocd2",
+                      "bytes":  8015,
+                      "sha256":  "ca3f4ec8ff7178c8314d30c18d9f0eacf9b531337ab2545df8e277fae3fe234c"
+                  },
+                  {
+                      "path":  "data/opencc/s2hk.json",
+                      "bytes":  534,
+                      "sha256":  "b947bde9306e0c9dc6515d4a337db05e6cc632655658744326c209662475a4c7"
+                  },
+                  {
+                      "path":  "data/opencc/s2t.json",
+                      "bytes":  428,
+                      "sha256":  "919c0a6fde65555879b249588ab8c785c5e4b85704be8863361776bd48094a25"
+                  },
+                  {
+                      "path":  "data/opencc/s2tw.json",
+                      "bytes":  532,
+                      "sha256":  "32612b976c67f78bfffa3223995e59a7a6956d42624ee4d8c63216c6bcd006c6"
+                  },
+                  {
+                      "path":  "data/opencc/s2twp.json",
+                      "bytes":  631,
+                      "sha256":  "d6ef232badf4a31c8cfac2db2c46383e7c57b9fb452ff3c98066199482a582e9"
+                  },
+                  {
+                      "path":  "data/opencc/STCharacters.ocd2",
+                      "bytes":  45310,
+                      "sha256":  "1ec2298310ca5a9151a554ea57bd86a6296ce917e4cdd1dd0884f789c477641b"
+                  },
+                  {
+                      "path":  "data/opencc/STPhrases.ocd2",
+                      "bytes":  925717,
+                      "sha256":  "74399d1754ba9d174e8ad7047b2714ec95253d213e74a7a71f890c00d90c0e2d"
+                  },
+                  {
+                      "path":  "data/opencc/t2hk.json",
+                      "bytes":  320,
+                      "sha256":  "bb27109c2ed7b4034150d00238ea07efe9d2421ac77f1fadd938b19f8c1c6a5b"
+                  },
+                  {
+                      "path":  "data/opencc/t2jp.json",
+                      "bytes":  334,
+                      "sha256":  "535a27c482bffbd900009588ba9b0d7687d66843ed4075b76a89dfe542234285"
+                  },
+                  {
+                      "path":  "data/opencc/t2s.json",
+                      "bytes":  428,
+                      "sha256":  "ebe32a6766bfbaea1869f82368f54a8fc6c977a235e8a896b618714872b5df09"
+                  },
+                  {
+                      "path":  "data/opencc/t2tw.json",
+                      "bytes":  318,
+                      "sha256":  "d3e1b549cba6423f88528dfde1a9597fd53cb3496fe38c12092fd2a4d06bd387"
+                  },
+                  {
+                      "path":  "data/opencc/TSCharacters.ocd2",
+                      "bytes":  46126,
+                      "sha256":  "85291e0173e972bbca58c848fb90b3bb41c79674cb61a75645e01bd884ad5927"
+                  },
+                  {
+                      "path":  "data/opencc/TSPhrases.ocd2",
+                      "bytes":  9782,
+                      "sha256":  "eea69e525e01b8475a1b1ad45f78f25e5aa78986305f185ef6f85e11f5325387"
+                  },
+                  {
+                      "path":  "data/opencc/tw2s.json",
+                      "bytes":  675,
+                      "sha256":  "f6760923bfd681627a3c26b01f64c70de922ad57cf77d8494a46a9a287dfdef2"
+                  },
+                  {
+                      "path":  "data/opencc/tw2sp.json",
+                      "bytes":  764,
+                      "sha256":  "7ed48c20581a6414946498e069b6d08d02e550e377f19017ef6793f7550bdefd"
+                  },
+                  {
+                      "path":  "data/opencc/tw2t.json",
+                      "bytes":  471,
+                      "sha256":  "2c3314a996c875be2af3f4967d44c03ee4c4e9c6fc10dfb0bb8ba9a4c40e5687"
+                  },
+                  {
+                      "path":  "data/opencc/TWPhrases.ocd2",
+                      "bytes":  15682,
+                      "sha256":  "5053d76b38b3ed0758411f7a062f698217bdb24d3fe92ebda371071cbe615f62"
+                  },
+                  {
+                      "path":  "data/opencc/TWPhrasesRev.ocd2",
+                      "bytes":  15694,
+                      "sha256":  "01c81982f2871361ce11b8cca4f9a3539f1b6e1f28de254dedef6352a0b5c26d"
+                  },
+                  {
+                      "path":  "data/opencc/TWVariants.ocd2",
+                      "bytes":  4595,
+                      "sha256":  "390f07a1867ad56aa60a7af23b6e4b3acc96ea48d893c06ede3dffb1c576c2bc"
+                  },
+                  {
+                      "path":  "data/opencc/TWVariantsRev.ocd2",
+                      "bytes":  4627,
+                      "sha256":  "663471398c79400db4485df5e92b709ac174c5e393f4fe0e3d5b02034024d609"
+                  },
+                  {
+                      "path":  "data/opencc/TWVariantsRevPhrases.ocd2",
+                      "bytes":  5333,
+                      "sha256":  "ea51dde3e45fdaf9349473ae19b3567fe5da59b01aeff2f4e9eae50c9baf2c24"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_android.png",
+                      "bytes":  1983,
+                      "sha256":  "db16e562064b696f0e82975bec43ba603f0de6672ccb092b38337e611cc583a9"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_aqua.png",
+                      "bytes":  3842,
+                      "sha256":  "882eb10dc5a3baebdfc3a3088e8007c0edfa599943f74191ca714f2f88f1536c"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_azure.png",
+                      "bytes":  3853,
+                      "sha256":  "71f2ddf89474671532d05ee8692dac96c3a06c601956b3001470f8e6337465cf"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_brasil.png",
+                      "bytes":  2151,
+                      "sha256":  "5937e7658818010b0dc5c3c06eec82354f6dab507e1c2bd9c4b980c8312152d8"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_brisk.png",
+                      "bytes":  1877,
+                      "sha256":  "3485739327dc773f7c902e8bb51abfc73dfa8a6fd0035176ff79ef011123a7f5"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_cool_breeze.png",
+                      "bytes":  2141,
+                      "sha256":  "4a8ccc9ecbf5f5e1a8ebd5b33f91eb2e45c4741345583ed65cb1fb8939aacbc7"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_dark_temple.png",
+                      "bytes":  3818,
+                      "sha256":  "a06bb3b0c5d785b9264c036aeca304e4ad19a1f960aedb414ac9295a9d5b8c90"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_doraemon.png",
+                      "bytes":  2022,
+                      "sha256":  "98cf637d77769b4ae1a814218a1174921f8b70e641a51c3a7489250d90aec2af"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_dota_2.png",
+                      "bytes":  2081,
+                      "sha256":  "ad8829c144715a99059a4a67307075bbdd1d5187dcc1b99473a0534fd8db5040"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_espagna.png",
+                      "bytes":  2151,
+                      "sha256":  "971f5c5bf10610e884d6bc0393df68339bf662c1a3e5c8325becc764435fb749"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_flypy.png",
+                      "bytes":  2394,
+                      "sha256":  "6e61b661114bcafea2e8c3a6e48444a197d238107bb4e777a10f3c3ca333b9e6"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_gholabok.png",
+                      "bytes":  2153,
+                      "sha256":  "3b0946e773e30c44f5a57f9109b8d4c09f7ba74cab0e63f89cd98def85b619e2"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_google.png",
+                      "bytes":  4141,
+                      "sha256":  "a77009a0354d407f774fa649ed201dccae5dcb4ee1f13de30306345f44f18273"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_google_plus.png",
+                      "bytes":  2079,
+                      "sha256":  "ef5577ec5f95b4e202b0979b19d57aa89fe4c47e79b10f0e1ffaf57a4eca3fdf"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_ink.png",
+                      "bytes":  4019,
+                      "sha256":  "eff887f3ad5021aa5e585b213535e9879d64ff36e7a0536c8f193a17ffac8a54"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_kuma_shuzboz.png",
+                      "bytes":  2071,
+                      "sha256":  "daef0bcd133367733a2fc2aca98f45da7e3e0fe749e7ea253c44170de38edfb2"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_kuon.png",
+                      "bytes":  1985,
+                      "sha256":  "e666900c8f3e786f07a9a71a7542415261d24c33256b405f8e486ffa37205d8b"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_lost_temple.png",
+                      "bytes":  3820,
+                      "sha256":  "6124d48eeae16c64d61cbdaa41f9510b76350926b985877dd7267519020f58df"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_luna.png",
+                      "bytes":  3981,
+                      "sha256":  "23ed81c8572cb14493cdc3b58d92d96e799cf896410413b7927c7926b743976a"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_macau.png",
+                      "bytes":  2100,
+                      "sha256":  "30dc6d96c1457f81e8e766c9f816ef85895c85493e3db1570a45d977ba141831"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_metroblue.png",
+                      "bytes":  2428,
+                      "sha256":  "1b8c561444a0f2b45b2b5bf70fb3dafee6cc8b47a924440cd6d5acac34ebb135"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_modern_warfare.png",
+                      "bytes":  2069,
+                      "sha256":  "0065d038d288cff7be8006e59c8f8fe8c4aa620faf4b5392c791d77c8672e128"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_nba.png",
+                      "bytes":  2057,
+                      "sha256":  "8ce703a99e21607eedbefec98e9d7331900c6c527d46b541fb9f55ddd2ead68a"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_ps4.png",
+                      "bytes":  2117,
+                      "sha256":  "e6102c8946e6968aba62873565f1d4c4da7432da322148cc8abb9079f59b4ba7"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_psionics.png",
+                      "bytes":  2622,
+                      "sha256":  "c212a3aa37b6924d50441840c70c75230569eb583d0f50977a343cae8ee51e0d"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_skype.png",
+                      "bytes":  1909,
+                      "sha256":  "d5e1ad807d1a031b589650de5461682801f98d23e679b4b10502e9b3c183ab41"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_smurfs.png",
+                      "bytes":  1998,
+                      "sha256":  "8a894743184edc56e611cf6bbb401b3e3749d423b9ef9f7ff2a31fc0f3a3d895"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_solarized_rock.png",
+                      "bytes":  4354,
+                      "sha256":  "e2e10a889a6db430fd6ed31f5fdd0d6d3cbc97d169051762fa867c738c44292c"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_so_young.png",
+                      "bytes":  2082,
+                      "sha256":  "efdd6e92da8e9c26b253680425b10c911b15515e4514c7e6f19a38d3ed2f3668"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_starcraft.png",
+                      "bytes":  2021,
+                      "sha256":  "504ba86aa47ebf32901f352ee82acf15519665ec73552d89457ca1b60a71aa20"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_starcraft_ii.png",
+                      "bytes":  2058,
+                      "sha256":  "232781e0dfbf41de6835ae7740df6eae35cc09fe789b772e9518c547e65e5b4f"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_steam.png",
+                      "bytes":  2034,
+                      "sha256":  "1cf791552d2374f3442b9c6d654a9ab83e171655d4c038f384e9e13afbe9e387"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_tintin.png",
+                      "bytes":  2044,
+                      "sha256":  "a7893236664464f2cb74c9fce7b633cc558e346e396291e80aece7ba9cd7295e"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_wii.png",
+                      "bytes":  2016,
+                      "sha256":  "1c87d81a4b9b4367dfe08d34657578a18862da230fbef0b1f898b74ad5edeb55"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_xbox_silver.png",
+                      "bytes":  2259,
+                      "sha256":  "fa94d5bd8cd0888d993df637ba3c07ab68120417ba90a715cba9319588477399"
+                  },
+                  {
+                      "path":  "data/preview/color_scheme_youtube.png",
+                      "bytes":  2113,
+                      "sha256":  "e2192298e645b3b1fa3924cb551ec3a628fdea2af1e26219c9bbbecfe49dac51"
+                  }
+              ]
+}

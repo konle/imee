@@ -54,4 +54,4 @@ Weasel 等成熟前端把常驻职责放在独立服务器进程：宿主内只�
 
 ## Rime 运行时分发
 
-当前开发机从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据；发布脚本复制到包中，所以最终安装包不要求用户另装鼠须管。但这仍是开发机副本，不是可复现供应链。正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` commit，在构建流水线按平台编译/校验并随包附带许可证；应用优先加载自身运行库，手动指定的路径仅作开发覆盖。Android 与 Windows 的二进制不同、同一核心源码与方案语义。
+开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。

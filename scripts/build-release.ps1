@@ -11,6 +11,13 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 
+$vendoredRuntime = Join-Path $root "vendor\rime\win-x64"
+if (-not $RimeRuntimeDir -and (Test-Path -LiteralPath (Join-Path $vendoredRuntime "rime.dll"))) {
+    # Release builds use the checked-in, hash-pinned runtime and need neither
+    # Weasel nor any other Rime installation on the build machine.
+    $RimeRuntimeDir = $vendoredRuntime
+    Write-Host "Using vendored Rime runtime: $vendoredRuntime"
+}
 if (-not $RimeRuntimeDir) {
     $base = Join-Path $env:ProgramFiles "Rime"
     $candidate = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |

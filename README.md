@@ -258,7 +258,7 @@ imee-cli unregister-tsf                    # 移除 Imee 的 TSF 注册
 
 ## 从源码构建
 
-环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。GUI 使用 `eframe/egui`，运行时读取系统自带的微软雅黑字体，无网络依赖。需要本机已安装 Weasel/librime 运行时（或手动提供 `rime.dll` 与 `data/`），见下方说明。
+环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。GUI 使用 `eframe/egui`，运行时读取系统自带的微软雅黑字体，无网络依赖。运行库已随仓库固定在 `vendor\rime\win-x64`，构建发布包不需要本机安装 Weasel/Rime。
 
 ### 一条命令从源码生成 Setup EXE
 
@@ -278,7 +278,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
 2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
-3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并从本机已安装的 Weasel 目录复制 librime 的 `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
+3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
 4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.3-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
@@ -289,7 +289,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。
 
-**运行时来源说明（重要）**：这个仓库包含 Imee 的全部 Rust/C#/安装器源码和打包脚本，但 **librime/Weasel 是第三方运行时，不从本仓库源码重编译**。默认脚本在 `C:\Program Files\Rime\` 下寻找最新含 `rime.dll` 的 Weasel 目录；本机自动找到 `weasel-0.17.4`，其中 `rime.dll`（librime 1.17.0）、`data/` 与 `LICENSE.txt` 被原样打包并内嵌到 Setup EXE。换机器时可以先安装 Weasel，或者传入运行时目录：
+**运行时来源说明（重要）**：这个仓库包含 Imee 的全部 Rust/C#/安装器源码、打包脚本，以及 **vendored 的 Weasel 0.17.4 运行时**：`vendor\rime\win-x64\rime.dll`（librime 1.17.0）、共享 `data/` 与许可文本均原样固定，`runtime.json` 记录上游、来源、文件数及每个文件的 SHA-256。默认发布构建直接使用该目录，不探测或依赖本机的 Weasel 安装，也不联网下载运行时。它仍是第三方预编译运行时，不从本仓库源码重编 librime；覆盖目录前可用 `runtime.json` 校验。若要显式测试另一份本地运行时，可传：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -RimeRuntimeDir "D:\Tools\weasel-0.17.4"
