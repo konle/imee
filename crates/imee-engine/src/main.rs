@@ -35,6 +35,9 @@ struct EngineState {
 struct Shared {
     paths: AppPaths,
     state: EngineState,
+    /// Live Rime session ids, including TSF hosts, tray and settings previews.
+    /// The engine is the authority for publishing a switch change to all of them.
+    sessions: Mutex<Vec<usize>>,
     stop: AtomicBool,
     started: std::time::Instant,
 }
@@ -69,6 +72,9 @@ impl Drop for SessionGuard {
     fn drop(&mut self) {
         let engine = self.shared.state.engine.lock().unwrap();
         engine.destroy_session(self.id);
+        if let Ok(mut sessions) = self.shared.sessions.lock() {
+            sessions.retain(|id| *id != self.id);
+        }
         log(
             &self.shared.paths,
             &format!("session {:#x} closed", self.id),
@@ -136,12 +142,45 @@ fn remember_switch(shared: &Shared, schema: &str, switch_id: &str, state: usize)
 /// Compare the option vectors of one Rime operation. Only a difference caused
 /// by that operation is written, so Rime's automatic `reset:` values never
 /// overwrite an explicit choice made earlier by the user.
-fn remember_changes(shared: &Shared, schema: &str, before: &[OptionState], after: &[OptionState]) {
+fn remember_changes(
+    shared: &Shared,
+    schema: &str,
+    before: &[OptionState],
+    after: &[OptionState],
+) -> bool {
+    let mut changed = false;
     for a in after {
         if let Some(b) = before.iter().find(|b| b.id() == a.id()) {
             if b.active != a.active {
                 remember_switch(shared, schema, &a.id(), a.active);
+                changed = true;
             }
+        }
+    }
+    changed
+}
+
+/// Push saved options to every other live session of the same schema. This
+/// makes a tray/settings/context-menu change visible immediately in the TSF
+/// session being used for typing, without waiting for deactivation.
+fn publish_options(shared: &Shared, engine: &RimeEngine, origin: usize, schema: &str) {
+    let ids: Vec<usize> = shared
+        .sessions
+        .lock()
+        .map(|s| s.iter().copied().filter(|id| *id != origin).collect())
+        .unwrap_or_default();
+    for id in ids {
+        if !engine.find_session(id) {
+            continue;
+        }
+        if engine.snapshot(id).status.schema_id != schema {
+            continue;
+        }
+        if let Err(e) = restore_fixed_options(shared, engine, id) {
+            log(
+                &shared.paths,
+                &format!("publish {schema} to session {id:#x} failed: {e}"),
+            );
         }
     }
 }
@@ -297,6 +336,9 @@ fn dispatch(
                 shared: Arc::clone(shared),
                 id,
             });
+            if let Ok(mut sessions) = shared.sessions.lock() {
+                sessions.push(id);
+            }
             log(
                 &shared.paths,
                 &format!("session {id:#x} created ({})", shared.paths.home.display()),
@@ -312,7 +354,9 @@ fn dispatch(
             let before = engine.snapshot_with_switches(sid, switches);
             let mut outcome = engine.process_key_with_switches(sid, keycode, mask, switches);
             if outcome.snapshot.status.schema_id == schema {
-                remember_changes(shared, &schema, &before.options, &outcome.snapshot.options);
+                if remember_changes(shared, &schema, &before.options, &outcome.snapshot.options) {
+                    publish_options(shared, &engine, sid, &schema);
+                }
             } else {
                 // Shift+Space/select next can switch schema inside Rime. Apply
                 // that schema's fixed choices instead of leaking flags over.
@@ -327,12 +371,15 @@ fn dispatch(
             let switches = shared.state.catalog.switches(&initial.status.schema_id);
             let before = engine.snapshot_with_switches(sid, switches);
             let outcome = engine.select_candidate_on_page(sid, on_page, switches)?;
-            remember_changes(
+            let changed = remember_changes(
                 shared,
                 &initial.status.schema_id,
                 &before.options,
                 &outcome.snapshot.options,
             );
+            if changed {
+                publish_options(shared, &engine, sid, &initial.status.schema_id);
+            }
             Ok(Response::Key(outcome))
         }
         Request::CancelComposition => {
@@ -362,6 +409,7 @@ fn dispatch(
                 .to_vec();
             let before = engine.snapshot_with_switches(sid, &switches);
             let schema = before.status.schema_id.clone();
+            let mut switches_changed = false;
             match action {
                 MenuAction::SelectSchema { id } => {
                     if shared.state.catalog.find(&id).is_none() {
@@ -388,6 +436,7 @@ fn dispatch(
                     let count = sw.labels().len().max(1);
                     let next = apply_switch(&engine, sid, &switches, index, Some(active + 1))?;
                     remember_switch(shared, &schema, &sw.id(), next);
+                    switches_changed = true;
                     log(
                         &shared.paths,
                         &format!(
@@ -402,11 +451,15 @@ fn dispatch(
                 MenuAction::SetSwitch { index, state } => {
                     let applied = apply_switch(&engine, sid, &switches, index, Some(state))?;
                     remember_switch(shared, &schema, &switches[index].id(), applied);
+                    switches_changed = true;
                     log(
                         &shared.paths,
                         &format!("set switch {} = {}", switches[index].id(), applied),
                     );
                 }
+            }
+            if switches_changed {
+                publish_options(shared, &engine, sid, &schema);
             }
             Ok(Response::Menu(build_menu(shared, &engine, sid)))
         }
@@ -418,12 +471,15 @@ fn dispatch(
             let before = engine.snapshot_with_switches(sid, switches);
             engine.set_option(sid, &name, value)?;
             let state = state_response(shared, &engine, sid);
-            remember_changes(
+            let changed = remember_changes(
                 shared,
                 &initial.status.schema_id,
                 &before.options,
                 &state.options,
             );
+            if changed {
+                publish_options(shared, &engine, sid, &initial.status.schema_id);
+            }
             Ok(Response::State(state))
         }
         Request::SelectSchema { id } => {
@@ -563,6 +619,7 @@ fn run() -> Result<()> {
             hotkey: settings.menu_hotkey.clone(),
             caption,
         },
+        sessions: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
         started: std::time::Instant::now(),
     });

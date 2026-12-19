@@ -149,3 +149,20 @@ pub fn stop_daemon(paths: &AppPaths, timeout: Duration) -> Result<bool> {
         std::thread::sleep(Duration::from_millis(80));
     }
 }
+
+/// Gracefully flush librime, start a fresh daemon, and report the new process.
+/// Callers keep their existing input sessions reconnecting on next use; no
+/// Windows sign-out or TSF reload is necessary for an engine-only update.
+pub fn restart_daemon(
+    paths: &AppPaths,
+    stop_timeout: Duration,
+    start_timeout: Duration,
+) -> Result<(Option<u32>, u32)> {
+    let old_pid = try_ping(paths).map(|(pid, _, _)| pid);
+    stop_daemon(paths, stop_timeout)?;
+    ensure_daemon(paths, start_timeout)?;
+    let new_pid = try_ping(paths)
+        .map(|(pid, _, _)| pid)
+        .ok_or_else(|| ImeeError::Ipc("引擎重启后未能确认新进程就绪。".into()))?;
+    Ok((old_pid, new_pid))
+}
