@@ -1,0 +1,18 @@
+[package]
+name = "imee-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Imee settings and Wanxiang activation studio"
+
+[[bin]]
+name = "imee"
+path = "src/main.rs"
+
+[dependencies]
+imee-core = { path = "../imee-core" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"

@@ -1,0 +1,15 @@
+[package]
+name = "imee-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line control and diagnostics for Imee"
+
+[[bin]]
+name = "imee-cli"
+path = "src/main.rs"
+
+[dependencies]
+imee-core = { path = "../imee-core" }
+serde.workspace = true
+serde_json.workspace = true

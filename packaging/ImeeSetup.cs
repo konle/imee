@@ -1,0 +1,1288 @@
+// Imee · 万象输入法 graphical installer.
+// Compiled by scripts/build-release.ps1 with the compressed payload embedded as
+// the managed resource "ImeePayload.zip". The production manifest requests
+// administrator approval so COM/TSF registration and Program Files writes work.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ImeeSetup
+{
+    internal static class Theme
+    {
+        public static readonly Color Paper = Color.FromArgb(247, 243, 236);
+        public static readonly Color PaperDeep = Color.FromArgb(241, 233, 222);
+        public static readonly Color Ink = Color.FromArgb(45, 39, 33);
+        public static readonly Color Muted = Color.FromArgb(125, 112, 98);
+        public static readonly Color Accent = Color.FromArgb(181, 84, 45);
+        public static readonly Color AccentDark = Color.FromArgb(145, 63, 32);
+        public static readonly Color AccentHover = Color.FromArgb(164, 72, 37);
+        public static readonly Color AccentPress = Color.FromArgb(131, 55, 28);
+        public static readonly Color Gold = Color.FromArgb(233, 180, 111);
+        public static readonly Color Pale = Color.FromArgb(250, 234, 220);
+        public static readonly Color Line = Color.FromArgb(225, 213, 197);
+        public static readonly Color White = Color.FromArgb(255, 253, 249);
+        public static readonly Color Success = Color.FromArgb(51, 126, 93);
+        public static readonly Color Danger = Color.FromArgb(174, 62, 51);
+        public static readonly Color LogBg = Color.FromArgb(250, 247, 241);
+    }
+
+    internal static class Drawing
+    {
+        public static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            float d = radius * 2f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            GraphicsPath p = new GraphicsPath();
+            if (d <= 0.1f) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    internal class RoundedPanel : Panel
+    {
+        public int Radius = 16;
+        public Color FillColor = Theme.White;
+        public Color BorderColor = Theme.Line;
+        public float BorderWidth = 1f;
+
+        public RoundedPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Theme.Paper;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+            using (GraphicsPath path = Drawing.RoundRect(r, Radius))
+            using (SolidBrush b = new SolidBrush(FillColor))
+            {
+                g.FillPath(b, path);
+                if (BorderWidth > 0f && BorderColor.A > 0)
+                {
+                    using (Pen pen = new Pen(BorderColor, BorderWidth)) g.DrawPath(pen, path);
+                }
+            }
+        }
+    }
+
+    internal class RoundedButton : Button
+    {
+        public int Radius = 12;
+        public Color FillColor = Theme.Accent;
+        public Color HoverColor = Theme.AccentHover;
+        public Color PressColor = Theme.AccentPress;
+        public Color BorderColor = Color.Transparent;
+        public bool Secondary = false;
+        private bool hover;
+        private bool down;
+
+        public RoundedButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.SupportsTransparentBackColor, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Theme.Paper;
+            ForeColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 10.2f, FontStyle.Bold);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+        }
+
+        public void MakeSecondary()
+        {
+            Secondary = true;
+            FillColor = Theme.White;
+            HoverColor = Color.FromArgb(253, 246, 238);
+            PressColor = Theme.PaperDeep;
+            BorderColor = Theme.Line;
+            ForeColor = Theme.Ink;
+        }
+
+        public void MakeAccent()
+        {
+            Secondary = false;
+            FillColor = Theme.Accent;
+            HoverColor = Theme.AccentHover;
+            PressColor = Theme.AccentPress;
+            BorderColor = Color.Transparent;
+            ForeColor = Color.White;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill = down ? PressColor : (hover ? HoverColor : FillColor);
+            if (!Enabled) fill = Secondary ? Color.FromArgb(244, 239, 232) : Color.FromArgb(202, 177, 161);
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+            using (GraphicsPath path = Drawing.RoundRect(r, Radius))
+            using (SolidBrush b = new SolidBrush(fill))
+            {
+                g.FillPath(b, path);
+                if (Secondary && BorderColor.A > 0)
+                {
+                    using (Pen pen = new Pen(BorderColor, 1f)) g.DrawPath(pen, path);
+                }
+            }
+            Color tc = Enabled ? ForeColor : (Secondary ? Theme.Muted : Color.FromArgb(255, 245, 236));
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, tc,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        }
+    }
+
+    internal class BadgePanel : RoundedPanel
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen p = new Pen(Theme.Accent, 4.4f))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                p.LineJoin = LineJoin.Round;
+                g.DrawLines(p, new PointF[] { new PointF(21f, 39f), new PointF(32f, 50f), new PointF(55f, 27f) });
+            }
+        }
+    }
+
+    internal class HeroPanel : Panel
+    {
+        public HeroPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Ink;
+            Dock = DockStyle.Top;
+            Height = 152;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (LinearGradientBrush bg = new LinearGradientBrush(new Rectangle(0, 0, Width + 1, Height + 1),
+                       Color.FromArgb(43, 36, 31), Color.FromArgb(68, 51, 41), LinearGradientMode.Horizontal))
+            {
+                g.FillRectangle(bg, ClientRectangle);
+            }
+            // Quiet decorative arcs on the right.
+            using (Pen ring = new Pen(Color.FromArgb(30, 233, 180, 111), 1.5f))
+            {
+                g.DrawEllipse(ring, Width - 250, -125, 330, 330);
+                g.DrawEllipse(ring, Width - 195, -70, 220, 220);
+            }
+            // Imee signature: five ascending/descending warm bars.
+            int[] heights = { 13, 22, 31, 21, 11 };
+            for (int i = 0; i < heights.Length; i++)
+            {
+                RectangleF bar = new RectangleF(48 + i * 9, 91 - heights[i], 5.2f, heights[i]);
+                using (GraphicsPath p = Drawing.RoundRect(bar, 2.4f))
+                using (SolidBrush b = new SolidBrush(i == 2 ? Theme.Gold : Theme.Accent))
+                {
+                    g.FillPath(b, p);
+                }
+            }
+            using (Font title = new Font("Microsoft YaHei UI", 27f, FontStyle.Bold))
+            using (Font sub = new Font("Microsoft YaHei UI", 10.6f))
+            using (Font badge = new Font("Segoe UI", 8.6f, FontStyle.Bold))
+            {
+                TextRenderer.DrawText(g, "Imee", title, new Rectangle(112, 36, 330, 54), Color.FromArgb(255, 249, 240),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "万象输入法  ·  安装向导", sub, new Rectangle(114, 91, 430, 28), Color.FromArgb(235, 218, 192),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                Rectangle pill = new Rectangle(Width - 264, 35, 220, 30);
+                using (GraphicsPath p = Drawing.RoundRect(pill, 15))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(36, 233, 180, 111)))
+                {
+                    g.FillPath(b, p);
+                }
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.1.2", badge, pill, Theme.Gold,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            }
+            using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
+                       Theme.Accent, Theme.Gold, LinearGradientMode.Horizontal))
+            {
+                g.FillRectangle(line, 0, Height - 3, Width, 3);
+            }
+        }
+    }
+
+    internal class ImeeProgress : Control
+    {
+        private int _value;
+        public int Value
+        {
+            get { return _value; }
+            set { int v = Math.Max(0, Math.Min(100, value)); if (v != _value) { _value = v; Invalidate(); } }
+        }
+
+        public ImeeProgress()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Paper;
+            Height = 12;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF track = new RectangleF(0, 0, Width, Height);
+            using (GraphicsPath path = Drawing.RoundRect(track, Height / 2f))
+            {
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(236, 226, 212))) g.FillPath(bg, path);
+                if (_value > 0)
+                {
+                    g.SetClip(path);
+                    float w = Math.Max(Height, Width * _value / 100f);
+                    using (LinearGradientBrush fill = new LinearGradientBrush(new RectangleF(0, 0, Math.Max(Width, 1), Height),
+                               Theme.Accent, Theme.Gold, LinearGradientMode.Horizontal))
+                    {
+                        g.FillRectangle(fill, 0, 0, w, Height);
+                    }
+                    g.ResetClip();
+                }
+            }
+        }
+    }
+
+    internal class InstallConfig
+    {
+        public string InstallDir;
+        public string WanxiangDir;
+        public bool Autostart;
+        public bool DesktopShortcut;
+    }
+
+    internal class InstallOutcome
+    {
+        public bool Success;
+        public string Error;
+        public string InstallDir;
+        public string WanxiangDir;
+        public bool Autostart;
+        public bool Registered;
+        public bool AddedToList;
+        public bool EngineStarted;
+        public bool Preview;
+    }
+
+    internal class CliResult
+    {
+        public int ExitCode;
+        public bool TimedOut;
+        public string StdOut;
+        public string StdErr;
+        public string All { get { return (StdOut + "\n" + StdErr).Trim(); } }
+    }
+
+    public class InstallerForm : Form
+    {
+        private const string PayloadResource = "ImeePayload.zip";
+        // Loaded TSF DLLs are image-locked in Explorer, QQ and other hosts and
+        // cannot be overwritten safely during an in-place upgrade. Each release
+        // installs its TSF under a fresh versioned filename and registers that
+        // path; running apps keep their old image until restarted.
+        private const string VersionedTsfName = "imee_tsf_0_1_2.dll";
+        private readonly bool isAdmin;
+        private readonly bool previewMode;
+        private readonly bool previewDone;
+        private Panel pageSelect, pageProgress, pageDone;
+        private TextBox txtInstall, txtWanxiang, txtLog;
+        private Label lblWanxiangHint, lblSelectError, lblProgressTitle, lblProgressSub, lblStage, lblPercent, lblDoneSummary, lblStatus1, lblStatus2, lblStatus3, lblDoneNote;
+        private ImeeProgress progress;
+        private RoundedButton btnInstall, btnExit, btnBack, btnRetry, btnLaunch, btnOpenDir, btnCloseDone;
+        private volatile bool working;
+        private InstallOutcome lastOutcome;
+
+        public InstallerForm(string[] args)
+        {
+            isAdmin = IsAdministrator();
+            previewMode = HasArg(args, "--preview-demo");
+            previewDone = HasArg(args, "--preview-done");
+#if DEV_PREVIEW
+            isAdmin = true;
+#else
+            // The production executable embeds a requireAdministrator manifest.
+            // Keep the explicit check for unusual host/token configurations.
+#endif
+            Text = "Imee 万象输入法 · 安装程序";
+            ClientSize = new Size(820, 700);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Theme.Paper;
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+            // The manifests intentionally use system DPI virtualization, like
+            // classic Win32 installers. Geometry and GDI text therefore scale
+            // together on 125%/150%/200% desktops instead of only fonts scaling.
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+            Icon = null;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            Controls.Add(new HeroPanel());
+            BuildSelectPage();
+            BuildProgressPage();
+            BuildDonePage();
+            ShowPage(pageSelect);
+            FormClosing += OnFormClosing;
+            Shown += delegate
+            {
+                if (previewDone)
+                {
+#if DEV_PREVIEW
+                    ShowOutcome(new InstallOutcome { Success = true, InstallDir = @"C:\Program Files\Imee", WanxiangDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Rime"), Autostart = true, Registered = true, AddedToList = true, EngineStarted = true, Preview = true });
+#endif
+                }
+            };
+        }
+
+        private static bool HasArg(string[] args, string flag)
+        {
+            foreach (string a in args) if (a == flag) return true;
+            return false;
+        }
+
+        private static bool IsAdministrator()
+        {
+            try
+            {
+                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                {
+                    WindowsPrincipal principal = new WindowsPrincipal(identity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Prefer the existing Imee directory so re-running Setup upgrades in place.</summary>
+        private static string DetectExistingInstallDir()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Classes\CLSID\{8E4B1F3A-2D76-4C9B-A7E1-5F0C3D8B6A21}\InprocServer32"))
+                {
+                    string dll = key == null ? null : key.GetValue("") as string;
+                    if (!String.IsNullOrEmpty(dll))
+                    {
+                        string dir = Path.GetDirectoryName(dll);
+                        if (!String.IsNullOrEmpty(dir) && Directory.Exists(dir) && File.Exists(Path.Combine(dir, "imee-cli.exe")))
+                            return dir.TrimEnd('\\');
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private Label MakeLabel(Control parent, string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.Font = new Font("Microsoft YaHei UI", size, style);
+            l.ForeColor = color;
+            l.BackColor = Color.Transparent;
+            l.AutoSize = false;
+            l.UseMnemonic = false;
+            l.Bounds = new Rectangle(x, y, w, h);
+            l.Margin = Padding.Empty;
+            parent.Controls.Add(l);
+            return l;
+        }
+
+        private RoundedButton MakeButton(Control parent, string text, int x, int y, int w, int h, bool primary)
+        {
+            RoundedButton b = new RoundedButton();
+            b.Text = text;
+            b.Bounds = new Rectangle(x, y, w, h);
+            if (!primary) b.MakeSecondary();
+            parent.Controls.Add(b);
+            return b;
+        }
+
+        private TextBox MakeTextBox(Control parent, int x, int y, int w, int h)
+        {
+            TextBox t = new TextBox();
+            t.BorderStyle = BorderStyle.FixedSingle;
+            t.Font = new Font("Microsoft YaHei UI", 10f);
+            t.ForeColor = Theme.Ink;
+            t.BackColor = Color.White;
+            t.Bounds = new Rectangle(x, y, w, h);
+            t.AutoSize = false;
+            parent.Controls.Add(t);
+            return t;
+        }
+
+        private void BuildSelectPage()
+        {
+            pageSelect = new Panel();
+            pageSelect.BackColor = Theme.Paper;
+            pageSelect.Bounds = new Rectangle(0, 152, 820, 548);
+            Controls.Add(pageSelect);
+
+            MakeLabel(pageSelect, "01  /  安装位置", 9.4f, FontStyle.Bold, Theme.Accent, 44, 18, 500, 23);
+            MakeLabel(pageSelect, "选择位置，然后交给 Imee。", 22f, FontStyle.Bold, Theme.Ink, 42, 40, 730, 46);
+            MakeLabel(pageSelect, "安装程序会复制所需组件，并由 librime 编译你的万象词库。源词库目录始终只读。", 10f, FontStyle.Regular, Theme.Muted, 44, 91, 732, 28);
+
+            RoundedPanel card1 = new RoundedPanel();
+            card1.Bounds = new Rectangle(44, 132, 732, 94);
+            card1.Radius = 15;
+            pageSelect.Controls.Add(card1);
+            MakeLabel(card1, "安装目录", 9.3f, FontStyle.Bold, Theme.Ink, 20, 11, 420, 23);
+            MakeLabel(card1, "程序与运行时，默认在 Program Files", 8.4f, FontStyle.Regular, Theme.Muted, 400, 12, 312, 22).TextAlign = ContentAlignment.TopRight;
+            txtInstall = MakeTextBox(card1, 20, 40, 578, 34);
+            string existingInstall = DetectExistingInstallDir();
+            txtInstall.Text = existingInstall ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Imee");
+            RoundedButton b1 = MakeButton(card1, "浏览…", 612, 39, 100, 36, false);
+            b1.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            b1.Radius = 10;
+            b1.Click += delegate { BrowseFolder(txtInstall, "选择 Imee 的安装目录", txtInstall.Text); };
+
+            RoundedPanel card2 = new RoundedPanel();
+            card2.Bounds = new Rectangle(44, 238, 732, 112);
+            card2.Radius = 15;
+            pageSelect.Controls.Add(card2);
+            MakeLabel(card2, "万象词库目录  ·  手动指定", 9.3f, FontStyle.Bold, Theme.Ink, 20, 11, 500, 23);
+            txtWanxiang = MakeTextBox(card2, 20, 40, 578, 34);
+            txtWanxiang.TextChanged += delegate { UpdateWanxiangHint(); if (lblSelectError != null) lblSelectError.Text = ""; };
+            RoundedButton b2 = MakeButton(card2, "浏览…", 612, 39, 100, 36, false);
+            b2.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            b2.Radius = 10;
+            b2.Click += delegate { BrowseFolder(txtWanxiang, "选择万象词库所在的 Rime 目录", txtWanxiang.Text); };
+            lblWanxiangHint = MakeLabel(card2, "", 8.5f, FontStyle.Regular, Theme.Muted, 20, 82, 692, 22);
+            string detected = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Rime");
+            if (IsWanxiangDirectory(detected)) txtWanxiang.Text = detected;
+            UpdateWanxiangHint();
+
+            CheckBox chkAuto = new CheckBox();
+            chkAuto.Text = "登录 Windows 后自动启动 Rime 引擎";
+            chkAuto.Font = new Font("Microsoft YaHei UI", 9.4f);
+            chkAuto.ForeColor = Theme.Ink;
+            chkAuto.BackColor = Color.Transparent;
+            chkAuto.AutoSize = true;
+            chkAuto.Checked = true;
+            chkAuto.Location = new Point(46, 367);
+            chkAuto.UseMnemonic = false;
+            pageSelect.Controls.Add(chkAuto);
+
+            CheckBox chkLink = new CheckBox();
+            chkLink.Text = "创建桌面快捷方式（打开 Imee 设置）";
+            chkLink.Font = new Font("Microsoft YaHei UI", 9.4f);
+            chkLink.ForeColor = Theme.Ink;
+            chkLink.BackColor = Color.Transparent;
+            chkLink.AutoSize = true;
+            chkLink.Checked = true;
+            chkLink.Location = new Point(395, 367);
+            chkLink.UseMnemonic = false;
+            pageSelect.Controls.Add(chkLink);
+
+            RoundedPanel tip = new RoundedPanel();
+            tip.Bounds = new Rectangle(44, 410, 732, 63);
+            tip.Radius = 14;
+            tip.FillColor = Color.FromArgb(249, 235, 222);
+            tip.BorderColor = Color.FromArgb(240, 220, 199);
+            pageSelect.Controls.Add(tip);
+            MakeLabel(tip, "安装后加入 Windows 输入法列表，不改默认输入法。", 9.5f, FontStyle.Bold, Theme.Ink, 18, 10, 690, 23);
+            MakeLabel(tip, "按 Win + Space 切换到 Imee；在 Imee 内按 Ctrl + ` 打开万象状态菜单。原小狼毫与词库不受影响。", 8.8f, FontStyle.Regular, Theme.Muted, 18, 34, 698, 22);
+
+            lblSelectError = MakeLabel(pageSelect, "", 9.1f, FontStyle.Regular, Theme.Danger, 44, 475, 442, 50);
+            lblSelectError.BackColor = Theme.Paper;
+            btnExit = MakeButton(pageSelect, "退出", 504, 484, 92, 44, false);
+            btnExit.Click += delegate { Close(); };
+            btnInstall = MakeButton(pageSelect, "开始安装  →", 610, 484, 166, 44, true);
+            btnInstall.Click += OnInstallClicked;
+            chkAuto.Name = "chkAuto";
+            chkLink.Name = "chkLink";
+            btnInstall.Name = "btnInstall";
+        }
+
+        private void BuildProgressPage()
+        {
+            pageProgress = new Panel();
+            pageProgress.BackColor = Theme.Paper;
+            pageProgress.Bounds = new Rectangle(0, 152, 820, 548);
+            Controls.Add(pageProgress);
+            MakeLabel(pageProgress, "02  /  正在安装", 9.4f, FontStyle.Bold, Theme.Accent, 44, 18, 500, 23);
+            lblProgressTitle = MakeLabel(pageProgress, "正在把万象接入 Windows。", 22f, FontStyle.Bold, Theme.Ink, 42, 40, 730, 46);
+            lblProgressSub = MakeLabel(pageProgress, "请保持窗口打开。首次部署由 librime 编译词库，通常需要约 30–60 秒。", 10f, FontStyle.Regular, Theme.Muted, 44, 91, 732, 28);
+
+            RoundedPanel card = new RoundedPanel();
+            card.Bounds = new Rectangle(44, 142, 732, 264);
+            card.Radius = 16;
+            pageProgress.Controls.Add(card);
+            lblStage = MakeLabel(card, "准备安装…", 12f, FontStyle.Bold, Theme.Ink, 24, 19, 560, 28);
+            lblPercent = MakeLabel(card, "0%", 11.5f, FontStyle.Bold, Theme.Accent, 594, 19, 114, 28);
+            lblPercent.TextAlign = ContentAlignment.TopRight;
+            progress = new ImeeProgress();
+            progress.Bounds = new Rectangle(24, 57, 684, 12);
+            card.Controls.Add(progress);
+            txtLog = new TextBox();
+            txtLog.Multiline = true;
+            txtLog.ReadOnly = true;
+            txtLog.ScrollBars = ScrollBars.Vertical;
+            txtLog.BorderStyle = BorderStyle.None;
+            txtLog.BackColor = Theme.LogBg;
+            txtLog.ForeColor = Theme.Muted;
+            txtLog.Font = new Font("Microsoft YaHei UI", 8.8f);
+            txtLog.Bounds = new Rectangle(24, 86, 684, 158);
+            txtLog.TabStop = false;
+            card.Controls.Add(txtLog);
+
+            btnBack = MakeButton(pageProgress, "返回修改", 488, 484, 122, 44, false);
+            btnBack.Visible = false;
+            btnBack.Click += delegate { if (!working) ShowPage(pageSelect); };
+            btnRetry = MakeButton(pageProgress, "重新尝试", 624, 484, 152, 44, true);
+            btnRetry.Visible = false;
+            btnRetry.Click += OnRetryClicked;
+            MakeLabel(pageProgress, "安装日志同时保存在 Imee 数据目录的 logs 中", 8.5f, FontStyle.Regular, Theme.Muted, 46, 482, 390, 22).Visible = false;
+        }
+
+        private void BuildDonePage()
+        {
+            pageDone = new Panel();
+            pageDone.BackColor = Theme.Paper;
+            pageDone.Bounds = new Rectangle(0, 152, 820, 548);
+            Controls.Add(pageDone);
+            MakeLabel(pageDone, "03  /  安装完成", 9.4f, FontStyle.Bold, Theme.Accent, 44, 16, 500, 23);
+            MakeLabel(pageDone, "安装完成，开始用万象。", 22f, FontStyle.Bold, Theme.Ink, 42, 38, 730, 46);
+            lblDoneSummary = MakeLabel(pageDone, "Imee 已加入 Windows 输入法列表。按下面两个快捷键即可开始。", 10.2f, FontStyle.Regular, Theme.Muted, 44, 89, 732, 28);
+
+            RoundedPanel badge = new BadgePanel();
+            badge.Bounds = new Rectangle(44, 132, 76, 76);
+            badge.Radius = 23;
+            badge.FillColor = Theme.Pale;
+            badge.BorderColor = Color.FromArgb(242, 217, 195);
+            pageDone.Controls.Add(badge);
+            MakeLabel(pageDone, "已经注册为系统输入法", 15f, FontStyle.Bold, Theme.Ink, 140, 133, 620, 34);
+            MakeLabel(pageDone, "Imee 万象输入法  ·  中文（简体，中国）键盘", 9.4f, FontStyle.Regular, Theme.Muted, 140, 169, 620, 25);
+
+            RoundedPanel hot1 = new RoundedPanel();
+            hot1.Bounds = new Rectangle(44, 232, 354, 132);
+            hot1.Radius = 16;
+            pageDone.Controls.Add(hot1);
+            MakeLabel(hot1, "Win + Space", 23f, FontStyle.Bold, Theme.Accent, 22, 15, 310, 45);
+            MakeLabel(hot1, "切换输入法", 11.5f, FontStyle.Bold, Theme.Ink, 23, 67, 310, 25);
+            MakeLabel(hot1, "按住 Win 再按空格，在列表中选择 Imee。", 8.8f, FontStyle.Regular, Theme.Muted, 23, 96, 310, 23);
+
+            RoundedPanel hot2 = new RoundedPanel();
+            hot2.Bounds = new Rectangle(422, 232, 354, 132);
+            hot2.Radius = 16;
+            pageDone.Controls.Add(hot2);
+            MakeLabel(hot2, "Ctrl + `", 23f, FontStyle.Bold, Theme.Accent, 22, 15, 310, 45);
+            MakeLabel(hot2, "打开万象状态菜单", 11.5f, FontStyle.Bold, Theme.Ink, 23, 67, 310, 25);
+            MakeLabel(hot2, "在 Imee 中切换英文、繁简、注释等 YAML 开关。", 8.8f, FontStyle.Regular, Theme.Muted, 23, 96, 310, 23);
+
+            lblStatus1 = MakeLabel(pageDone, "", 9.3f, FontStyle.Regular, Theme.Ink, 48, 378, 732, 25);
+            lblStatus2 = MakeLabel(pageDone, "", 9.3f, FontStyle.Regular, Theme.Ink, 48, 404, 732, 25);
+            lblStatus3 = MakeLabel(pageDone, "", 9.3f, FontStyle.Regular, Theme.Ink, 48, 430, 732, 25);
+            lblDoneNote = MakeLabel(pageDone, "原始万象词库保持不变；学习记录和设置保存在当前用户的 Imee 数据目录。", 8.6f, FontStyle.Regular, Theme.Muted, 48, 457, 720, 24);
+            lblDoneNote.BackColor = Theme.Paper;
+
+            btnOpenDir = MakeButton(pageDone, "打开安装目录", 386, 490, 138, 44, false);
+            btnOpenDir.Click += delegate { if (lastOutcome != null) OpenFolder(lastOutcome.InstallDir); };
+            btnCloseDone = MakeButton(pageDone, "关闭", 536, 490, 86, 44, false);
+            btnCloseDone.Click += delegate { Close(); };
+            btnLaunch = MakeButton(pageDone, "启动 Imee 设置  →", 622, 490, 154, 44, true);
+            btnLaunch.Font = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold);
+            btnLaunch.Click += delegate { if (lastOutcome != null && lastOutcome.Success) LaunchInstalledGui(lastOutcome.InstallDir); Close(); };
+            btnLaunch.Name = "btnLaunch";
+            btnOpenDir.Name = "btnOpenDir";
+        }
+
+        private void ShowPage(Panel page)
+        {
+            pageSelect.Visible = page == pageSelect;
+            pageProgress.Visible = page == pageProgress;
+            pageDone.Visible = page == pageDone;
+            if (page == pageSelect) ActiveControl = txtWanxiang;
+            else if (page == pageDone) ActiveControl = btnLaunch;
+            else ActiveControl = btnRetry.Visible ? btnRetry : btnBack;
+        }
+
+        private static string NormalizeDir(string input)
+        {
+            string s = (input ?? "").Trim().Trim('"');
+            if (s.Length == 0) return "";
+            string full = Path.GetFullPath(s);
+            string root = Path.GetPathRoot(full);
+            if (!string.Equals(full, root, StringComparison.OrdinalIgnoreCase)) full = full.TrimEnd('\\');
+            return full;
+        }
+
+        private static bool IsUnder(string path, string parent)
+        {
+            if (String.IsNullOrEmpty(path) || String.IsNullOrEmpty(parent)) return false;
+            if (String.Equals(path, parent, StringComparison.OrdinalIgnoreCase)) return true;
+            string p = parent.TrimEnd('\\') + "\\";
+            return path.StartsWith(p, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsWanxiangDirectory(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return false;
+                string[] schemas = Directory.GetFiles(dir, "*.schema.yaml", SearchOption.TopDirectoryOnly);
+                bool named = false;
+                foreach (string f in schemas)
+                {
+                    string name = Path.GetFileName(f).ToLowerInvariant();
+                    if (name.StartsWith("wanxiang") || name.StartsWith("moesoul") || name.StartsWith("rime_wanxiang")) { named = true; break; }
+                }
+                return named && File.Exists(Path.Combine(dir, "default.yaml")) && Directory.Exists(Path.Combine(dir, "dicts"));
+            }
+            catch { return false; }
+        }
+
+        private void UpdateWanxiangHint()
+        {
+            if (lblWanxiangHint == null) return;
+            string value = txtWanxiang.Text.Trim();
+            if (value.Length == 0)
+            {
+                lblWanxiangHint.Text = "请选择解压后的万象 Rime 目录（直接包含 wanxiang_pro.schema.yaml 与 dicts）";
+                lblWanxiangHint.ForeColor = Theme.Muted;
+            }
+            else if (IsWanxiangDirectory(value))
+            {
+                lblWanxiangHint.Text = "✓ 已找到万象方案与 dicts，目录可手动更换；部署不会写入这里。";
+                lblWanxiangHint.ForeColor = Theme.Success;
+            }
+            else
+            {
+                lblWanxiangHint.Text = "这里还不是万象词库根目录，请选择直接包含 *.schema.yaml、default.yaml、dicts 的那一层。";
+                lblWanxiangHint.ForeColor = Theme.Danger;
+            }
+        }
+
+        private void BrowseFolder(TextBox target, string description, string initial)
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                d.Description = description;
+                d.ShowNewFolderButton = true;
+                try
+                {
+                    if (!String.IsNullOrEmpty(initial) && Directory.Exists(initial)) d.SelectedPath = initial;
+                    else if (!String.IsNullOrEmpty(initial))
+                    {
+                        string parent = Path.GetDirectoryName(initial.TrimEnd('\\'));
+                        if (!String.IsNullOrEmpty(parent) && Directory.Exists(parent)) d.SelectedPath = parent;
+                    }
+                }
+                catch { }
+                if (d.ShowDialog(this) == DialogResult.OK)
+                {
+                    target.Text = d.SelectedPath;
+                    lblSelectError.Text = "";
+                }
+            }
+        }
+
+        private bool ValidateSelection(out InstallConfig cfg, out string error, out Control focus)
+        {
+            cfg = null; error = ""; focus = null;
+            string install, wanxiang;
+            try { install = NormalizeDir(txtInstall.Text); }
+            catch (Exception e) { error = "安装目录不是有效的 Windows 路径：" + e.Message; focus = txtInstall; return false; }
+            if (install.Length == 0) { error = "请先填写或选择 Imee 的安装目录。"; focus = txtInstall; return false; }
+            string root = Path.GetPathRoot(install).TrimEnd('\\');
+            if (String.Equals(install, root, StringComparison.OrdinalIgnoreCase)) { error = "不能直接安装到磁盘根目录，请选择或输入一个子目录。"; focus = txtInstall; return false; }
+            string win = NormalizeDir(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+            if (IsUnder(install, win)) { error = "不能安装到 Windows 系统目录，请使用 Program Files 下的独立文件夹。"; focus = txtInstall; return false; }
+            if (install.Length > 205) { error = "安装目录路径过长，请选择较短的路径（建议 205 个字符以内）。"; focus = txtInstall; return false; }
+            try { wanxiang = NormalizeDir(txtWanxiang.Text); }
+            catch (Exception e) { error = "万象目录不是有效的 Windows 路径：" + e.Message; focus = txtWanxiang; return false; }
+            if (wanxiang.Length == 0) { error = "请指定万象词库目录；双击“浏览…”可选择你的 Rime 文件夹。"; focus = txtWanxiang; return false; }
+            if (!Directory.Exists(wanxiang)) { error = "找不到万象词库目录：" + wanxiang; focus = txtWanxiang; return false; }
+            if (!IsWanxiangDirectory(wanxiang))
+            {
+                error = "该目录不像万象词库根目录：需要 wanxiang*.schema.yaml、default.yaml 和 dicts。若外面包了一层文件夹，请选择里面实际那一层。";
+                focus = txtWanxiang; return false;
+            }
+            if (IsUnder(install, wanxiang) || IsUnder(wanxiang, install))
+            {
+                error = "安装目录不能与万象词库目录重叠，以免运行时文件写进你的源词库。请分别选择两个独立目录。";
+                focus = txtInstall; return false;
+            }
+            cfg = new InstallConfig();
+            cfg.InstallDir = install;
+            cfg.WanxiangDir = wanxiang;
+            cfg.Autostart = FindCheck(pageSelect, "chkAuto").Checked;
+            cfg.DesktopShortcut = FindCheck(pageSelect, "chkLink").Checked;
+            return true;
+        }
+
+        private static CheckBox FindCheck(Control parent, string name)
+        {
+            foreach (Control c in parent.Controls) if (c.Name == name && c is CheckBox) return (CheckBox)c;
+            throw new InvalidOperationException("missing control " + name);
+        }
+
+        private void OnInstallClicked(object sender, EventArgs e)
+        {
+            if (working) return;
+            if (!isAdmin)
+            {
+                lblSelectError.Text = "需要管理员权限。请关闭后右键安装程序，选择“以管理员身份运行”。";
+                return;
+            }
+            InstallConfig cfg; string error; Control focus;
+            if (!ValidateSelection(out cfg, out error, out focus))
+            {
+                lblSelectError.Text = error;
+                if (focus != null) focus.Focus();
+                return;
+            }
+            lblSelectError.Text = "";
+            StartInstall(cfg);
+        }
+
+        private void OnRetryClicked(object sender, EventArgs e)
+        {
+            if (working) return;
+            InstallConfig cfg; string error; Control focus;
+            if (!ValidateSelection(out cfg, out error, out focus)) { ShowPage(pageSelect); lblSelectError.Text = error; return; }
+            StartInstall(cfg);
+        }
+
+        private void ResetProgress()
+        {
+            txtLog.Text = "";
+            progress.Value = 0;
+            lblPercent.Text = "0%";
+            lblStage.ForeColor = Theme.Ink;
+            lblProgressTitle.Text = "正在把万象接入 Windows。";
+            lblProgressSub.Text = "请保持窗口打开。首次部署由 librime 编译词库，通常需要约 30–60 秒。";
+            btnBack.Visible = false;
+            btnRetry.Visible = false;
+            btnRetry.Enabled = true;
+            progress.Visible = true;
+        }
+
+        private void StartInstall(InstallConfig cfg)
+        {
+            working = true;
+            lastOutcome = null;
+            ResetProgress();
+            ShowPage(pageProgress);
+            Task.Run(delegate
+            {
+                InstallOutcome result;
+                try { result = ExecuteInstall(cfg); }
+                catch (Exception ex)
+                {
+                    result = new InstallOutcome { Success = false, Error = ex.Message, InstallDir = cfg.InstallDir, WanxiangDir = cfg.WanxiangDir };
+                    Report("安装没有完成", progress.Value, Theme.Danger);
+                    LogLine("错误：" + ex.Message);
+                }
+                try { BeginInvoke((Action)delegate { working = false; ShowOutcome(result); }); } catch { }
+            });
+        }
+
+        private void Report(string stage, int percent, Color? color = null)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke((Action)delegate
+                {
+                    if (IsDisposed || txtLog == null) return;
+                    lblStage.Text = stage;
+                    lblStage.ForeColor = color ?? Theme.Ink;
+                    progress.Value = percent;
+                    lblPercent.Text = progress.Value + "%";
+                });
+            }
+            catch { }
+        }
+
+        private void LogLine(string line)
+        {
+            if (String.IsNullOrEmpty(line)) return;
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke((Action)delegate
+                {
+                    if (IsDisposed || txtLog == null) return;
+                    string clean = line.TrimEnd();
+                    if (clean.Length == 0) return;
+                    txtLog.AppendText(clean + Environment.NewLine);
+                    txtLog.SelectionStart = txtLog.TextLength;
+                    txtLog.ScrollToCaret();
+                });
+            }
+            catch { }
+        }
+
+        private void LogBoth(string line, string prefix)
+        {
+            if (String.IsNullOrEmpty(line)) return;
+            LogLine(String.IsNullOrEmpty(prefix) ? line : prefix + line);
+        }
+
+        /// <summary>Extract the embedded ZIP into installDir. Also exercised by the preview build.</summary>
+        public static int ExtractPayload(string installDir, Action<string, int> status, string tsfFileName = "imee_tsf.dll")
+        {
+            Assembly asm = Assembly.GetExecutingAssembly();
+            using (Stream res = asm.GetManifestResourceStream(PayloadResource))
+            {
+                if (res == null) throw new InvalidOperationException("安装程序没有内嵌组件载荷，请从完整发布包运行 Imee-Setup。");
+                string root = Path.GetFullPath(installDir).TrimEnd('\\');
+                string prefix = root + "\\";
+                Directory.CreateDirectory(root);
+                using (ZipArchive zip = new ZipArchive(res, ZipArchiveMode.Read))
+                {
+                    int total = zip.Entries.Count;
+                    if (total == 0) throw new InvalidOperationException("安装载荷为空。");
+                    int index = 0;
+                    foreach (ZipArchiveEntry entry in zip.Entries)
+                    {
+                        string rel = entry.FullName.Replace('/', '\\').TrimStart('\\');
+                        if (rel.Length > 0)
+                        {
+                            if (String.Equals(rel, "imee_tsf.dll", StringComparison.OrdinalIgnoreCase)) rel = tsfFileName;
+                            string dest = Path.GetFullPath(Path.Combine(root, rel));
+                            if (!dest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("安装载荷包含非法路径：" + entry.FullName);
+                            if (rel.EndsWith("\\"))
+                            {
+                                Directory.CreateDirectory(dest);
+                            }
+                            else
+                            {
+                                Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                                if (File.Exists(dest))
+                                {
+                                    FileAttributes attr = File.GetAttributes(dest);
+                                    if ((attr & FileAttributes.ReadOnly) != 0) File.SetAttributes(dest, attr & ~FileAttributes.ReadOnly);
+                                }
+                                using (Stream input = entry.Open())
+                                using (FileStream output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
+                                {
+                                    input.CopyTo(output);
+                                }
+                            }
+                        }
+                        index++;
+                        if (status != null && (index == total || (index % 4) == 0 || index == 1))
+                        {
+                            int percent = 5 + (int)Math.Round(index * 20.0 / total);
+                            status("释放程序与运行时（" + index + " / " + total + "）", percent);
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
+        private InstallOutcome ExecuteInstall(InstallConfig cfg)
+        {
+            InstallOutcome outcome = new InstallOutcome();
+            outcome.InstallDir = cfg.InstallDir;
+            outcome.WanxiangDir = cfg.WanxiangDir;
+            outcome.Autostart = cfg.Autostart;
+            outcome.Preview = false;
+            Report("检查安装环境", 2);
+            LogLine("Imee 安装程序 · Windows x64");
+            LogLine("安装目录：" + cfg.InstallDir);
+            LogLine("万象词库：" + cfg.WanxiangDir + "（只读）");
+            if (!isAdmin) throw new InvalidOperationException("需要管理员权限才能写入安装目录并注册输入法。");
+            string cli = Path.Combine(cfg.InstallDir, "imee-cli.exe");
+            string engine = Path.Combine(cfg.InstallDir, "imee-engine.exe");
+            string dll = Path.Combine(cfg.InstallDir, VersionedTsfName);
+            string gui = Path.Combine(cfg.InstallDir, "imee.exe");
+            string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
+            // Stop our own previous GUI/engine in the chosen folder so their
+            // executables can be replaced. Graceful engine shutdown first.
+            if (File.Exists(cli))
+            {
+                Report("停止旧的引擎服务", 3);
+                CliResult old = RunCli(cli, "stop", null, 12000);
+                if (old.ExitCode == 0) LogLine("已停止该目录下先前启动的引擎。");
+            }
+            StopOldProcesses(cfg.InstallDir);
+#if DEV_PREVIEW
+            if (previewMode)
+            {
+                int[] marks = { 10, 28, 48, 74, 100 };
+                string[] notes = { "释放程序与运行时（预览）", "注册到系统输入法列表（预览）", "配置后台引擎自动启动（预览）", "部署万象词库（预览）", "安装完成（预览）" };
+                for (int i = 0; i < marks.Length; i++) { Report(notes[i], marks[i]); LogLine(notes[i]); Thread.Sleep(260); }
+                outcome.Success = true; outcome.Registered = true; outcome.AddedToList = true; outcome.EngineStarted = true; outcome.Preview = true;
+                return outcome;
+            }
+#endif
+            Report("释放程序与运行时", 5);
+            ExtractPayload(cfg.InstallDir, delegate(string stage, int pct) { Report(stage, pct); }, VersionedTsfName);
+            // Keep the unversioned alias for command-line compatibility on a
+            // clean install. On upgrades it may be locked by an old TSF host;
+            // registration always uses the new versioned DLL, so that is fine.
+            try
+            {
+                string plainDll = Path.Combine(cfg.InstallDir, "imee_tsf.dll");
+                string versioned = Path.Combine(cfg.InstallDir, VersionedTsfName);
+                try { File.Copy(versioned, plainDll, true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            catch { }
+            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
+            LogLine("✓ 程序、librime 运行时和共享数据已释放。");
+
+            Report("注册到 Windows 输入法列表", 28);
+            LogLine("正在登记 TSF 语言配置与键盘分类…");
+            CliResult reg = RunCli(cli, "register-tsf --dll " + Quote(dll), delegate(string s) { LogLine(s); }, 45000);
+            if (reg.ExitCode != 0) throw new InvalidOperationException("系统输入法注册失败。" + Tail(reg.All, 700));
+            outcome.Registered = true;
+            outcome.AddedToList = Regex.IsMatch(reg.All, "加入当前用户输入法列表：成功") || Regex.IsMatch(reg.All, "\"added_to_input_list\"\\s*:\\s*true");
+            if (outcome.AddedToList) LogLine("✓ 已加入当前用户的输入法列表，可用 Win+Space 切换。");
+            else LogLine("提示：语言配置已登记，但 Windows 未确认自动加入当前用户列表；请按 Win+Space 检查或打开 Imee 设置。");
+
+            Report("配置后台引擎", 38);
+            using (RegistryKey run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+            {
+                if (cfg.Autostart) run.SetValue("ImeeEngine", Quote(engine) + " --home " + Quote(home), RegistryValueKind.String);
+                else run.DeleteValue("ImeeEngine", false);
+            }
+            if (cfg.Autostart) LogLine("✓ 已设置登录 Windows 后自动启动引擎。");
+            if (cfg.DesktopShortcut)
+            {
+                try
+                {
+                    string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                    CreateShortcut(Path.Combine(desktop, "Imee 万象设置.lnk"), gui, "", cfg.InstallDir, "Imee 万象输入法设置", gui, 0);
+                    LogLine("✓ 已创建桌面快捷方式“Imee 万象设置”。");
+                }
+                catch (Exception ex) { LogLine("提示：桌面快捷方式未创建（" + ex.Message + "），不影响输入法。"); }
+            }
+
+            Report("部署万象词库 · 首次编译由 librime 完成", 43);
+            LogLine("开始部署万象。首次编译可能需要约 30–60 秒，请不要关闭窗口…");
+            CliResult dep = RunCli(cli, "deploy --wanxiang " + Quote(cfg.WanxiangDir) + " --no-start", delegate(string s) { LogBoth(s, ""); }, 600000);
+            if (dep.ExitCode != 0) throw new InvalidOperationException("万象词库部署失败。" + Tail(dep.All, 1200));
+            LogLine("✓ 万象词库已由 librime 部署，源目录保持不变。");
+
+            Report("启动后台引擎", 92);
+            outcome.EngineStarted = StartEngineAsUser(engine);
+            if (outcome.EngineStarted) LogLine("✓ 后台引擎已就绪，可以立即输入。");
+            else LogLine("提示：引擎将由登录启动项或第一次切换输入法时自动拉起。");
+            Report("安装完成", 100);
+            LogLine("安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
+            outcome.Success = true;
+            return outcome;
+        }
+
+        /// <summary>Close only processes loaded from this exact installation directory.</summary>
+        private void StopOldProcesses(string installDir)
+        {
+            string target = Path.GetFullPath(installDir).TrimEnd('\\');
+            foreach (string processName in new string[] { "imee", "imee-engine" })
+            {
+                foreach (Process p in Process.GetProcessesByName(processName))
+                {
+                    try
+                    {
+                        string module = p.MainModule.FileName;
+                        if (!String.Equals(Path.GetFullPath(module), Path.Combine(target, processName + ".exe"), StringComparison.OrdinalIgnoreCase)) continue;
+                        if (processName == "imee")
+                        {
+                            LogLine("关闭正在运行的旧 Imee 设置窗口…");
+                            try { p.CloseMainWindow(); } catch { }
+                            if (!p.WaitForExit(2500))
+                            {
+                                try { p.Kill(); p.WaitForExit(2500); } catch { }
+                            }
+                        }
+                        else
+                        {
+                            if (!p.HasExited)
+                            {
+                                // Old CLI stop normally already handled this.
+                                if (!p.WaitForExit(1500)) { try { p.Kill(); p.WaitForExit(2000); } catch { } }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static string Tail(string text, int max)
+        {
+            if (String.IsNullOrEmpty(text)) return "";
+            text = text.Trim();
+            if (text.Length <= max) return "\n" + text;
+            return "\n…" + text.Substring(text.Length - max);
+        }
+
+        private static string Quote(string value)
+        {
+            if (value == null) return "\"\"";
+            StringBuilder sb = new StringBuilder("\"");
+            int backslashes = 0;
+            foreach (char c in value)
+            {
+                if (c == '\\') { backslashes++; continue; }
+                if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private CliResult RunCli(string exe, string arguments, Action<string> onLine, int timeoutMs)
+        {
+            CliResult result = new CliResult();
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = exe;
+            psi.Arguments = arguments;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            psi.WorkingDirectory = Path.GetDirectoryName(exe);
+            using (Process p = new Process())
+            {
+                p.StartInfo = psi;
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (stdout) stdout.AppendLine(e.Data);
+                    if (onLine != null) onLine(e.Data);
+                };
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (stderr) stderr.AppendLine(e.Data);
+                    if (onLine != null) onLine(e.Data);
+                };
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    result.TimedOut = true;
+                    try { p.Kill(); } catch { }
+                    result.ExitCode = -1;
+                    result.StdErr = "进程超过 " + (timeoutMs / 1000) + " 秒未完成。";
+                }
+                else
+                {
+                    p.WaitForExit();
+                    result.ExitCode = p.ExitCode;
+                }
+            }
+            lock (stdout) result.StdOut = stdout.ToString();
+            lock (stderr) result.StdErr = stderr.ToString();
+            return result;
+        }
+
+        /// <summary>Launch through Explorer so the runtime inherits the interactive user's medium-integrity token.</summary>
+        private static bool StartEngineAsUser(string engine)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("explorer.exe", Quote(engine));
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+            }
+            catch { return false; }
+            for (int i = 0; i < 60; i++)
+            {
+                Thread.Sleep(200);
+                try
+                {
+                    foreach (Process p in Process.GetProcessesByName("imee-engine"))
+                    {
+                        try
+                        {
+                            string path = p.MainModule.FileName;
+                            if (String.Equals(Path.GetFullPath(path), Path.GetFullPath(engine), StringComparison.OrdinalIgnoreCase)) return true;
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static void CreateShortcut(string linkPath, string target, string arguments, string workdir, string description, string iconPath, int iconIndex)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) throw new InvalidOperationException("WScript.Shell 不可用");
+            object shell = Activator.CreateInstance(shellType);
+            object shortcut = null;
+            try
+            {
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { linkPath });
+                Type t = shortcut.GetType();
+                t.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { target });
+                t.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
+                t.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workdir });
+                t.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
+                t.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { iconPath + "," + iconIndex });
+                t.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            finally
+            {
+                if (shortcut != null) { try { Marshal.FinalReleaseComObject(shortcut); } catch { } }
+                if (shell != null) { try { Marshal.FinalReleaseComObject(shell); } catch { } }
+            }
+        }
+
+        private static void LaunchAsUser(string exeOrFolder)
+        {
+            try { Process.Start(new ProcessStartInfo("explorer.exe", Quote(exeOrFolder))); } catch { }
+        }
+
+        private static void LaunchInstalledGui(string installDir)
+        {
+            string gui = Path.Combine(installDir, "imee.exe");
+            if (File.Exists(gui)) LaunchAsUser(gui);
+        }
+
+        private static void OpenFolder(string folder)
+        {
+            if (Directory.Exists(folder)) Process.Start("explorer.exe", Quote(folder));
+        }
+
+        private void ShowOutcome(InstallOutcome result)
+        {
+            lastOutcome = result;
+            if (result.Success)
+            {
+                string preview = result.Preview ? "（预览构建：未执行系统注册）" : "";
+                lblDoneSummary.Text = result.AddedToList
+                    ? "Imee 已加入 Windows 输入法列表，现在即可切换并输入。" + preview
+                    : "Imee 的语言配置已登记；请用 Win+Space 或在 Windows 设置中添加 Imee 键盘。" + preview;
+                lblStatus1.Text = "✓  程序已安装到  " + result.InstallDir;
+                lblStatus2.Text = result.AddedToList ? "✓  Windows TSF 已注册，并加入当前用户输入法列表" : "✓  Windows TSF 语言配置已登记（列表需确认）";
+                lblStatus2.ForeColor = result.AddedToList ? Theme.Success : Theme.Accent;
+                if (result.EngineStarted) lblStatus3.Text = "✓  万象词库已部署，后台引擎正在运行";
+                else lblStatus3.Text = "✓  万象词库已部署；引擎将在登录或首次切换时自动启动";
+                lblStatus3.ForeColor = result.EngineStarted ? Theme.Success : Theme.Ink;
+                lblStatus1.ForeColor = Theme.Ink;
+                lblDoneNote.Text = result.Autostart
+                    ? "已启用登录自启动。原始万象词库保持不变；设置与学习记录保存在当前用户的 Imee 数据目录。"
+                    : "原始万象词库保持不变；设置与学习记录保存在当前用户的 Imee 数据目录。";
+                ShowPage(pageDone);
+            }
+            else
+            {
+                lblStage.Text = "安装没有完成";
+                lblStage.ForeColor = Theme.Danger;
+                lblProgressTitle.Text = "还有一个问题需要处理。";
+                lblProgressTitle.ForeColor = Theme.Danger;
+                lblProgressSub.Text = "已完成的阶段保留在日志中。修正提示后可以点“重新尝试”，无需重新下载。";
+                lblPercent.Text = progress.Value + "%";
+                progress.Visible = false;
+                LogLine("— 未完成：" + (result.Error ?? "未知错误"));
+                btnBack.Visible = true;
+                btnRetry.Visible = true;
+                btnRetry.ForeColor = Color.White;
+                btnRetry.BackColor = Theme.Paper;
+                ShowPage(pageProgress);
+            }
+        }
+
+        private void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (working)
+            {
+                e.Cancel = true;
+            }
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static int Main(string[] args)
+        {
+#if DEV_PREVIEW
+            if (args.Length >= 2 && args[0] == "--self-test-extract")
+            {
+                try
+                {
+                    InstallerForm.ExtractPayload(args[1], null);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "imee-setup-preview-error.txt"), ex.ToString(), Encoding.UTF8); } catch { }
+                    return 1;
+                }
+            }
+#endif
+            bool created;
+            using (Mutex mutex = new Mutex(true, "Local\\ImeeSetupWizardSingleInstance", out created))
+            {
+                if (!created)
+                {
+                    MessageBox.Show("Imee 安装程序已经在运行。请切换到已打开的安装窗口。", "Imee 安装程序", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return 0;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new InstallerForm(args));
+            }
+            return 0;
+        }
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "imee-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-process Rime engine daemon for Imee"
+
+[[bin]]
+name = "imee-engine"
+path = "src/main.rs"
+
+[dependencies]
+imee-core = { path = "../imee-core" }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true

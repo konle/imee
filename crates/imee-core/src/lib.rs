@@ -1,0 +1,28 @@
+//! Shared building blocks for Imee: a native Windows front-end for the Rime engine,
+//! designed around the real layout and conventions of the Wanxiang (万象) lexicon.
+
+pub mod catalog;
+pub mod client;
+pub mod config;
+pub mod deploy;
+pub mod engine;
+pub mod error;
+pub mod ipc;
+pub mod options;
+pub mod protocol;
+pub mod rime;
+pub mod runtime;
+pub mod tsf_install;
+pub mod workspace;
+
+pub use error::{ImeeError, Result};
+
+/// Product identity shared by the engine, TSF text service and settings app.
+pub const PRODUCT: &str = "Imee";
+pub const PRODUCT_LABEL: &str = "Imee · 万象输入法";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Stable identifiers used by the per-user TSF installation.
+pub const TSF_CLSID: &str = "{8E4B1F3A-2D76-4C9B-A7E1-5F0C3D8B6A21}";
+pub const TSF_PROFILE_GUID: &str = "{D1C6B52E-9C4A-4D77-8F0D-9C4E7A2B1F63}";
+pub const TSF_LANGID: u16 = 0x0804;

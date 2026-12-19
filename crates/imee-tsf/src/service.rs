@@ -1,0 +1,1025 @@
+//! TSF text service: Rime RPC client, key routing, commit edit sessions and menu logic.
+
+use crate::keys::{self, ALT_MASK, CONTROL_MASK, GRAVE};
+use crate::window::{self, MenuHit};
+use imee_core::client::spawn_daemon;
+use imee_core::config::{AppPaths, Settings};
+use imee_core::ipc::{PipeEndpoint, connect_pipe};
+use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsString, c_void};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::windows::ffi::OsStringExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::ptr;
+use std::rc::{Rc, Weak};
+use std::sync::Once;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows::Win32::UI::TextServices::{
+    INSERT_TEXT_AT_SELECTION_FLAGS, ITfContext, ITfDocumentMgr, ITfEditSession,
+    ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl,
+    ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_SELECTION,
+};
+use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Result as WinResult, implement};
+
+pub(crate) fn log_line(paths: &AppPaths, message: &str) {
+    let _ = std::fs::create_dir_all(&paths.logs);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.logs.join("tsf.log"))
+    {
+        let _ = writeln!(f, "[tsf:{secs}] {message}");
+    }
+}
+
+struct RimeClient {
+    endpoint: PipeEndpoint,
+}
+
+impl RimeClient {
+    fn connect(paths: &AppPaths) -> std::result::Result<Self, String> {
+        let mut endpoint =
+            connect_pipe(&paths.pipe_name(), Duration::ZERO).map_err(|e| e.to_string())?;
+        let response: Response = endpoint
+            .request(&Request::CreateSession)
+            .map_err(|e| e.to_string())?;
+        match response {
+            Response::Session { .. } => Ok(Self { endpoint }),
+            Response::Error { message } => Err(message),
+            _ => Err("unexpected CreateSession response".into()),
+        }
+    }
+
+    fn call(&mut self, request: &Request) -> std::result::Result<Response, String> {
+        let response: Response = self.endpoint.request(request).map_err(|e| e.to_string())?;
+        match response {
+            Response::Error { message } => Err(message),
+            other => Ok(other),
+        }
+    }
+}
+
+/// Shared state owned by the text service instance and its COM sinks.
+pub struct Inner {
+    pub paths: AppPaths,
+    pub settings: Settings,
+    pub palette: window::Palette,
+    pub(crate) weak_self: Weak<RefCell<Inner>>,
+    client: Option<RimeClient>,
+    spawn_attempted: bool,
+    pub thread_mgr: Option<ITfThreadMgr>,
+    pub client_id: u32,
+    pub context: Option<ITfContext>,
+    event_cookie: u32,
+    pub snapshot: EngineSnapshot,
+    pub menu: Option<MenuModel>,
+    pub menu_selected: usize,
+    pub menu_hwnd: Option<HWND>,
+    pub candidate_hwnd: Option<HWND>,
+    pub candidate_layout: window::CandidateLayout,
+    pub menu_layout: window::MenuLayout,
+    pub candidate_scale: f32,
+    pub show_comments: bool,
+    pending_down: bool,
+    pending_up: bool,
+    last_caret: Option<RECT>,
+    active: bool,
+}
+
+impl Inner {
+    pub fn new() -> Rc<RefCell<Self>> {
+        let paths = AppPaths::discover();
+        static PANIC_HOOK: Once = Once::new();
+        let hook_paths = paths.clone();
+        PANIC_HOOK.call_once(move || {
+            std::panic::set_hook(Box::new(move |info| {
+                log_line(&hook_paths, &format!("RUST PANIC: {info}"));
+            }));
+        });
+        let settings = paths.load_settings().unwrap_or_default();
+        let palette = window::palette(&settings.palette);
+        let candidate_scale = settings.candidate_scale.clamp(0.8, 1.6);
+        let show_comments = settings.show_comments;
+        Rc::new_cyclic(|weak: &Weak<RefCell<Inner>>| {
+            RefCell::new(Self {
+                paths,
+                settings,
+                palette,
+                weak_self: weak.clone(),
+                client: None,
+                spawn_attempted: false,
+                thread_mgr: None,
+                client_id: 0,
+                context: None,
+                event_cookie: 0,
+                snapshot: EngineSnapshot::unavailable("Rime 引擎正在连接…"),
+                menu: None,
+                menu_selected: 0,
+                menu_hwnd: None,
+                candidate_hwnd: None,
+                candidate_layout: Default::default(),
+                menu_layout: Default::default(),
+                candidate_scale,
+                show_comments,
+                pending_down: false,
+                pending_up: false,
+                last_caret: None,
+                active: false,
+            })
+        })
+    }
+
+    fn spawn_engine(&self) -> Option<PathBuf> {
+        let exe = locate_engine_exe()?;
+        match spawn_daemon(&self.paths, &exe) {
+            Ok(()) => {
+                log_line(
+                    &self.paths,
+                    &format!("spawned engine daemon {}", exe.display()),
+                );
+                Some(exe)
+            }
+            Err(e) => {
+                log_line(&self.paths, &format!("spawn engine failed: {e}"));
+                None
+            }
+        }
+    }
+
+    fn ensure_client(&mut self) -> bool {
+        if self.client.is_some() {
+            return true;
+        }
+        match RimeClient::connect(&self.paths) {
+            Ok(client) => {
+                self.client = Some(client);
+                self.spawn_attempted = false;
+                true
+            }
+            Err(e) => {
+                if !self.spawn_attempted {
+                    self.spawn_attempted = true;
+                    self.spawn_engine();
+                }
+                let _ = e;
+                false
+            }
+        }
+    }
+
+    fn rpc(&mut self, request: &Request) -> Option<Response> {
+        if !self.ensure_client() {
+            self.snapshot =
+                EngineSnapshot::unavailable("Rime 引擎未运行。请打开 Imee 设置完成部署。");
+            return None;
+        }
+        let result = self.client.as_mut().map(|c| c.call(request));
+        match result {
+            Some(Ok(response)) => Some(response),
+            Some(Err(e)) => {
+                log_line(&self.paths, &format!("rpc error: {e}"));
+                self.client = None;
+                self.spawn_attempted = false;
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn refresh_settings(&mut self) {
+        if let Ok(settings) = self.paths.load_settings() {
+            self.palette = window::palette(&settings.palette);
+            self.candidate_scale = settings.candidate_scale.clamp(0.8, 1.6);
+            self.show_comments = settings.show_comments;
+            self.settings = settings;
+        }
+    }
+
+    pub fn activate(&mut self, thread_mgr: Option<&ITfThreadMgr>, tid: u32) -> WinResult<()> {
+        let Some(tm) = thread_mgr else {
+            log_line(&self.paths, "activate failed: ThreadMgr is null");
+            return Err(windows::core::Error::from(HRESULT(-2147467259)));
+        };
+        if self.active {
+            self.deactivate()?;
+        }
+        self.refresh_settings();
+        self.thread_mgr = Some(tm.clone());
+        self.client_id = tid;
+        self.active = true;
+        self.context = unsafe { tm.GetFocus().ok().and_then(|dim| dim.GetTop().ok()) };
+        let rc = self
+            .weak_self
+            .upgrade()
+            .expect("text service owns its inner state");
+        let source: ITfSource = match tm.cast() {
+            Ok(s) => s,
+            Err(e) => {
+                log_line(&self.paths, &format!("activate: ITfSource cast failed {e}"));
+                return Err(e);
+            }
+        };
+        let sink: IUnknown = ThreadSink {
+            inner: Rc::clone(&rc),
+        }
+        .into();
+        let cookie = match unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &sink) } {
+            Ok(c) => c,
+            Err(e) => {
+                log_line(
+                    &self.paths,
+                    &format!("activate: AdviseSink(ThreadMgrEventSink) failed {e}"),
+                );
+                return Err(e);
+            }
+        };
+        self.event_cookie = cookie;
+        let keystrokes: ITfKeystrokeMgr = match tm.cast() {
+            Ok(k) => k,
+            Err(e) => {
+                log_line(
+                    &self.paths,
+                    &format!("activate: ITfKeystrokeMgr cast failed {e}"),
+                );
+                let _ = unsafe { source.UnadviseSink(cookie) };
+                self.event_cookie = 0;
+                return Err(e);
+            }
+        };
+        let key_sink: ITfKeyEventSink = KeySink { inner: rc }.into();
+        let advise = unsafe { keystrokes.AdviseKeyEventSink(tid, &key_sink, BOOL(1)) };
+        if let Err(e) = advise {
+            log_line(
+                &self.paths,
+                &format!("activate: AdviseKeyEventSink failed {e}"),
+            );
+            let _ = unsafe { source.UnadviseSink(cookie) };
+            self.event_cookie = 0;
+            self.active = false;
+            return Err(e);
+        }
+        // Connect eagerly when the daemon is already up; never block activation on startup.
+        let _ = self.ensure_client();
+        log_line(
+            &self.paths,
+            &format!("activated tid={tid} palette={}", self.settings.palette),
+        );
+        Ok(())
+    }
+
+    pub fn deactivate(&mut self) -> WinResult<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.close_menu_silent();
+        window::hide_window(self.candidate_hwnd);
+        if let Some(tm) = self.thread_mgr.take() {
+            if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
+                let _ = unsafe { km.UnadviseKeyEventSink(self.client_id) };
+            }
+            if self.event_cookie != 0 {
+                if let Ok(src) = tm.cast::<ITfSource>() {
+                    let _ = unsafe { src.UnadviseSink(self.event_cookie) };
+                }
+            }
+        }
+        if let Some(mut client) = self.client.take() {
+            let _ = client.call(&Request::CancelComposition);
+        }
+        self.event_cookie = 0;
+        self.context = None;
+        self.thread_mgr = None;
+        self.client_id = 0;
+        self.pending_down = false;
+        self.pending_up = false;
+        self.snapshot = EngineSnapshot::unavailable("Rime 引擎未连接");
+        self.active = false;
+        log_line(&self.paths, "deactivated");
+        Ok(())
+    }
+
+    fn close_menu_silent(&mut self) {
+        window::hide_window(self.menu_hwnd);
+        self.menu = None;
+        self.menu_layout = Default::default();
+    }
+
+    fn cancel_composition(&mut self) {
+        if self.client.is_some() {
+            if let Some(Response::State(snapshot)) = self.rpc(&Request::CancelComposition) {
+                self.snapshot = snapshot;
+            }
+        }
+        window::hide_window(self.candidate_hwnd);
+    }
+
+    pub fn on_thread_focus_changed(&mut self, focus: Option<&ITfContext>) {
+        self.context = focus.cloned();
+        if focus.is_none() {
+            self.close_menu_silent();
+            self.cancel_composition();
+        }
+    }
+
+    fn test_key(&mut self, wparam: usize, lparam: isize, is_up: bool) -> bool {
+        // TSF may probe the same key several times before delivering OnKeyDown.
+        // Process it only once; subsequent probes simply report the cached result.
+        if is_up {
+            self.pending_down = false;
+            if self.pending_up {
+                return true;
+            }
+        } else {
+            self.pending_up = false;
+            if self.pending_down {
+                return true;
+            }
+        }
+        let eaten = self.on_key_event(wparam as u16, lparam, is_up);
+        if eaten {
+            if is_up {
+                self.pending_up = true;
+            } else {
+                self.pending_down = true;
+            }
+        }
+        eaten
+    }
+
+    fn real_key(&mut self, wparam: usize, lparam: isize, is_up: bool) -> bool {
+        let pending = if is_up {
+            self.pending_up
+        } else {
+            self.pending_down
+        };
+        if is_up {
+            self.pending_up = false;
+        } else {
+            self.pending_down = false;
+        }
+        if pending {
+            true
+        } else {
+            self.on_key_event(wparam as u16, lparam, is_up)
+        }
+    }
+
+    fn on_key_event(&mut self, vk: u16, lparam: isize, is_up: bool) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.menu.is_some() {
+            if is_up {
+                return false;
+            }
+            return self.handle_menu_key(vk);
+        }
+        let Some(key) = keys::translate(vk, lparam, is_up) else {
+            return false;
+        };
+        // The YAML-declared Wanxiang switcher hotkey is owned by Imee's generated menu.
+        if !is_up
+            && key.keycode == GRAVE
+            && key.mask & CONTROL_MASK != 0
+            && key.mask & ALT_MASK == 0
+        {
+            self.open_menu();
+            return self.menu.is_some();
+        }
+        if !self.ensure_client() {
+            return false;
+        }
+        let response = self.rpc(&Request::ProcessKey {
+            keycode: key.keycode,
+            mask: key.mask,
+        });
+        match response {
+            Some(Response::Key(outcome)) => {
+                let eaten = outcome.consumed;
+                self.apply_outcome(outcome);
+                eaten
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_outcome(&mut self, outcome: KeyOutcome) {
+        let had_commit = outcome
+            .commit
+            .as_ref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        self.snapshot = outcome.snapshot;
+        if let Some(text) = outcome.commit {
+            if !text.is_empty() {
+                self.insert_text(&text);
+            }
+        }
+        if had_commit || self.snapshot.status.composing || self.snapshot.menu.is_some() {
+            self.update_candidates();
+        } else {
+            window::hide_window(self.candidate_hwnd);
+        }
+    }
+
+    fn update_candidates(&mut self) {
+        if self.menu.is_some() {
+            window::hide_window(self.candidate_hwnd);
+            return;
+        }
+        let snap = &self.snapshot;
+        let has_candidates = snap
+            .menu
+            .as_ref()
+            .map(|m| !m.candidates.is_empty())
+            .unwrap_or(false);
+        let has_preedit = snap
+            .composition
+            .as_ref()
+            .map(|c| !c.preedit.is_empty())
+            .unwrap_or(false);
+        let show = snap.engine_ready && (has_candidates || (snap.status.composing && has_preedit));
+        if show {
+            window::show_candidate_window(self);
+        } else {
+            window::hide_window(self.candidate_hwnd);
+        }
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let Some(context) = self.context.clone() else {
+            log_line(&self.paths, "commit skipped: no focused TSF context");
+            return;
+        };
+        let edit = InsertTextEdit {
+            context: context.clone(),
+            text: text.encode_utf16().collect(),
+        };
+        let iface: ITfEditSession = edit.into();
+        let flags = TF_ES_ASYNCDONTCARE | TF_ES_READWRITE;
+        match unsafe { context.RequestEditSession(self.client_id, &iface, flags) } {
+            Ok(hr) if hr.is_ok() => {}
+            Ok(hr) => log_line(
+                &self.paths,
+                &format!("commit edit session failed hr={hr:?}"),
+            ),
+            Err(e) => log_line(&self.paths, &format!("RequestEditSession failed: {e}")),
+        }
+    }
+
+    pub fn caret_rect(&mut self) -> RECT {
+        let mut fresh = None;
+        if let Some(context) = self.context.clone() {
+            let out = Rc::new(Cell::new(None));
+            let reader = CaretEdit {
+                context: context.clone(),
+                out: Rc::clone(&out),
+            };
+            let iface: ITfEditSession = reader.into();
+            if unsafe {
+                context.RequestEditSession(self.client_id, &iface, TF_ES_SYNC | TF_ES_READ)
+            }
+            .is_ok()
+            {
+                fresh = out.get();
+            }
+        }
+        if let Some(rc) = fresh {
+            if rc.right >= rc.left && rc.bottom >= rc.top && rc.left > -10000 && rc.top > -10000 {
+                self.last_caret = Some(rc);
+                return rc;
+            }
+        }
+        if let Some(rc) = self.last_caret {
+            return rc;
+        }
+        let mut p = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+        };
+        RECT {
+            left: p.x,
+            top: p.y,
+            right: p.x,
+            bottom: p.y,
+        }
+    }
+
+    pub fn caret_rect_or_cursor(&mut self) -> (i32, i32) {
+        let rc = self.caret_rect();
+        (rc.left, rc.bottom)
+    }
+
+    pub fn on_candidate_click(&mut self, x: i32, y: i32) {
+        let Some(index) = self.candidate_layout.hit(x, y) else {
+            return;
+        };
+        match self.rpc(&Request::SelectCandidate { on_page: index }) {
+            Some(Response::Key(outcome)) => self.apply_outcome(outcome),
+            _ => {}
+        }
+    }
+
+    pub fn on_candidate_right_click(&mut self) {
+        self.open_menu();
+    }
+
+    pub fn open_menu(&mut self) {
+        if self.menu.is_some() {
+            self.close_menu();
+            return;
+        }
+        window::hide_window(self.candidate_hwnd);
+        let response = self.rpc(&Request::GetMenu);
+        if let Some(Response::Menu(model)) = response {
+            let switch_count = model.switches.len();
+            self.menu_selected = if switch_count > 0 {
+                model.schemas.len()
+            } else {
+                0
+            };
+            self.menu = Some(model);
+            window::show_menu_window(self);
+        }
+    }
+
+    pub fn close_menu(&mut self) {
+        window::hide_window(self.menu_hwnd);
+        self.menu = None;
+        self.menu_layout = Default::default();
+        self.update_candidates();
+    }
+
+    fn menu_item_count(&self) -> usize {
+        self.menu
+            .as_ref()
+            .map(|m| m.schemas.len() + m.switches.len())
+            .unwrap_or(0)
+    }
+
+    fn handle_menu_key(&mut self, vk: u16) -> bool {
+        let count = self.menu_item_count();
+        if count == 0 {
+            self.close_menu();
+            return false;
+        }
+        match vk {
+            0x1B => {
+                self.close_menu();
+                true
+            }
+            0x26 => {
+                self.menu_selected = (self.menu_selected + count - 1) % count;
+                self.redraw_menu();
+                true
+            }
+            0x28 => {
+                self.menu_selected = (self.menu_selected + 1) % count;
+                self.redraw_menu();
+                true
+            }
+            0x24 => {
+                self.menu_selected = 0;
+                self.redraw_menu();
+                true
+            }
+            0x23 => {
+                self.menu_selected = count - 1;
+                self.redraw_menu();
+                true
+            }
+            0x0D | 0x20 => {
+                self.activate_menu_selection(None);
+                true
+            }
+            0x25 | 0x27 => {
+                let schemas = self.menu.as_ref().map(|m| m.schemas.len()).unwrap_or(0);
+                if self.menu_selected >= schemas {
+                    let idx = self.menu_selected - schemas;
+                    let delta: isize = if vk == 0x27 { 1 } else { -1 };
+                    self.activate_menu_selection(Some((idx, delta)));
+                }
+                true
+            }
+            _ => {
+                self.close_menu();
+                false
+            }
+        }
+    }
+
+    fn redraw_menu(&mut self) {
+        window::invalidate_menu(self.menu_hwnd);
+    }
+
+    fn activate_menu_selection(&mut self, switch_step: Option<(usize, isize)>) {
+        let Some(model) = self.menu.clone() else {
+            return;
+        };
+        let schemas = model.schemas.len();
+        if let Some((idx, delta)) = switch_step {
+            if let Some(sw) = model.switches.get(idx) {
+                let len = sw.labels.len().max(1) as isize;
+                let next = ((sw.active as isize + delta).rem_euclid(len)) as usize;
+                self.menu_set_switch(idx, Some(next));
+            }
+            return;
+        }
+        if self.menu_selected < schemas {
+            if let Some(schema) = model.schemas.get(self.menu_selected) {
+                if !schema.active {
+                    self.menu_select_schema(schema.id.clone());
+                }
+            }
+        } else {
+            let idx = self.menu_selected - schemas;
+            self.menu_cycle_switch(idx);
+        }
+    }
+
+    fn set_menu_response(&mut self, response: Option<Response>) {
+        if let Some(Response::Menu(model)) = response {
+            let count = model.schemas.len() + model.switches.len();
+            if count > 0 {
+                self.menu_selected = self.menu_selected.min(count - 1);
+            }
+            self.menu = Some(model);
+        }
+        if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
+            self.snapshot = snapshot;
+        }
+        window::show_menu_window(self);
+    }
+
+    fn menu_select_schema(&mut self, id: String) {
+        let response = self.rpc(&Request::MenuAction {
+            action: MenuAction::SelectSchema { id },
+        });
+        self.set_menu_response(response);
+    }
+
+    fn menu_cycle_switch(&mut self, index: usize) {
+        let response = self.rpc(&Request::MenuAction {
+            action: MenuAction::CycleSwitch { index },
+        });
+        self.set_menu_response(response);
+    }
+
+    fn menu_set_switch(&mut self, index: usize, state: Option<usize>) {
+        let response = match state {
+            Some(state) => self.rpc(&Request::MenuAction {
+                action: MenuAction::SetSwitch { index, state },
+            }),
+            None => self.rpc(&Request::MenuAction {
+                action: MenuAction::CycleSwitch { index },
+            }),
+        };
+        self.set_menu_response(response);
+    }
+
+    pub fn on_menu_click(&mut self, x: i32, y: i32) {
+        let schemas = self.menu.as_ref().map(|m| m.schemas.len()).unwrap_or(0);
+        let Some(hit) = self.menu_layout.hit(x, y) else {
+            return;
+        };
+        match hit {
+            MenuHit::Schema { index } => {
+                self.menu_selected = index.min(self.menu_item_count().saturating_sub(1));
+                self.redraw_menu();
+                if let Some(schema) = self
+                    .menu
+                    .as_ref()
+                    .and_then(|m| m.schemas.get(index))
+                    .cloned()
+                {
+                    if !schema.active {
+                        self.menu_select_schema(schema.id);
+                    }
+                }
+            }
+            MenuHit::SetSwitch { index, state } => {
+                self.menu_selected = schemas + index;
+                self.menu_set_switch(index, Some(state));
+            }
+            MenuHit::SwitchRow { index } => {
+                self.menu_selected = schemas + index;
+                self.menu_cycle_switch(index);
+            }
+            MenuHit::ActiveSwitch { index } => {
+                self.menu_selected = schemas + index;
+                self.redraw_menu();
+            }
+        }
+    }
+}
+
+#[implement(ITfTextInputProcessorEx)]
+pub struct TextService {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl TextService {
+    pub fn new() -> Self {
+        Self {
+            inner: Inner::new(),
+        }
+    }
+}
+
+impl ITfTextInputProcessor_Impl for TextService_Impl {
+    fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> WinResult<()> {
+        self.inner.borrow_mut().activate(ptim, tid)
+    }
+    fn Deactivate(&self) -> WinResult<()> {
+        self.inner.borrow_mut().deactivate()
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for TextService_Impl {
+    fn ActivateEx(&self, ptim: Option<&ITfThreadMgr>, tid: u32, _dwflags: u32) -> WinResult<()> {
+        self.inner.borrow_mut().activate(ptim, tid)
+    }
+}
+
+#[implement(ITfThreadMgrEventSink)]
+struct ThreadSink {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl ITfThreadMgrEventSink_Impl for ThreadSink_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: Option<&ITfDocumentMgr>) -> WinResult<()> {
+        Ok(())
+    }
+    fn OnUninitDocumentMgr(&self, _pdim: Option<&ITfDocumentMgr>) -> WinResult<()> {
+        Ok(())
+    }
+    fn OnSetFocus(
+        &self,
+        pdimfocus: Option<&ITfDocumentMgr>,
+        _pdimprevfocus: Option<&ITfDocumentMgr>,
+    ) -> WinResult<()> {
+        let top = pdimfocus.and_then(|dim| unsafe { dim.GetTop().ok() });
+        self.inner
+            .borrow_mut()
+            .on_thread_focus_changed(top.as_ref());
+        Ok(())
+    }
+    fn OnPushContext(&self, _pic: Option<&ITfContext>) -> WinResult<()> {
+        Ok(())
+    }
+    fn OnPopContext(&self, _pic: Option<&ITfContext>) -> WinResult<()> {
+        Ok(())
+    }
+}
+
+#[implement(ITfKeyEventSink)]
+struct KeySink {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl ITfKeyEventSink_Impl for KeySink_Impl {
+    fn OnSetFocus(&self, fforeground: BOOL) -> WinResult<()> {
+        if !fforeground.as_bool() {
+            let inner = Rc::clone(&self.inner);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let mut guarded = inner.borrow_mut();
+                guarded.close_menu_silent();
+                guarded.cancel_composition();
+            }));
+        }
+        Ok(())
+    }
+    fn OnTestKeyDown(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> WinResult<BOOL> {
+        Ok(BOOL(i32::from(guarded_key(
+            &self.inner,
+            wparam,
+            lparam,
+            false,
+            true,
+        ))))
+    }
+    fn OnTestKeyUp(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> WinResult<BOOL> {
+        Ok(BOOL(i32::from(guarded_key(
+            &self.inner,
+            wparam,
+            lparam,
+            true,
+            true,
+        ))))
+    }
+    fn OnKeyDown(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> WinResult<BOOL> {
+        Ok(BOOL(i32::from(guarded_key(
+            &self.inner,
+            wparam,
+            lparam,
+            false,
+            false,
+        ))))
+    }
+    fn OnKeyUp(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> WinResult<BOOL> {
+        Ok(BOOL(i32::from(guarded_key(
+            &self.inner,
+            wparam,
+            lparam,
+            true,
+            false,
+        ))))
+    }
+    fn OnPreservedKey(&self, _pic: Option<&ITfContext>, _rguid: *const GUID) -> WinResult<BOOL> {
+        Ok(BOOL(0))
+    }
+}
+
+/// A bug in a candidate popup must never take down the application hosting an IME.
+/// Panics are contained at the COM boundary, logged, and the key is passed through.
+fn guarded_key(
+    inner: &Rc<RefCell<Inner>>,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    is_up: bool,
+    test: bool,
+) -> bool {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let mut state = inner.borrow_mut();
+        if test {
+            state.test_key(wparam.0, lparam.0, is_up)
+        } else {
+            state.real_key(wparam.0, lparam.0, is_up)
+        }
+    })) {
+        Ok(eaten) => eaten,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            let paths = inner
+                .try_borrow()
+                .map(|s| s.paths.clone())
+                .unwrap_or_else(|_| AppPaths::discover());
+            log_line(
+                &paths,
+                &format!("PANIC in key handler (contained): {message}"),
+            );
+            false
+        }
+    }
+}
+
+#[implement(ITfEditSession)]
+struct InsertTextEdit {
+    context: ITfContext,
+    text: Vec<u16>,
+}
+
+impl ITfEditSession_Impl for InsertTextEdit_Impl {
+    fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        if self.text.is_empty() {
+            return Ok(());
+        }
+        let insert: ITfInsertAtSelection = self.context.cast()?;
+        let range = unsafe {
+            insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &self.text)?
+        };
+        drop(range);
+        Ok(())
+    }
+}
+
+#[implement(ITfEditSession)]
+struct CaretEdit {
+    context: ITfContext,
+    out: Rc<Cell<Option<RECT>>>,
+}
+
+impl ITfEditSession_Impl for CaretEdit_Impl {
+    fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        let mut selections = [TF_SELECTION::default()];
+        let mut fetched = 0u32;
+        let got = unsafe {
+            self.context
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selections, &mut fetched)
+        };
+        let mut rect = None;
+        if got.is_ok() && fetched > 0 {
+            if let Some(range) = selections[0].range.as_ref() {
+                if let Ok(view) = unsafe { self.context.GetActiveView() } {
+                    let mut rc = RECT::default();
+                    let mut clipped = BOOL(0);
+                    if unsafe { view.GetTextExt(ec, range, &mut rc, &mut clipped) }.is_ok() {
+                        rect = Some(rc);
+                    }
+                }
+            }
+        }
+        // TF_SELECTION owns its range pointer in a ManuallyDrop; release it explicitly.
+        unsafe { std::mem::ManuallyDrop::drop(&mut selections[0].range) };
+        self.out.set(rect);
+        Ok(())
+    }
+}
+
+#[implement(IClassFactory)]
+pub(crate) struct Factory;
+
+impl IClassFactory_Impl for Factory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Option<&IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut c_void,
+    ) -> WinResult<()> {
+        if punkouter.is_some() {
+            return Err(windows::core::Error::from(HRESULT(0x80040110u32 as i32))); // CLASS_E_NOAGGREGATION
+        }
+        if ppvobject.is_null() {
+            return Err(windows::core::Error::from(HRESULT(0x80004003u32 as i32)));
+        }
+        let service = TextService::new();
+        let unknown: IUnknown = service.into();
+        let hr = unsafe { unknown.query(riid, ppvobject) };
+        if hr.is_ok() {
+            Ok(())
+        } else {
+            Err(windows::core::Error::from(hr))
+        }
+    }
+    fn LockServer(&self, _flock: BOOL) -> WinResult<()> {
+        Ok(())
+    }
+}
+
+fn locate_engine_exe() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("IMEE_ENGINE_EXE") {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dir = module_dir()?;
+    for name in ["imee-engine.exe", "imee-engine"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn module_dir() -> Option<PathBuf> {
+    let mut module = HMODULE(ptr::null_mut());
+    let addr = module_dir as *const () as *const u16;
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(addr),
+            &mut module,
+        )
+        .ok()?;
+    }
+    let mut buf = vec![0u16; 32768];
+    let len = unsafe { GetModuleFileNameW(module, &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    buf.truncate(len);
+    let path = PathBuf::from(OsString::from_wide(&buf));
+    path.parent().map(|p| p.to_path_buf())
+}

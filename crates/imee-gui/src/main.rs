@@ -1,0 +1,1863 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui::{self, Align, Color32, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2};
+use imee_core::catalog::Catalog;
+use imee_core::client::{ensure_daemon, stop_daemon, try_ping};
+use imee_core::config::{AppPaths, Settings};
+use imee_core::deploy::{DeployOptions, DeployReport, deploy, load_report};
+use imee_core::ipc::connect_pipe;
+use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
+use imee_core::runtime::{RimeRuntime, detect_runtime};
+use imee_core::tsf_install;
+use imee_core::workspace::{SourceInspection, inspect_source};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+const BG: Color32 = Color32::from_rgb(247, 243, 236);
+const CARD: Color32 = Color32::from_rgb(255, 253, 249);
+const NAVY: Color32 = Color32::from_rgb(29, 34, 42);
+const NAVY_SOFT: Color32 = Color32::from_rgb(45, 52, 63);
+const INK: Color32 = Color32::from_rgb(42, 37, 33);
+const MUTED: Color32 = Color32::from_rgb(122, 112, 102);
+const ACCENT: Color32 = Color32::from_rgb(165, 82, 45);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(247, 232, 220);
+const GREEN: Color32 = Color32::from_rgb(28, 126, 91);
+const GREEN_SOFT: Color32 = Color32::from_rgb(226, 243, 235);
+const AMBER: Color32 = Color32::from_rgb(158, 104, 23);
+const AMBER_SOFT: Color32 = Color32::from_rgb(253, 242, 220);
+const RED: Color32 = Color32::from_rgb(176, 56, 48);
+const RED_SOFT: Color32 = Color32::from_rgb(251, 232, 228);
+const LINE: Color32 = Color32::from_rgb(230, 221, 208);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Library,
+    Menus,
+    Appearance,
+    Diagnostics,
+}
+
+enum TaskOutcome {
+    Deploy(std::result::Result<(DeployReport, Option<String>), String>),
+    Engine(std::result::Result<(), String>),
+    Stopped(std::result::Result<bool, String>),
+    Registered(std::result::Result<(), String>),
+}
+
+struct App {
+    paths: AppPaths,
+    settings: Settings,
+    path_text: String,
+    page: Page,
+    inspection: std::result::Result<SourceInspection, String>,
+    runtime: std::result::Result<RimeRuntime, String>,
+    report: Option<DeployReport>,
+    catalog: Option<Catalog>,
+    enabled: Vec<String>,
+    ping: Option<(u32, bool, String)>,
+    live_menu: Option<MenuModel>,
+    task_rx: Option<Receiver<TaskOutcome>>,
+    task_label: String,
+    toast: Option<(String, bool)>,
+    need_inspect: bool,
+    tsf_registered: bool,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        let paths = AppPaths::discover();
+        let settings = paths.load_settings().unwrap_or_default();
+        let path_text = settings
+            .wanxiang_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let args: Vec<String> = std::env::args().collect();
+        let page = args
+            .windows(2)
+            .find(|w| w[0] == "--page")
+            .map(|w| w[1].as_str())
+            .unwrap_or("library");
+        let initial_page = match page {
+            "menus" => Page::Menus,
+            "appearance" => Page::Appearance,
+            "diagnostics" => Page::Diagnostics,
+            _ => Page::Library,
+        };
+        let mut app = Self {
+            paths,
+            settings,
+            path_text,
+            page: initial_page,
+            inspection: Err("尚未选择目录".into()),
+            runtime: Err("尚未检测".into()),
+            report: None,
+            catalog: None,
+            enabled: Vec::new(),
+            ping: None,
+            live_menu: None,
+            task_rx: None,
+            task_label: String::new(),
+            toast: None,
+            need_inspect: true,
+            tsf_registered: tsf_install::is_registered(),
+        };
+        app.refresh();
+        app
+    }
+
+    fn refresh(&mut self) {
+        self.paths = AppPaths::discover();
+        if let Ok(s) = self.paths.load_settings() {
+            self.settings = s;
+            if let Some(p) = &self.settings.wanxiang_path {
+                self.path_text = p.display().to_string();
+            }
+        }
+        self.inspection =
+            inspect_source(&PathBuf::from(self.path_text.trim())).map_err(|e| e.to_string());
+        self.runtime = detect_runtime(&self.settings, &self.paths).map_err(|e| e.to_string());
+        self.catalog = imee_core::deploy::load_catalog_cached(&self.paths).ok();
+        self.report = load_report(&self.paths);
+        self.ping = try_ping(&self.paths);
+        if let Some(c) = &self.catalog {
+            if self.enabled.is_empty() {
+                self.enabled = self
+                    .settings
+                    .enabled_schemas
+                    .clone()
+                    .unwrap_or_else(|| c.default_enabled.clone());
+                self.enabled.retain(|id| c.find(id).is_some());
+            }
+        }
+        self.refresh_live_menu();
+        self.tsf_registered = tsf_install::is_registered();
+    }
+
+    fn refresh_live_menu(&mut self) {
+        self.live_menu = fetch_live_menu(&self.paths);
+    }
+
+    fn start_task(&mut self, label: &str, rx: Receiver<TaskOutcome>) {
+        self.task_label = label.to_string();
+        self.task_rx = Some(rx);
+        self.toast = None;
+    }
+
+    fn poll_task(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.task_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.task_rx = None;
+                match outcome {
+                    TaskOutcome::Deploy(result) => match result {
+                        Ok((report, engine_note)) => {
+                            let mut msg = format!(
+                                "部署完成 · 试打「{}」→ {}",
+                                report
+                                    .probe
+                                    .as_ref()
+                                    .map(|p| p.sample_input.as_str())
+                                    .unwrap_or("-"),
+                                report
+                                    .probe
+                                    .as_ref()
+                                    .map(|p| p.candidates.join(" / "))
+                                    .unwrap_or_default()
+                            );
+                            if let Some(note) = engine_note {
+                                msg = format!("{msg} · {note}");
+                            }
+                            self.toast = Some((msg, true));
+                            self.need_inspect = true;
+                            self.enabled = report.enabled_schemas.clone();
+                            self.refresh();
+                        }
+                        Err(e) => self.toast = Some((format!("部署失败：{e}"), false)),
+                    },
+                    TaskOutcome::Engine(result) => {
+                        self.toast = Some(match result {
+                            Ok(()) => ("引擎服务已就绪，可以切换输入法开始输入。".into(), true),
+                            Err(e) => (format!("引擎启动失败：{e}"), false),
+                        });
+                        self.ping = try_ping(&self.paths);
+                        self.refresh_live_menu();
+                    }
+                    TaskOutcome::Stopped(result) => {
+                        self.toast = Some(match result {
+                            Ok(true) => ("引擎服务已停止，会话与词库文件已释放。".into(), true),
+                            Ok(false) => ("引擎服务当时未运行。".into(), true),
+                            Err(e) => (format!("停止失败：{e}"), false),
+                        });
+                        self.ping = try_ping(&self.paths);
+                        self.live_menu = None;
+                    }
+                    TaskOutcome::Registered(result) => {
+                        self.tsf_registered = tsf_install::is_registered();
+                        self.toast = Some(match result {
+                            Ok(()) => ("已写入当前用户的 TSF 组件注册。系统语言栏的启用请使用随附安装脚本（需要管理员确认）。".into(), true),
+                            Err(e) => (format!("TSF 注册失败：{e}"), false),
+                        });
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.task_rx = None;
+                self.toast = Some(("后台任务意外中断。".into(), false));
+            }
+        }
+    }
+
+    fn start_deploy(&mut self) {
+        let raw = self.path_text.trim().trim_matches('"').to_string();
+        if raw.is_empty() {
+            self.toast = Some(("请先选择万象词库目录。".into(), false));
+            return;
+        }
+        let mut settings = self.settings.clone();
+        settings.wanxiang_path = Some(PathBuf::from(&raw));
+        let paths = self.paths.clone();
+        let enabled = if self.enabled.is_empty() {
+            None
+        } else {
+            Some(self.enabled.clone())
+        };
+        let (tx, rx) = channel();
+        self.start_task("正在由 Rime 部署词库并验证候选…", rx);
+        std::thread::spawn(move || {
+            let outcome = (|| -> std::result::Result<(DeployReport, Option<String>), String> {
+                stop_daemon(&paths, Duration::from_secs(12)).map_err(|e| e.to_string())?;
+                let opts = DeployOptions {
+                    enabled_schemas: enabled,
+                    persist_settings: true,
+                    skip_probe: false,
+                    ..Default::default()
+                };
+                let report = deploy(&paths, &mut settings, &opts).map_err(|e| e.to_string())?;
+                let note = match ensure_daemon(&paths, Duration::from_secs(60)) {
+                    Ok(()) => None,
+                    Err(e) => Some(format!("引擎未启动：{e}")),
+                };
+                Ok((report, note))
+            })();
+            let _ = tx.send(TaskOutcome::Deploy(outcome));
+        });
+    }
+
+    fn start_engine(&mut self) {
+        let paths = self.paths.clone();
+        let (tx, rx) = channel();
+        self.start_task("正在启动 Rime 引擎服务…", rx);
+        std::thread::spawn(move || {
+            let result = ensure_daemon(&paths, Duration::from_secs(60)).map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::Engine(result));
+        });
+    }
+
+    fn stop_engine(&mut self) {
+        let paths = self.paths.clone();
+        let (tx, rx) = channel();
+        self.start_task("正在停止引擎服务…", rx);
+        std::thread::spawn(move || {
+            let result = stop_daemon(&paths, Duration::from_secs(12)).map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::Stopped(result));
+        });
+    }
+
+    fn register_tsf(&mut self) {
+        let (tx, rx) = channel();
+        self.start_task("正在注册 TSF 组件…", rx);
+        std::thread::spawn(move || {
+            let dll = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("imee_tsf.dll")))
+                .unwrap_or_else(|| PathBuf::from("imee_tsf.dll"));
+            let result = tsf_install::register_tsf(&dll).map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::Registered(result));
+        });
+    }
+
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("imee_sidebar")
+            .exact_width(228.0)
+            .frame(
+                Frame::NONE
+                    .fill(NAVY)
+                    .inner_margin(Margin::symmetric(20, 26)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        18.0,
+                        Color32::from_rgb(226, 141, 86),
+                    );
+                    ui.painter().text(
+                        rect.center() + Vec2::new(0.0, -1.0),
+                        egui::Align2::CENTER_CENTER,
+                        "i",
+                        FontId::proportional(25.0),
+                        Color32::from_rgb(38, 29, 25),
+                    );
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("imee")
+                                .color(Color32::from_rgb(255, 247, 238))
+                                .size(25.0)
+                                .strong(),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("万象输入法  ·  RIME POWERED")
+                        .color(Color32::from_rgb(162, 158, 152))
+                        .size(10.5),
+                );
+                ui.add_space(34.0);
+                let entries = [
+                    (Page::Library, "万象词库", "01"),
+                    (Page::Menus, "方案与菜单", "02"),
+                    (Page::Appearance, "外观与交互", "03"),
+                    (Page::Diagnostics, "运行诊断", "04"),
+                ];
+                for (page, title, num) in entries {
+                    let active = self.page == page;
+                    let fill = if active {
+                        Color32::from_rgb(55, 52, 50)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let color = if active {
+                        Color32::from_rgb(255, 232, 207)
+                    } else {
+                        Color32::from_rgb(186, 186, 181)
+                    };
+                    let button = egui::Button::new(
+                        RichText::new(format!("{num}   {title}"))
+                            .color(color)
+                            .size(14.5),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .min_size(Vec2::new(188.0, 42.0));
+                    if ui.add(button).clicked() {
+                        self.page = page;
+                        if page == Page::Menus || page == Page::Diagnostics {
+                            self.refresh_live_menu();
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                let remaining = ui.available_height();
+                ui.add_space((remaining - 150.0).max(16.0));
+                let running = self.ping.is_some();
+                Frame::NONE
+                    .fill(NAVY_SOFT)
+                    .inner_margin(Margin::same(13))
+                    .show(ui, |ui| {
+                        ui.set_width(158.0);
+                        ui.horizontal(|ui| {
+                            ui.painter().circle_filled(
+                                ui.cursor().min + Vec2::new(5.0, 10.0),
+                                4.0,
+                                if running {
+                                    Color32::from_rgb(100, 208, 159)
+                                } else {
+                                    Color32::from_rgb(151, 145, 138)
+                                },
+                            );
+                            ui.add_space(15.0);
+                            ui.label(
+                                RichText::new(if running {
+                                    "Rime 引擎运行中"
+                                } else {
+                                    "Rime 引擎已停止"
+                                })
+                                .color(Color32::from_rgb(230, 228, 222))
+                                .size(12.5),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("Imee v{}  ·  librime", imee_core::VERSION))
+                                .color(Color32::from_rgb(141, 145, 150))
+                                .size(10.5),
+                        );
+                    });
+            });
+    }
+
+    fn header(&self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).color(INK).size(28.0).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new(subtitle).color(MUTED).size(13.5));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (txt, fill, fg) = match self.ping {
+                    Some((_, true, _)) => ("● 引擎在线".to_string(), GREEN_SOFT, GREEN),
+                    Some((_, false, _)) => ("● 引擎未就绪".to_string(), AMBER_SOFT, AMBER),
+                    None => (
+                        "○ 引擎未启动".to_string(),
+                        Color32::from_rgb(234, 229, 220),
+                        MUTED,
+                    ),
+                };
+                Frame::NONE
+                    .fill(fill)
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(txt).color(fg).size(12.5).strong());
+                    });
+            });
+        });
+        ui.add_space(20.0);
+    }
+
+    fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+        Frame::NONE
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                add_contents(ui);
+            });
+    }
+
+    fn library_page(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "连接你的万象词库",
+            "手动指定已有万象方案目录。Imee 只读镜像，不会改动你的原词库，也不会干扰官方小狼毫。",
+        );
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("万象词库路径").color(INK).size(14.5).strong());
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(
+                    "指向直接包含 wanxiang_pro.schema.yaml、default.yaml、dicts/ 与 lua/ 的目录。",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.path_text)
+                    .font(FontId::monospace(13.5))
+                    .text_color(INK)
+                    .desired_width(ui.available_width() - 210.0)
+                    .margin(Margin::symmetric(10, 10))
+                    .hint_text("例如 C:\\Users\\你的名字\\AppData\\Roaming\\Rime");
+                let resp = ui.add(edit);
+                if resp.changed() {
+                    self.need_inspect = true;
+                    self.toast = None;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    || (self.need_inspect && self.path_text != self.inspection_path())
+                {
+                    self.need_inspect = false;
+                    self.inspection = inspect_source(&PathBuf::from(self.path_text.trim()))
+                        .map_err(|e| e.to_string());
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("  浏览文件夹…  ")
+                                .color(Color32::from_rgb(250, 248, 242))
+                                .size(13.0),
+                        )
+                        .fill(Color32::from_rgb(66, 59, 54))
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(140.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    let mut dialog = rfd::FileDialog::new().set_title("选择万象词库根目录");
+                    if let Some(existing) = PathBuf::from(self.path_text.trim()).parent() {
+                        if existing.is_dir() {
+                            dialog = dialog.set_directory(existing);
+                        }
+                    }
+                    if let Some(folder) = dialog.pick_folder() {
+                        self.path_text = folder.display().to_string();
+                        self.inspection = inspect_source(&folder).map_err(|e| e.to_string());
+                        self.toast = None;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("重新检测").color(MUTED).size(11.5))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    self.inspection = inspect_source(&PathBuf::from(self.path_text.trim()))
+                        .map_err(|e| e.to_string());
+                    self.need_inspect = false;
+                }
+                if self.path_text != self.default_hint() && !self.path_text.is_empty() {
+                    ui.label(RichText::new("● 手动指定").color(ACCENT).size(11.5));
+                } else if !self.path_text.is_empty() {
+                    ui.label(
+                        RichText::new("● 自动检测到本机万象配置")
+                            .color(MUTED)
+                            .size(11.5),
+                    );
+                }
+            });
+        });
+        ui.add_space(14.0);
+        match &self.inspection {
+            Ok(info) if info.valid => self.inspection_card(ui, info.clone()),
+            Ok(info) => {
+                let errors = info.errors.clone();
+                self.problem_card(ui, "无法使用这个目录", &errors);
+            }
+            Err(e) => {
+                self.problem_card(ui, "尚未找到万象词库", &[e.clone()]);
+            }
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let busy = self.task_rx.is_some();
+            let can_deploy = !busy && matches!(&self.inspection, Ok(info) if info.valid);
+            let button = egui::Button::new(
+                RichText::new(if busy && self.task_label.contains("部署") {
+                    "  正在部署并验证…  "
+                } else {
+                    "  部署并启用输入  →  "
+                })
+                .color(Color32::from_rgb(255, 250, 244))
+                .size(14.5)
+                .strong(),
+            )
+            .fill(if can_deploy {
+                ACCENT
+            } else {
+                Color32::from_rgb(190, 158, 142)
+            })
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(218.0, 42.0));
+            if ui.add_enabled(can_deploy, button).clicked() {
+                self.start_deploy();
+            }
+            ui.add_space(8.0);
+            if busy {
+                ui.spinner();
+                ui.label(RichText::new(&self.task_label).color(MUTED).size(12.5));
+            } else if let Ok(info) = &self.inspection {
+                if info.valid {
+                    ui.label(
+                        RichText::new(
+                            "部署 = 生成工作副本 → 写入方案菜单补丁 → librime 编译 → 真实试打",
+                        )
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                }
+            }
+        });
+        ui.add_space(12.0);
+        if let Some((msg, ok)) = &self.toast {
+            Self::banner(ui, msg, *ok, false);
+        }
+        if let Some(report) = &self.report {
+            if report.success {
+                ui.add_space(10.0);
+                self.success_card(ui, report.clone());
+            }
+        }
+    }
+
+    fn inspection_path(&self) -> String {
+        // Sentinel used only to make the inline condition readable.
+        String::new()
+    }
+
+    fn default_hint(&self) -> String {
+        std::env::var("APPDATA")
+            .map(|p| PathBuf::from(p).join("Rime").display().to_string())
+            .unwrap_or_default()
+    }
+
+    fn problem_card(&self, ui: &mut egui::Ui, title: &str, lines: &[String]) {
+        Frame::NONE.fill(RED_SOFT).inner_margin(Margin::same(18)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("×  {title}")).color(RED).size(15.0).strong());
+            ui.add_space(5.0);
+            for line in lines { ui.label(RichText::new(line).color(Color32::from_rgb(126, 57, 50)).size(12.5)); }
+            ui.add_space(4.0);
+            ui.label(RichText::new("提示：可以从 amzxyz/rime-wanxiang 发布页重新完整解压，确保方案、dicts/、lua/、opencc/ 与 .gram 语法模型位于同一层。").color(MUTED).size(12.0));
+        });
+    }
+
+    fn banner(ui: &mut egui::Ui, msg: &str, ok: bool, soft: bool) {
+        let (fill, fg) = if ok {
+            (GREEN_SOFT, GREEN)
+        } else {
+            (RED_SOFT, RED)
+        };
+        Frame::NONE
+            .fill(fill)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("{}{msg}", if ok { "" } else { "提示  " }))
+                        .color(fg)
+                        .size(if soft { 12.0 } else { 13.0 }),
+                );
+            });
+    }
+
+    fn inspection_card(&self, ui: &mut egui::Ui, info: SourceInspection) {
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(GREEN_SOFT)
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("已识别").color(GREEN).size(12.0).strong());
+                    });
+                ui.label(
+                    RichText::new(format!("{}  ·  {}", info.kind, info.edition))
+                        .color(INK)
+                        .size(16.0)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} 个 Rime 方案", info.counts.schema_files))
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                });
+            });
+            ui.add_space(14.0);
+            let kpis = [
+                (
+                    format!("{}", info.counts.schema_files),
+                    "方案文件".to_string(),
+                    "schema.yaml".to_string(),
+                ),
+                (
+                    format!("{}", info.counts.dict_files),
+                    "词库文件".to_string(),
+                    format!("{:.1} MiB", info.counts.dict_bytes as f64 / 1048576.0),
+                ),
+                (
+                    format!("{}", info.counts.lua_files),
+                    "Lua 脚本".to_string(),
+                    if info.counts.has_lua_dir {
+                        "lua/ 已就绪".into()
+                    } else {
+                        "未发现 lua/".into()
+                    },
+                ),
+                (
+                    format!("{:.0}", info.counts.grammar_bytes as f64 / 1048576.0),
+                    "MiB 语法模型".to_string(),
+                    info.counts
+                        .grammar_names
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "未发现 .gram".into()),
+                ),
+            ];
+            ui.columns(4, |cols| {
+                for (i, (value, label, hint)) in kpis.iter().enumerate() {
+                    let col_width = cols[i].available_width() - 10.0;
+                    Frame::NONE
+                        .fill(BG)
+                        .inner_margin(Margin::symmetric(13, 11))
+                        .show(&mut cols[i], |ui| {
+                            ui.set_min_width(col_width);
+                            ui.label(RichText::new(value).color(INK).size(23.0).strong());
+                            ui.label(RichText::new(label).color(INK).size(12.5));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(hint).color(MUTED).size(10.5));
+                        });
+                }
+            });
+            ui.add_space(14.0);
+            ui.label(RichText::new("已发现方案").color(MUTED).size(11.5).strong());
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                for s in &info.schemas {
+                    let primary = s.role == "primary";
+                    Frame::NONE
+                        .fill(if primary { ACCENT_SOFT } else { BG })
+                        .inner_margin(Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  {}",
+                                    s.name,
+                                    if s.switches > 0 {
+                                        format!("· {} 组开关", s.switches)
+                                    } else {
+                                        String::new()
+                                    }
+                                ))
+                                .color(if primary { ACCENT } else { MUTED })
+                                .size(11.5),
+                            );
+                        });
+                }
+            });
+            if info.is_wanxiang {
+                ui.add_space(14.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("兼容性").color(MUTED).size(11.5).strong());
+                    ui.add_space(2.0);
+                    let _ = ui.add(egui::Label::new(
+                        RichText::new("· 原生 Rime 语法").color(GREEN).size(11.5),
+                    ));
+                    let _ = ui.add(egui::Label::new(
+                        RichText::new("· 递归 __include / __patch")
+                            .color(GREEN)
+                            .size(11.5),
+                    ));
+                    let _ = ui.add(egui::Label::new(
+                        RichText::new("· Lua 扩展")
+                            .color(if info.counts.lua_files > 0 {
+                                GREEN
+                            } else {
+                                AMBER
+                            })
+                            .size(11.5),
+                    ));
+                    let _ = ui.add(egui::Label::new(
+                        RichText::new("· 语法模型")
+                            .color(if info.counts.grammar_files > 0 {
+                                GREEN
+                            } else {
+                                AMBER
+                            })
+                            .size(11.5),
+                    ));
+                });
+            }
+        });
+        ui.add_space(10.0);
+        for warning in &info.warnings {
+            Frame::NONE
+                .fill(AMBER_SOFT)
+                .inner_margin(Margin::symmetric(14, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("提示  {warning}"))
+                            .color(AMBER)
+                            .size(12.0),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+        ui.add_space(4.0);
+        Frame::NONE.fill(Color32::from_rgb(242, 237, 228)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("词库保护  Imee 只读取你手动指定的目录；所有编译产物、用户词库与菜单补丁都写入 Imee 自己的数据目录。同卷大文件使用硬链接，不重复占用磁盘。").color(MUTED).size(11.5));
+        });
+    }
+
+    fn success_card(&self, ui: &mut egui::Ui, report: DeployReport) {
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(GREEN_SOFT)
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("部署成功").color(GREEN).size(12.0).strong());
+                    });
+                ui.label(
+                    RichText::new(format!(
+                        "耗时 {:.1} 秒  ·  librime {}",
+                        report.duration_ms as f64 / 1000.0,
+                        report
+                            .probe
+                            .as_ref()
+                            .map(|p| p.version.as_str())
+                            .unwrap_or("-")
+                    ))
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            });
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(probe) = &report.probe {
+                    ui.label(
+                        RichText::new(format!("实时试打  {}", probe.sample_input))
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                    ui.add_space(4.0);
+                    for (i, cand) in probe.candidates.iter().enumerate() {
+                        let first = i == 0;
+                        Frame::NONE
+                            .fill(if first { ACCENT } else { BG })
+                            .inner_margin(Margin::symmetric(11, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}. {}", i + 1, cand))
+                                        .color(if first {
+                                            Color32::from_rgb(255, 248, 240)
+                                        } else {
+                                            INK
+                                        })
+                                        .size(if first { 16.0 } else { 13.5 })
+                                        .strong(),
+                                );
+                            });
+                    }
+                    ui.add_space(8.0);
+                    let lua_color = if probe.lua_loaded { GREEN } else { AMBER };
+                    Frame::NONE
+                        .fill(if probe.lua_loaded {
+                            GREEN_SOFT
+                        } else {
+                            AMBER_SOFT
+                        })
+                        .inner_margin(Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if probe.lua_loaded {
+                                    "Lua 正常 · /wx 有响应"
+                                } else {
+                                    "Lua 未确认"
+                                })
+                                .color(lua_color)
+                                .size(11.5)
+                                .strong(),
+                            );
+                        });
+                }
+            });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(7.0);
+            ui.label(
+                RichText::new(format!(
+                    "已启用：{}  ·  镜像 {} 个文件（复用 {}，硬链接 {}，复制 {}）",
+                    report.enabled_schemas.join("、"),
+                    report.mirror.total_files,
+                    report.mirror.reused_files,
+                    report.mirror.linked_files,
+                    report.mirror.copied_files
+                ))
+                .color(MUTED)
+                .size(12.0),
+            );
+            if let Some(menu) = &self.live_menu {
+                ui.label(RichText::new(format!("实时菜单：{} 个方案入口 · {} 组方案开关由 YAML 生成  ·  按 Ctrl+` 或右键候选窗呼出", menu.schemas.len(), menu.switches.len())).color(GREEN).size(12.0));
+            }
+        });
+    }
+
+    fn menus_page(&mut self, ui: &mut egui::Ui) {
+        self.header(ui, "方案与菜单，由 YAML 驱动", "菜单直接读取万象方案的 switches 与 schema_list，并展示 Rime 的真实开关状态；不再依赖官方前端是否替你生成。");
+        let Some(catalog) = self.catalog.clone() else {
+            Self::banner(
+                ui,
+                "还没有菜单目录。请先在「万象词库」中完成一次部署。",
+                false,
+                false,
+            );
+            return;
+        };
+        let busy = self.task_rx.is_some();
+        let mut changed = false;
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("启用方案与菜单顺序").color(INK).size(15.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("勾选后会写入 default.custom.yaml 的 patch.schema_list，其他自定义补丁保持不变").color(MUTED).size(11.0));
+                });
+            });
+            ui.add_space(10.0);
+            for s in &catalog.schemas {
+                let pos = self.enabled.iter().position(|id| id == &s.id);
+                let enabled = pos.is_some();
+                Frame::NONE
+                    .fill(if enabled { ACCENT_SOFT } else { BG })
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let mut checked = enabled;
+                            if ui
+                                .add_enabled(!busy, egui::Checkbox::without_text(&mut checked))
+                                .changed()
+                            {
+                                changed = true;
+                                if checked {
+                                    self.enabled.push(s.id.clone());
+                                } else {
+                                    self.enabled.retain(|id| id != &s.id);
+                                }
+                            }
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(&s.name).color(INK).size(14.0).strong());
+                            ui.label(RichText::new(&s.id).color(MUTED).size(11.5).monospace());
+                            let role = if s.role == "primary" {
+                                "主方案"
+                            } else {
+                                "组件方案 · 可独立启用"
+                            };
+                            Frame::NONE
+                                .fill(CARD)
+                                .inner_margin(Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(role).color(MUTED).size(10.5));
+                                });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !s.switches.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} 组开关  ·  {}",
+                                            s.switches.len(),
+                                            if s.source == "compiled" {
+                                                "Rime 已编译"
+                                            } else {
+                                                "源 YAML"
+                                            }
+                                        ))
+                                        .color(if enabled { ACCENT } else { MUTED })
+                                        .size(11.5),
+                                    );
+                                }
+                                if enabled {
+                                    if pos.unwrap_or(0) > 0
+                                        && !busy
+                                        && ui
+                                            .add(egui::Button::new("↑").small())
+                                            .on_hover_text("在菜单中上移")
+                                            .clicked()
+                                    {
+                                        let p = pos.unwrap_or(0);
+                                        self.enabled.swap(p - 1, p);
+                                        changed = true;
+                                    }
+                                    if ui.add(egui::Button::new("移除").small()).clicked() {
+                                        self.enabled.retain(|id| id != &s.id);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(5.0);
+            }
+            ui.add_space(9.0);
+            ui.horizontal(|ui| {
+                let button = egui::Button::new(
+                    RichText::new("  应用方案并重启引擎  ")
+                        .color(Color32::from_rgb(255, 250, 244))
+                        .size(13.5)
+                        .strong(),
+                )
+                .fill(if self.enabled.is_empty() || busy {
+                    Color32::from_rgb(190, 158, 142)
+                } else {
+                    ACCENT
+                })
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(190.0, 38.0));
+                if ui
+                    .add_enabled(!busy && !self.enabled.is_empty(), button)
+                    .clicked()
+                {
+                    self.start_deploy();
+                }
+                if changed {
+                    ui.label(RichText::new("有尚未应用的更改").color(AMBER).size(12.0));
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new(&self.task_label).color(MUTED).size(12.0));
+                }
+            });
+        });
+        ui.add_space(16.0);
+        let live = self.live_menu.is_some();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if live {
+                    "实时状态面板 · 可直接点击切换"
+                } else {
+                    "离线样式预览"
+                })
+                .color(INK)
+                .size(15.0)
+                .strong(),
+            );
+            Frame::NONE
+                .fill(if live { GREEN_SOFT } else { AMBER_SOFT })
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(if live {
+                            "点击即写入固定状态，切回 Imee 后生效"
+                        } else {
+                            "离线预览 · 启动引擎后显示实时状态"
+                        })
+                        .color(if live { GREEN } else { AMBER })
+                        .size(10.5),
+                    );
+                });
+        });
+        ui.add_space(8.0);
+        let model = self.preview_menu(&catalog);
+        if let Some(action) = self.menu_preview(ui, &model, live) {
+            self.apply_menu_action(action);
+        }
+        ui.add_space(16.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("在 Imee 输入法里使用菜单")
+                    .color(INK)
+                    .size(14.5)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            for (key, text) in [
+                (
+                    "Ctrl + `",
+                    "呼出 / 收起万象状态面板（由方案 switcher.hotkeys 与 Imee 接管）",
+                ),
+                ("右键候选窗", "在任意应用里打开同一份动态菜单"),
+                (
+                    "Ctrl+T 等",
+                    "菜单右侧标出的快捷键来自万象 YAML（如 Ctrl+T 提示、Ctrl+A 辅助、Ctrl+Shift+4 简繁），输入出现候选时由真实 Rime 切换并自动记住",
+                ),
+                ("↑ ↓  /  Enter", "选择方案或循环切换开关；左右键切换选项组"),
+                ("鼠标点击", "直接点选开关的具体状态，候选文字支持点击上屏"),
+                (
+                    "自动固化",
+                    "所选状态存入 state\\options.json；切换其他输入法或重启后自动恢复，即使方案为开关声明了 reset",
+                ),
+                ("Esc", "关闭菜单，回到输入状态"),
+            ] {
+                ui.horizontal(|ui| {
+                    Frame::NONE
+                        .fill(BG)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(key)
+                                    .color(ACCENT)
+                                    .size(11.5)
+                                    .monospace()
+                                    .strong(),
+                            );
+                        });
+                    ui.label(RichText::new(text).color(MUTED).size(12.0));
+                });
+                ui.add_space(3.0);
+            }
+        });
+    }
+
+    fn preview_menu(&self, catalog: &Catalog) -> MenuModel {
+        if let Some(m) = &self.live_menu {
+            return m.clone();
+        }
+        let active = self
+            .enabled
+            .first()
+            .and_then(|id| catalog.find(id))
+            .or_else(|| catalog.schemas.first());
+        let (sid, sname) = active
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .unwrap_or_default();
+        let shortcut_schema = active;
+        let switches = active
+            .map(|s| s.switches.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .map(|sw| {
+                let labels = sw.labels();
+                let active = sw.reset.unwrap_or(0).min(labels.len().saturating_sub(1));
+                imee_core::protocol::OptionState {
+                    name: sw.name.clone(),
+                    options: if sw.options.is_empty() {
+                        vec![sw.name.clone().unwrap_or_default()]
+                    } else {
+                        sw.options.clone()
+                    },
+                    active_label: labels.get(active).cloned().unwrap_or_default(),
+                    values: (0..labels.len()).map(|i| i == active).collect(),
+                    shortcut: shortcut_schema
+                        .and_then(|s| s.shortcuts.get(&sw.id()))
+                        .cloned(),
+                    labels,
+                    active,
+                }
+            })
+            .collect();
+        MenuModel {
+            title: "「万象状态面板」".into(),
+            caption: "「万象状态面板」".into(),
+            engine_ready: true,
+            schema_id: sid.clone(),
+            schema_name: sname,
+            schemas: self
+                .enabled
+                .iter()
+                .filter_map(|id| catalog.find(id))
+                .map(|s| imee_core::protocol::SchemaMenuEntry {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    description: s.summary(),
+                    role: s.role.clone(),
+                    active: s.id == sid,
+                })
+                .collect(),
+            switches,
+            hotkey: self.settings.menu_hotkey.clone(),
+            notice: String::new(),
+        }
+    }
+
+    fn apply_menu_action(&mut self, action: MenuAction) {
+        let result = (|| -> std::result::Result<MenuModel, String> {
+            let mut endpoint =
+                connect_pipe(&self.paths.pipe_name(), Duration::ZERO).map_err(|e| e.to_string())?;
+            let _: Response = endpoint
+                .request(&Request::CreateSession)
+                .map_err(|e| e.to_string())?;
+            match endpoint
+                .request::<_, Response>(&Request::MenuAction { action })
+                .map_err(|e| e.to_string())?
+            {
+                Response::Menu(model) => Ok(model),
+                Response::Error { message } => Err(message),
+                _ => Err("引擎返回了意外的响应".into()),
+            }
+        })();
+        match result {
+            Ok(model) => {
+                self.live_menu = Some(model);
+                self.ping = try_ping(&self.paths);
+                self.toast = Some((
+                    "状态已改变并固定保存，切换输入法或重启后仍保留。".into(),
+                    true,
+                ));
+            }
+            Err(e) => self.toast = Some((format!("切换开关失败：{e}"), false)),
+        }
+    }
+
+    fn menu_preview(&self, ui: &mut egui::Ui, model: &MenuModel, live: bool) -> Option<MenuAction> {
+        let mut action = None;
+        let paper = Color32::from_rgb(250, 247, 241);
+        let bg = Color32::from_rgb(239, 232, 221);
+        let text = Color32::from_rgb(45, 38, 33);
+        let muted = Color32::from_rgb(121, 108, 97);
+        Frame::NONE
+            .fill(paper)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(222, 211, 196)))
+            .inner_margin(Margin::symmetric(24, 20))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&model.title).color(text).size(21.0).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "Imee · 由 Rime YAML 实时生成 · 状态自动保存 · {}",
+                                model.hotkey
+                            ))
+                            .color(muted)
+                            .size(10.5),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 个方案  ·  {} 组开关",
+                                model.schemas.len(),
+                                model.switches.len()
+                            ))
+                            .color(muted)
+                            .size(10.5),
+                        );
+                    });
+                });
+                ui.add_space(11.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new("输入方案").color(muted).size(10.5).strong());
+                for s in &model.schemas {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(14.0, 17.0), egui::Sense::hover());
+                        let c = rect.center();
+                        ui.painter()
+                            .circle_filled(c, 5.0, if s.active { ACCENT } else { muted });
+                        if s.active {
+                            ui.painter().circle_filled(c, 2.0, paper);
+                        }
+                        ui.label(RichText::new(&s.name).color(text).size(13.0).strong());
+                        ui.label(RichText::new(&s.id).color(muted).size(10.0));
+                    });
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "方案开关  ·  {} 组，来自 schema.yaml 的 switches",
+                        model.switches.len()
+                    ))
+                    .color(muted)
+                    .size(10.5)
+                    .strong(),
+                );
+                ui.add_space(5.0);
+                for (switch_index, sw) in model.switches.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        for (i, label) in sw.labels.iter().enumerate() {
+                            let active = i == sw.active;
+                            let text = RichText::new(label)
+                                .color(if active {
+                                    Color32::from_rgb(255, 250, 244)
+                                } else {
+                                    muted
+                                })
+                                .size(if active { 12.5 } else { 11.5 })
+                                .strong();
+                            let button = egui::Button::new(text)
+                                .fill(if active { ACCENT } else { paper })
+                                .stroke(Stroke::new(1.0_f32, if active { ACCENT } else { LINE }))
+                                .min_size(Vec2::new(44.0, 27.0));
+                            let response = ui.add_enabled(live, button).on_hover_text(if live {
+                                "点击切换，并持久保存到 Imee"
+                            } else {
+                                "启动引擎后可直接点击切换"
+                            });
+                            if response.clicked() && live && !active {
+                                action = Some(MenuAction::SetSwitch {
+                                    index: switch_index,
+                                    state: i,
+                                });
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let id = sw.name.clone().unwrap_or_else(|| sw.options.join("|"));
+                            ui.label(RichText::new(id).color(muted).size(9.5).monospace());
+                            if let Some(shortcut) = &sw.shortcut {
+                                ui.label(RichText::new(shortcut).color(ACCENT).size(10.5).strong());
+                            }
+                        });
+                    });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("↑↓ 选择    Enter 切换    Esc 关闭")
+                        .color(muted)
+                        .size(10.5),
+                );
+                if !live {
+                    ui.label(
+                        RichText::new(
+                            "这是未连接引擎时的样式示意；启动引擎后此处变为可点击的实时状态。",
+                        )
+                        .color(AMBER)
+                        .size(10.0),
+                    );
+                }
+                let _ = (bg, text);
+            });
+        action
+    }
+
+    fn appearance_page(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "外观与交互",
+            "候选窗与状态菜单使用同一套配色。设置会保存到当前用户的 Imee 配置中。",
+        );
+        let mut changed = false;
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("候选窗配色").color(INK).size(15.0).strong());
+            ui.add_space(10.0);
+            ui.columns(3, |cols| {
+                let choices = [
+                    (
+                        "ink",
+                        "宣纸 · Ink",
+                        "暖白纸感，朱砂强调",
+                        Color32::from_rgb(250, 247, 241),
+                        ACCENT,
+                        Color32::from_rgb(45, 38, 33),
+                    ),
+                    (
+                        "midnight",
+                        "午夜 · Midnight",
+                        "深色界面，琥珀高亮",
+                        Color32::from_rgb(24, 27, 35),
+                        Color32::from_rgb(242, 181, 92),
+                        Color32::from_rgb(245, 242, 233),
+                    ),
+                    (
+                        "jade",
+                        "青瓷 · Jade",
+                        "浅青底色，松石绿强调",
+                        Color32::from_rgb(243, 249, 246),
+                        Color32::from_rgb(24, 128, 99),
+                        Color32::from_rgb(24, 50, 43),
+                    ),
+                ];
+                for (i, (key, title, sub, bg, accent, text)) in choices.iter().enumerate() {
+                    let selected = self.settings.palette == *key;
+                    let col_width = cols[i].available_width() - 26.0;
+                    let resp = Frame::NONE
+                        .fill(CARD)
+                        .stroke(Stroke::new(
+                            if selected { 2.0_f32 } else { 1.0_f32 },
+                            if selected { *accent } else { LINE },
+                        ))
+                        .inner_margin(Margin::same(13))
+                        .show(&mut cols[i], |ui| {
+                            ui.set_width(col_width);
+                            ui.horizontal(|ui| {
+                                Frame::NONE.fill(*bg).inner_margin(Margin::same(7)).show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("1. 万象")
+                                                .color(*text)
+                                                .size(14.0)
+                                                .strong(),
+                                        );
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(if selected { "● 已选择" } else { "" })
+                                        .color(*accent)
+                                        .size(12.0),
+                                );
+                            });
+                            ui.add_space(7.0);
+                            ui.label(RichText::new(*title).color(INK).size(13.5).strong());
+                            ui.label(RichText::new(*sub).color(MUTED).size(11.0));
+                        })
+                        .response;
+                    if resp.interact(egui::Sense::click()).clicked() {
+                        self.settings.palette = key.to_string();
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(18.0);
+            ui.label(RichText::new("字号缩放").color(INK).size(14.0).strong());
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.candidate_scale, 0.8..=1.4)
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.settings.show_comments,
+                RichText::new("在候选中显示万象注释（读音、辅助码等由方案返回的 comment）")
+                    .color(INK)
+                    .size(13.0),
+            );
+            if ui.input(|i| i.pointer.any_click()) {
+                changed = true;
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("菜单快捷键").color(INK).size(13.5).strong());
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(9, 5))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Control+grave")
+                                .color(ACCENT)
+                                .size(12.0)
+                                .monospace()
+                                .strong(),
+                        );
+                    });
+                ui.label(
+                    RichText::new("即 Ctrl + `；也可随时右键候选窗打开菜单。")
+                        .color(MUTED)
+                        .size(11.5),
+                );
+            });
+        });
+        if changed {
+            let _ = self.paths.save_settings(&self.settings);
+        }
+        ui.add_space(14.0);
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("输入体验预览").color(INK).size(14.5).strong());
+            ui.add_space(8.0);
+            let (bg, accent, text, highlight) = match self.settings.palette.as_str() {
+                "midnight" => (
+                    Color32::from_rgb(24, 27, 35),
+                    Color32::from_rgb(242, 181, 92),
+                    Color32::from_rgb(245, 242, 233),
+                    Color32::from_rgb(46, 54, 72),
+                ),
+                "jade" => (
+                    Color32::from_rgb(243, 249, 246),
+                    Color32::from_rgb(24, 128, 99),
+                    Color32::from_rgb(24, 50, 43),
+                    Color32::from_rgb(212, 235, 223),
+                ),
+                _ => (
+                    Color32::from_rgb(250, 247, 241),
+                    ACCENT,
+                    Color32::from_rgb(45, 38, 33),
+                    Color32::from_rgb(235, 225, 210),
+                ),
+            };
+            let scale = self.settings.candidate_scale.max(0.8);
+            Frame::NONE
+                .fill(bg)
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("wan xiang")
+                                .color(text)
+                                .size(15.0 * scale)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            Frame::NONE
+                                .fill(highlight)
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("万象拼音PRO · 中文")
+                                            .color(accent)
+                                            .size(10.5 * scale)
+                                            .strong(),
+                                    );
+                                });
+                        });
+                    });
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        for (i, (word, comment)) in [
+                            ("万象", "wan xiang"),
+                            ("万象更新", "更新"),
+                            ("输入法", "ru fu fa"),
+                            ("词库", "ci ku"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            Frame::NONE
+                                .fill(if i == 0 {
+                                    highlight
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .inner_margin(Margin::symmetric(11, 6))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}.", i + 1))
+                                                    .color(accent)
+                                                    .size(11.0 * scale)
+                                                    .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(*word)
+                                                    .color(text)
+                                                    .size(20.0 * scale)
+                                                    .strong(),
+                                            );
+                                        });
+                                        if self.settings.show_comments {
+                                            ui.label(
+                                                RichText::new(*comment)
+                                                    .color(if i == 0 {
+                                                        accent
+                                                    } else {
+                                                        Color32::from_rgb(143, 134, 121)
+                                                    })
+                                                    .size(10.5 * scale),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+            ui.add_space(7.0);
+            ui.label(RichText::new("提示：配色和字号会在下次激活 Imee 输入法时生效（切换一次输入法即可）。菜单由 TSF 服务实时绘制，与这里的预览同源。").color(MUTED).size(11.5));
+        });
+    }
+
+    fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "运行诊断",
+            "检查词库来源、运行时、工作区、引擎和 TSF 注册。所有信息都来自真实文件与进程。",
+        );
+        let busy = self.task_rx.is_some();
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("引擎服务").color(INK).size(15.0).strong());
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let start = egui::Button::new(
+                    RichText::new("启动引擎").color(Color32::from_rgb(255, 250, 244)),
+                )
+                .fill(ACCENT)
+                .stroke(Stroke::NONE);
+                if ui.add_enabled(!busy, start).clicked() {
+                    self.start_engine();
+                }
+                let stop = egui::Button::new(RichText::new("停止引擎").color(INK))
+                    .fill(Color32::from_rgb(239, 233, 224))
+                    .stroke(Stroke::NONE);
+                if ui.add_enabled(!busy && self.ping.is_some(), stop).clicked() {
+                    self.stop_engine();
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("刷新状态").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    self.refresh();
+                    self.toast = Some(("状态已刷新。".into(), true));
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new(&self.task_label).color(MUTED).size(12.0));
+                }
+            });
+            ui.add_space(10.0);
+            match &self.ping {
+                Some((pid, ready, _)) => Self::banner(
+                    ui,
+                    &format!(
+                        "Rime 引擎在线 · pid {pid} · {}",
+                        if *ready {
+                            "可接收输入"
+                        } else {
+                            "尚未就绪"
+                        }
+                    ),
+                    *ready,
+                    true,
+                ),
+                None => Self::banner(
+                    ui,
+                    "引擎服务未运行。部署成功后会自动启动，也可以点击「启动引擎」。",
+                    false,
+                    true,
+                ),
+            }
+        });
+        ui.add_space(12.0);
+        if let Some((msg, ok)) = &self.toast {
+            Self::banner(ui, msg, *ok, false);
+            ui.add_space(12.0);
+        }
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("配置与运行时").color(INK).size(15.0).strong());
+            ui.add_space(8.0);
+            for (name, value) in [
+                ("配置目录", self.paths.home.display().to_string()),
+                ("设置文件", self.paths.settings.display().to_string()),
+                (
+                    "只读镜像 / 工作区",
+                    self.paths.workspace.display().to_string(),
+                ),
+                ("日志目录", self.paths.logs.display().to_string()),
+                ("万象来源", self.path_text.clone()),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).color(MUTED).size(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(value).color(INK).size(12.0).monospace(),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            ui.add_space(6.0);
+            match &self.runtime {
+                Ok(rt) => {
+                    ui.label(
+                        RichText::new(format!("rime.dll 正常 · {}", rt.dll.display()))
+                            .color(GREEN)
+                            .size(12.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("共享数据 · {}", rt.shared_data_dir.display()))
+                            .color(GREEN)
+                            .size(12.0),
+                    );
+                }
+                Err(e) => {
+                    ui.label(RichText::new(format!("× {e}")).color(RED).size(12.0));
+                }
+            }
+        });
+        ui.add_space(12.0);
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("最近一次部署").color(INK).size(15.0).strong());
+            ui.add_space(8.0);
+            match &self.report {
+                Some(r) => {
+                    Self::banner(
+                        ui,
+                        &format!(
+                            "{} · {} ms · 方案 {}",
+                            if r.success {
+                                "部署成功"
+                            } else {
+                                "部署失败"
+                            },
+                            r.duration_ms,
+                            r.enabled_schemas.join(", ")
+                        ),
+                        r.success,
+                        true,
+                    );
+                    if let Some(p) = &r.probe {
+                        ui.label(
+                            RichText::new(format!(
+                                "试打「{}」→ {} · 选项 {} 组 · Lua {}",
+                                p.sample_input,
+                                p.candidates.join(" / "),
+                                p.option_labels.len(),
+                                if p.lua_loaded {
+                                    "已加载"
+                                } else {
+                                    "未确认"
+                                }
+                            ))
+                            .color(MUTED)
+                            .size(12.0),
+                        );
+                    }
+                    for w in &r.warnings {
+                        ui.label(RichText::new(format!("提示：{w}")).color(AMBER).size(11.5));
+                    }
+                    for e in &r.errors {
+                        ui.label(RichText::new(e).color(RED).size(11.0).monospace());
+                    }
+                    if !r.log_files.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Rime 日志：{} 个文件已保存在日志目录。",
+                                r.log_files.len()
+                            ))
+                            .color(MUTED)
+                            .size(11.5),
+                        );
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("还没有部署记录。").color(MUTED).size(12.5));
+                }
+            }
+        });
+        ui.add_space(12.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("TSF 输入法组件与文件夹")
+                    .color(INK)
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+            let status = if self.tsf_registered {
+                "HKCU COM 注册存在 · 可用"
+            } else {
+                "尚未注册 Imee TSF 组件"
+            };
+            ui.label(
+                RichText::new(status)
+                    .color(if self.tsf_registered { GREEN } else { AMBER })
+                    .size(12.5),
+            );
+            ui.label(RichText::new("系统托盘/语言栏启用由安装脚本（管理员）完成；本机用户级 COM 注册可通过下方按钮或命令行执行。").color(MUTED).size(11.5));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("注册当前用户 TSF 组件").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    self.register_tsf();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("打开配置目录").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&self.paths.home)
+                        .spawn();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("打开日志目录").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&self.paths.logs)
+                        .spawn();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("打开万象源目录").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(self.path_text.trim())
+                        .spawn();
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_task(ctx);
+        // Pick up external changes (CLI deployment or palette saved on an earlier frame).
+        if self.need_inspect && self.task_rx.is_none() {
+            self.need_inspect = false;
+            self.inspection =
+                inspect_source(&PathBuf::from(self.path_text.trim())).map_err(|e| e.to_string());
+        }
+        self.sidebar(ctx);
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(32, 28)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.page {
+                            Page::Library => self.library_page(ui),
+                            Page::Menus => self.menus_page(ui),
+                            Page::Appearance => self.appearance_page(ui),
+                            Page::Diagnostics => self.diagnostics_page(ui),
+                        }
+                        ui.add_space(24.0);
+                    });
+            });
+    }
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (key, path) in [
+        ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
+        ("yahei-bold", r"C:\Windows\Fonts\msyhbd.ttc"),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                key.to_string(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(key.to_string());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(key.to_string());
+        }
+    }
+    ctx.set_fonts(fonts);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(239, 233, 224);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(230, 220, 205);
+    style.visuals.widgets.active.bg_fill = ACCENT_SOFT;
+    style.visuals.selection.bg_fill = ACCENT;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.hyperlink_color = ACCENT;
+    style.visuals.override_text_color = Some(INK);
+    ctx.set_style(style);
+}
+
+fn fetch_live_menu(paths: &AppPaths) -> Option<MenuModel> {
+    let mut endpoint = connect_pipe(&paths.pipe_name(), Duration::ZERO).ok()?;
+    let response: Response = endpoint.request(&Request::CreateSession).ok()?;
+    if !matches!(response, Response::Session { .. }) {
+        return None;
+    }
+    match endpoint.request::<_, Response>(&Request::GetMenu).ok()? {
+        Response::Menu(model) => Some(model),
+        _ => None,
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([920.0, 620.0])
+            .with_title("Imee · 万象输入法"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Imee · 万象输入法",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}

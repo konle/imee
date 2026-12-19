@@ -1,0 +1,362 @@
+# Imee · 万象输入法
+
+一款为 **万象词库（Wanxiang）** 而生的 Windows 原生输入法：底层就是真正的 **librime**，前端是独立实现的 **Text Services Framework（TSF）** 文本服务，候选窗和菜单由 Imee 自己绘制，不依赖小狼毫的界面，也不修改官方小狼毫或你的词库源目录。
+
+![Imee 候选窗：真实由万象 Pro / librime 产生的 xi an 候选](docs/assets/tsf-candidates.png)
+
+<p align="center"><sub>上图是 Imee TSF 候选窗在 RichEdit 中试打 <code>xian</code> 的实拍；候选、预编辑文本和注释全部来自运行中的 librime + 万象 Pro。</sub></p>
+
+## 为什么 YAML 现在真的变成了菜单
+
+万象方案把输入开关写在 `*.schema.yaml` 的 `switches:` 里，例如 `ascii_mode`、`charset_filter`、`s2s/s2t/s2hk/s2tw` 等。官方 Windows 前端只接管其中一部分，菜单是否出现、出现哪些项取决于前端自己的实现；如果只把 YAML 文件放进目录，并不保证每个配置都被呈现在菜单里。
+
+Imee 的做法不同：
+
+1. 只读镜像你手动指定的万象目录，让 **librime 自己完成** `__include` / `__patch`、`.custom.yaml`、词典编译、Lua 加载与语法模型挂载。
+2. 从编译后的有效方案读取 `schema.switches`（原始声明与 librime 合并后的结果都支持），并结合 `schema_list` 生成方案菜单。
+3. 运行时通过 librime 的 `get_option` 查询每个开关的真实激活状态，通过 `set_option` / `select_schema` 执行菜单操作，再把新状态返回给菜单重绘。
+
+本机实测的万象 Pro 菜单包含 **1 个方案入口 + 15 组开关**，其中包括三组多选一状态（原编码/有声调/无声调、注释关/辅助开/读音开、简体/通繁/港繁/臺繁）。菜单标题直接取自方案 `switcher.caption`（`「万象状态面板」`）。同一个 YAML 目录里的另外 5 个组件方案也被自动发现，可在设置里勾选启用并调整菜单顺序。
+
+![Imee 实时状态菜单，全部开关由万象 YAML 生成](docs/assets/tsf-menu.png)
+
+| 设置界面 | 实时菜单预览 |
+| --- | --- |
+| ![词库连接与部署](docs/assets/settings-library.png) | ![方案与菜单](docs/assets/settings-menus.png) |
+| ![外观设置](docs/assets/settings-appearance.png) | ![运行诊断](docs/assets/settings-diagnostics.png) |
+
+## 已实现的功能
+
+- **真实 Rime 引擎**：动态加载 `rime.dll` 的稳定 C API（`rime_get_api`、`RimeProcessKey`、`RimeGetContext` 等），不是重新实现拼音或解析词库。
+- **手动指定万象路径**：设置界面「浏览文件夹…」、`settings.json` 或 CLI `--wanxiang` 均可；默认自动发现 `%APPDATA%\Rime`，也支持任意位置（含中文路径）。
+- **兼容万象词库**：Pro/Base 方案、递归 YAML 补丁、Lua 模块（`lua_processor@`、`lua_translator@` 等）、OpenCC、`.gram` 语法模型、词典与用户词库全部由 librime 原生加载。本机实测加载了 16 个词库文件、28 个 Lua 脚本和 380 MiB 语法模型，`/wx` 万象版本指令产生 Lua 候选。
+- **不破坏源词库**：Imee 只读取源目录；所有编译产物与用户学习数据写入 `%LOCALAPPDATA%\Imee\rime`。同卷的大文件（`.gram`、词典、Lua 数据、OpenCC）使用 NTFS 硬链接复用，不重复占空间；也可跨盘复制。
+- **由 YAML 生成的动态菜单**：``Ctrl + ` `` 或右键候选窗呼出；方向键/Enter/Esc 与鼠标点选均可用，选择动作实时作用于 Rime 会话。
+- **自绘候选项**：暖纸/午夜/青瓷三套配色，支持候选序号、预编辑、注释、点击上屏、自动避开屏幕边缘，并提供三档缩放。
+- **解耦的进程架构**：TSF DLL 很薄，只做系统集成、输入捕获与 UI；重型 Lua/词典/语法模型运行在独立的 `imee-engine.exe` 中，避免把 Rime 状态带进宿主应用。
+- **部署后可验证**：部署流程最后会启动真实会话试打并检查候选、开关数量和 Lua；失败时保留 Rime 原生日志供诊断。
+
+## 安装与启动
+
+### 方式 A：双击图形安装程序（推荐）
+
+发布产物 **[Imee-Setup-0.1.2-win-x64.exe](dist/Imee-Setup-0.1.2-win-x64.exe)** 是单个约 10.8 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+
+![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
+
+1. **双击 `Imee-Setup-0.1.2-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
+   - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
+   - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
+   - 可选「登录 Windows 后自动启动 Rime 引擎」和「创建桌面快捷方式」，默认勾选。
+3. **点击「开始安装」**。进度页会逐步显示：释放 109 个文件 → 注册系统 TSF → 写入登录启动项/快捷方式 → 由 librime 部署真实词库 → 在普通用户完整性下启动后台引擎。首次部署通常约 30–60 秒，请保持窗口打开。
+4. **完成页直接给出切换快捷键**。看到成功标记和绿色状态后，按 `Win + Space` 选择 **Imee 万象输入法** 即可打字；点击「启动 Imee 设置」可打开图形设置，之后可从桌面快捷方式再次打开。
+
+安装器内部实际执行的关键动作：
+
+| 阶段 | 实际动作 |
+| --- | --- |
+| 释放文件 | 将内嵌载荷写到所选安装目录，覆盖旧版本程序；不改 `%LOCALAPPDATA%\Imee` 中的设置和学习词库 |
+| 注册输入法 | `imee-cli register-tsf` 写 HKLM x64 COM InprocServer32；调用官方 `ITfInputProcessorProfileMgr::RegisterProfile` 登记「Imee 万象输入法」（zh-CN，启用）；调用 `ITfCategoryMgr` 注册 TIP/键盘分类；调用 Windows `input.dll!InstallLayoutOrTip` 加入当前用户输入法列表 |
+| 自动启动 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ImeeEngine` 指向所选安装目录的引擎；不替换其他输入法 |
+| 部署词库 | `imee-cli deploy --wanxiang "<所选目录>" --no-start`：只读镜像、生成本地工作区、librime 编译、试打验证并写入用户设置 |
+| 启动运行 | 通过 Windows Explorer 以当前交互用户的普通完整性启动引擎，避免长期运行管理员权限的输入法后台；随后即可输入 |
+
+安装完成后可用 `%LOCALAPPDATA%\Imee\logs\engine.log` 与安装目录的 `imee-cli.exe status` 检查运行状态。若某阶段失败，安装器停留在可读的红色错误页并显示日志，可「返回修改」或「重新尝试」，不会把失败伪装成成功。
+
+![安装进度页面](docs/assets/setup-progress.png)
+
+![安装完成页面与快捷键提示](docs/assets/setup-done.png)
+
+> 上两张进度/成功图为 **界面预览构建（`DEV_PREVIEW`）** 的实拍，因此页面明确标注「预览」；它验证了页面流转、错误页、成功页和控件交互。正式安装 EXE 不包含预览分支，会真实执行上表的系统注册与部署。完整边界见下方「权限与验证说明」及 [TESTING.md](docs/TESTING.md)。
+
+### 从旧版原位升级
+
+直接双击新的 `Imee-Setup-0.1.2-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+
+- 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
+- 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
+- Windows 会锁住已被应用加载的 TSF DLL（例如已经激活过 Imee 的 Explorer、QQ 或终端宿主），无法可靠地热覆盖。因此从 0.1.1 起采用版本化 DLL：0.1.2 写入同目录的 `imee_tsf_0_1_2.dll`，并将系统注册指向它；旧的 `imee_tsf_0_1_1.dll` / `imee_tsf.dll` 留给正在运行的进程使用。新引擎和设置程序立即生效；**已经加载旧 DLL 的应用需要重启该应用或注销/重启 Windows 后才会换用新的长候选与注释排版**。建议升级后注销一次再登录，之后所有新宿主都加载 0.1.2 的 TSF。
+- 安装结束页会重新启动新引擎；随后可以用 `imee-cli saved-options` 查看旧状态是否已保留。
+
+### 用快捷键切换输入法
+
+- **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
+- **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
+- **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。
+- 安装后当前默认输入法保持不变。如果 `Win + Space` 列表里暂时只有原有输入法：等待几秒后重试，或在「设置 → 时间和语言 → 语言和区域 → 中文(简体，中国) → 语言选项 → 添加键盘」中确认 **Imee 万象输入法**；个别系统需要注销/重新登录刷新语言栏。
+
+### 卸载
+
+安装目录中带有 `uninstall.cmd` / `uninstall.ps1`（支持图形安装时选择的自定义目录）。双击卸载脚本会请求管理员权限，调用 `imee-cli unregister-tsf` 从当前用户输入法列表和系统 TSF 注销 Imee、移除 `ImeeEngine` 启动项并删除该安装目录。默认**保留** `%LOCALAPPDATA%\Imee` 中你的设置、学习词库和日志；加 `-RemoveUserData` 才清除它们。万象源目录从不会被卸载程序触碰。
+
+### 命令行/静默安装（可选）
+
+图形安装器是首选。需要自动化时，可把便携 zip 解压后从提升的管理员 PowerShell 运行无界面的 `install.ps1 -WanxiangPath "D:\Rime\wanxiang" -NoGui`（默认安装到 Program Files）。它和图形安装器共用同一套 `imee-cli register-tsf` 与部署逻辑；`install.cmd` 会自行请求 UAC。
+
+### 方式 B：免安装便携运行（开发/调试）
+
+解压 `Imee-0.1.2-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+
+```powershell
+# 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
+$env:IMEE_HOME = "$env:TEMP\imee-portable"
+.\dist\Imee\imee-cli.exe deploy --wanxiang "C:\Users\user\AppData\Roaming\Rime"
+
+# 启动图形设置；也可直接使用 CLI 试打
+.\dist\Imee\imee.exe
+.\dist\Imee\imee-cli.exe probe --text nihao
+```
+
+`IMEE_HOME` 会隔离设置、命名管道、工作镜像、日志与引擎进程。默认位置为 `%LOCALAPPDATA%\Imee`。
+
+## 配置：手动指定万象词库路径
+
+设置 →「万象词库」中的路径框可手动输入或点「浏览文件夹…」。也可以直接改 `%LOCALAPPDATA%\Imee\settings.json`：
+
+```json
+{
+  "wanxiang_path": "D:\\My Lexicons\\Rime",
+  "engine_path": null,
+  "shared_data_dir": null,
+  "enabled_schemas": ["wanxiang_pro"],
+  "palette": "ink",
+  "appearance": "light",
+  "show_comments": true,
+  "menu_hotkey": "Control+grave",
+  "candidate_scale": 1.0
+}
+```
+
+- `wanxiang_path`：**手动指定**的万象词库目录。它必须直接包含 `wanxiang_pro.schema.yaml`（或 `wanxiang.schema.yaml` 等）、`default.yaml`、`dicts/`、`lua/`；如果解压后多套了一层目录，请选里面真正那一层。
+- `engine_path` / `shared_data_dir`：可选，手动指定 `rime.dll` 和 Rime `data/`。不填时按 设置 → `IMEE_RIME_DLL` → 程序自带运行时 → 已安装小狼毫运行时的顺序自动定位。只指定万象路径即可复用本机 Weasel 的引擎。
+- `enabled_schemas`：菜单中启用的方案及顺序。可在设置 →「方案与菜单」里勾选/移除；Imee 只修改自己工作副本中 `default.custom.yaml` 的 `patch.schema_list`，其它 `__patch` / `_patch` / 按键补丁保持原样。
+- `palette`：`ink`（宣纸）、`midnight`（午夜）、`jade`（青瓷）；`candidate_scale` 为 0.8–1.4 的候选字号/间距缩放。
+
+### 源目录与 Imee 工作区的关系
+
+```text
+你手动指定的万象目录（只读）               Imee 数据目录 %LOCALAPPDATA%\Imee
+┌───────────────────────────┐             ┌─────────────────────────────────┐
+│ wanxiang_pro.schema.yaml  │ ── 小配置复制 ──▶ rime\wanxiang_pro.schema.yaml │
+│ default*.yaml / lua/…     │             │ rime\lua\…                      │
+│ dicts\*.dict.yaml (大文件) │ ══ 硬链接复用 ═══▶ rime\dicts\*.dict.yaml       │
+│ *.gram (语法模型)          │ ══ 硬链接复用 ═══▶ rime\*.gram                  │
+└───────────────────────────┘             │ rime\build\  ← librime 编译产物  │
+       从不写入、不改名、不删除              │ rime\*.userdb\ ← 用户学习数据    │
+                                          └─────────────────────────────────┘
+```
+
+- 首次部署会镜像源目录中除 `build/`、`*.userdb/`、`UpdateCache/`、`sync/` 等生成状态外的文件。
+- 再次部署为增量同步；源文件变化会更新镜像，源目录删除的资产只移除 Imee 镜像中的对应项。
+- 可写状态永远只发生在 Imee 自己的目录。默认 Imee 的引擎数据目录与官方小狼毫的 `%APPDATA%\Rime` 完全分离，两者可以共存。
+- 发布包内 `rime.dll` 和 `data/` 是未修改的 Weasel 运行时，许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 使用输入法
+
+| 操作 | 行为 |
+| --- | --- |
+| 普通输入、数字选词、空格/回车上屏、退格、Esc | 交由 Rime / 万象原方案处理，Imee 只把 Rime 的候选与最终上屏文本呈现给应用 |
+| 点击候选项 | 鼠标选择对应候选并提交到当前光标位置 |
+| ``Ctrl + ` ``（Control+grave） | 打开/收起实时状态菜单；即使尚未出现候选窗也能按 |
+| 右键候选窗 | 打开同一份动态菜单 |
+| 菜单中 `↑` / `↓` / `Home` / `End` | 选择菜单项 |
+| `Enter` / `Space` | 激活当前项：切换方案或在开关状态间循环 |
+| `←` / `→` | 在选中的多状态开关间前后移动 |
+| 鼠标点击开关状态 | 直接设置成点击的状态（例如点「通繁」） |
+| `Esc` | 关闭菜单并恢复候选窗（若仍在组词） |
+
+### 长候选不再被省略
+
+旧版本为了紧凑把每个候选文字限制在 260 逻辑像素，即使整句候选已经完全生成，也只显示前半段加「…」。0.1.1 起改为按真实自适应宽度布局：
+
+- 候选文字按 GDI 实测宽度完整绘制，上限不再是固定 260px，而是当前显示器的工作区宽度；候选窗随内容变宽，并自动夹取到屏幕内。
+- 同一行放不下其余短候选时整项换行，不会挤压或截断长句。
+- 实测输入 54 个键的小鹤双拼长句，真实 Rime 返回 27 字整句候选「这是一个长长长长长长的句子你看看这个是怎么做的这是鼠须」，候选窗自动扩展到 1799px 并完整显示，没有任何省略号。
+
+![长句候选完整显示，不再出现省略号](docs/assets/tsf-long-candidate.png)
+
+#### 0.1.2：拆分/提示注释与候选正文分层对齐
+
+开启「拆分开」或「提示开」后，Rime 会为候选返回第二条小字注释（拆字部件、注音、辅助码等）。旧绘制把 22px 正文与 12px 注释画在同一个 58px 高的格里：正文垂直居中后底部约到 42px，而注释却从 34px 开始，二者必然重叠约 8px，所以看起来「拆字飘在字上」。
+
+0.1.2 不只挪几个像素，而是把候选行改成两条互不重叠的基线带：
+
+- 有任一注释时行高由 58 增至 64（随字号缩放）；正文只在上方 4–39px 的带内垂直居中，注释放到下方 41–61px 的独立带内垂直居中，中间保留明确空隙，不再压到汉字下部笔画。
+- 注释字重仍为常规体但由 12px 微调到 12.5px，选中项用强调色、其余用次要色；没有注释的候选与有注释的候选正文对齐在同一上带，不再有的居中有的下沉。
+- 仅显示正文时仍保持原来的 48px 紧凑行高；注释开关关闭后不会保留多余空白。
+
+![拆分/提示注释与候选正文两条基线带](docs/assets/tsf-annotations.png)
+
+上图是 0.1.2 重建 DLL 在真实万象 Pro 中开启 `chaifen_switch` 与 `super_tips` 后输入 `ni` 的原生候选窗实拍（1040×186）：`你 / 泥 / 拟 / 腻 / 逆 / 奶茶` 正文上对齐，拆字/注音注释各在自己的下一行，无任何重叠。
+
+### 动态快捷键与开关固化
+
+万象的 `wanxiang_pro.schema.yaml` 在 `key_binder.bindings` 中已将一组按键绑定到 `toggle`。Imee 继续把这些键交给真实 librime 处理，所以使用条件与鼠须管/Rime 一致；同时 Imee 读取**编译后的有效 YAML**，在状态面板每一行右侧用强调色直接标出对应快捷键（见上方[实时菜单实拍](docs/assets/tsf-menu.png)）。本机当前万象配置实际解析到：
+
+| 开关/分组 | 万象原生快捷键 | 生效条件 | 切换效果 |
+| --- | --- | --- | --- |
+| `ascii_punct` | `Ctrl+Shift+3`（`#` 同键） | always | 中英文标点 |
+| `s2s/s2t/s2hk/s2tw` | `Ctrl+Shift+4`（`$` 同键） | always | `s2t` 简体/通繁 |
+| `english_chinese` | `Ctrl+E` | has_menu | 英译中翻译模式 |
+| `chaifen_switch` | `Ctrl+C` | has_menu | 拆分显示 |
+| `comment_off/fuzhu_hint/tone_hint` | `Ctrl+A` | has_menu | `fuzhu_hint` 辅助码提示 |
+| `raw_input/tone_display/full_pinyin` | `Ctrl+S` | has_menu | `tone_display` 声调显示 |
+| `super_tips` | `Ctrl+T` | has_menu | 超级提示/表情等 |
+| `charset_filter` | `Ctrl+G` | has_menu / composing | 大字集/小字集 |
+
+`has_menu` 即输入后已有候选列表时，与万象原生行为相同；其它未绑定快捷键的开关仍可在面板中用 `↑↓`、`Enter`、`←→` 或鼠标直接切换。如果以后你在万象的 `.custom.yaml` 覆盖或增加 `toggle` 绑定，Imee 编译后读取新绑定并显示在菜单右侧，无需改代码。
+
+**固化方式**（0.1.1 新增）：
+
+1. 用面板切换：TSF 的 `Enter`、左右方向键或点击状态会调用真实 `RimeSetOption`，成功后立即把规范化的开关值写入 `%LOCALAPPDATA%\Imee\state\options.json`。多选一组如 `s2s|s2t|s2hk|s2tw` 保存的是唯一激活的索引；完全互斥。
+2. 用原生快捷键切换：每次按键前后比较 librime 实际报告的开关值；快捷键确实造成变化时，同样写入该文件。实测 `Ctrl+T`、`Ctrl+A`、`Ctrl+S`、`Ctrl+G`、`Ctrl+E`、`Ctrl+Shift+4`、`Ctrl+Shift+3` 都能切换并自动记忆。
+3. 切换去微软拼音或其它输入法时，TSF 会关闭旧 Rime 会话；切回 Imee 创建新会话后，引擎立即重放该方案保存的全部开关值。关闭再打开宿主、重启 `imee-engine.exe` 同样恢复。
+4. 即使某个开关在原 YAML 中声明了 `reset:`（例如 `charset_filter reset:1`、`abbrev reset:1`、`english reset:1`），或鼠须管原生 `save_options` 不覆盖它，Imee 也会在会话启动后重新应用用户明确选择的值。**只在用户实际切换时记录**，自动重置不会被误存成新偏好。`ascii_mode` 中英文状态也会一并固化。
+5. 设置 →「方案与菜单」中的实时面板现在也是**可点击的**：点击状态后直接通过引擎执行并保存，提示「状态已改变并固定保存」；切回 Imee 输入时即恢复。未启动引擎时显示的是离线样式预览，按钮不可点击并有明确提示。
+
+查看/清除已固定状态：
+
+```powershell
+imee-cli saved-options                 # 列出各方案已固定的开关值
+imee-cli reset-options                 # 清除全部固定值，恢复万象 YAML 默认；运行中的引擎自动重启
+imee-cli reset-options --schema wanxiang_pro
+```
+
+关闭引擎后删除 `%LOCALAPPDATA%\Imee\state\options.json` 也能达到同样的清除效果。注意：退出 Imee 再重新登录不会丢失这些状态；只有当你在面板或快捷键中再次改变开关，或用上述命令/删除文件重置时才会变化。
+
+## 命令行工具
+
+`imee-cli.exe` 既是引擎控制器也是部署器，适合脚本化。
+
+```powershell
+imee-cli path                              # 显示 home/settings/rime/logs 路径
+imee-cli inspect --wanxiang "D:\Rime"      # 只读检查词库完整度，不写任何文件
+imee-cli deploy --wanxiang "D:\Rime"       # 停旧引擎→镜像→写菜单补丁→librime 编译→试打→启动引擎
+imee-cli deploy --wanxiang "D:\Rime" --schemas wanxiang_pro,wanxiang_english
+imee-cli doctor                            # 检查运行时、方案目录、引擎与最近部署
+imee-cli status                            # 简明状态
+imee-cli menu                              # 从运行中的会话读取实时 YAML 菜单（中文可读输出）
+imee-cli menu --json                       # 机器可读菜单模型
+imee-cli saved-options [--json]            # 查看用户固定保存的开关状态
+imee-cli reset-options [--schema ID]       # 清除固定状态，恢复 YAML 默认并重启引擎
+imee-cli probe --text "xian"               # 用真实引擎试打；--schema wanxiang_english 可切方案
+imee-cli start | stop                      # 启动/优雅停止引擎（写 userdb 后安全退出）
+imee-cli register-tsf --dll .\imee_tsf.dll # 注册 TSF；提升权限后才会被系统语言栏接受
+imee-cli unregister-tsf                    # 移除 Imee 的 TSF 注册
+```
+
+`imee-engine.exe` 由 GUI / TSF 自动在后台拉起，不需要手动运行。它用 `CreateProcessW` 以不继承句柄的分离方式启动，因此关闭终端不会停掉引擎，重定向输出也不会被常驻进程卡住。
+
+## 从源码构建
+
+环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。GUI 使用 `eframe/egui`，运行时读取系统自带的微软雅黑字体，无网络依赖。需要本机已安装 Weasel/librime 运行时（或手动提供 `rime.dll` 与 `data/`），见下方说明。
+
+### 一条命令从源码生成 Setup EXE
+
+在仓库根目录打开终端（cmd、PowerShell 均可），运行：
+
+```bat
+build.cmd
+```
+
+或者不经过 cmd 包装，直接运行 PowerShell 脚本：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
+```
+
+这条命令会从源码开始，依次自动完成：
+
+1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
+2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
+3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并从本机已安装的 Weasel 目录复制 librime 的 `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.2-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
+6. 输出最终产物与各自的 SHA-256 文件：
+   - **`dist\Imee-Setup-0.1.2-win-x64.exe`**：本次要的双击图形安装程序；
+   - `dist\Imee-Setup-0.1.2-win-x64.exe.sha256`；
+   - `dist\Imee-0.1.2-win-x64.zip` 及 `.sha256`；
+   - `dist\Imee\`：解压后的便携目录版本。
+
+构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。
+
+**运行时来源说明（重要）**：这个仓库包含 Imee 的全部 Rust/C#/安装器源码和打包脚本，但 **librime/Weasel 是第三方运行时，不从本仓库源码重编译**。默认脚本在 `C:\Program Files\Rime\` 下寻找最新含 `rime.dll` 的 Weasel 目录；本机自动找到 `weasel-0.17.4`，其中 `rime.dll`（librime 1.17.0）、`data/` 与 `LICENSE.txt` 被原样打包并内嵌到 Setup EXE。换机器时可以先安装 Weasel，或者传入运行时目录：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -RimeRuntimeDir "D:\Tools\weasel-0.17.4"
+```
+
+也可以设置环境变量 `IMEE_RIME_RUNTIME_DIR` 后运行 `build.cmd`。若目录中没有 `rime.dll`、`data\default.yaml` 或 C# 编译器，脚本会明确报错中止。生成物未签名；每次 `csc` 重新链接的 EXE 可能带不同时间戳/哈希，但对应 `.sha256` 始终由本次构建写入。
+
+只编译、不打包时可以使用常规 Cargo 命令：
+
+```powershell
+cargo test -p imee-core
+cargo build --workspace --release
+```
+
+- `target\release\imee.exe`：图形设置与部署中心（Windows 子系统）。
+- `target\release\imee-cli.exe`：命令行/诊断。
+- `target\release\imee-engine.exe`：常驻 Rime 引擎服务。
+- `target\release\imee_tsf.dll`：原生 TSF COM 文本服务（CDLL，导出 `DllGetClassObject`、`DllCanUnloadNow` 等）。
+
+### 代码结构
+
+```text
+crates/imee-core/     配置、YAML 目录/菜单生成、只读镜像、Rime C API FFI、协议、命名管道、TSF 注册
+crates/imee-engine/   常驻引擎：单个 RimeEngine + 每连接独立 RimeSession + 菜单动作执行
+crates/imee-tsf/      ITfTextInputProcessorEx / ITfKeyEventSink / ITfThreadMgrEventSink / ITfEditSession；
+                      GDI 候选窗与状态菜单；Win32 VK → X11 keysym；宿主崩溃隔离
+crates/imee-gui/      eframe 设置界面：词库、部署、方案/开关预览、外观、诊断
+crates/imee-cli/      CLI、注册/注销
+packaging/            ImeeSetup.cs（图形安装器源码）、setup.manifest、管理员安装/卸载脚本
+scripts/              build-release.ps1（发布构建与打包脚本）
+build.cmd             根目录一键构建入口
+tools/tsf-harness/    开发验证用 .NET WinForms/RichEdit TSF 宿主（非产品组件）
+tools/tsf-native-probe/ 本地线程 Profile 注册与 COM 激活的最小原生探针（非产品组件）
+docs/                 QA 记录与截图
+```
+
+### 运行时数据流
+
+```text
+应用（Win32/WinForms/UWP…）
+   │ 键盘/TSF 回调
+   ▼
+imee_tsf.dll（运行于宿主进程，仅此线程 UI）
+   │ 命名管道 %LOCALAPPDATA%\Imee 专属实例，长度≤… 的 JSON 行
+   ▼
+imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型）
+   │ RimeProcessKey / RimeGetContext / RimeSelectCandidateOnCurrentPage
+   └─ 提交文本、预编辑、候选、开关状态 → TSF 使用 ITfEditSession 写回应用
+```
+
+- Rime 的按键修饰位需要从 Weasel/ibus 风格展开为 librime 原生布局（尤其 Release 位在高 16 位）；Imee 引擎桥接层完成这一步，保证按下与抬起各只处理一次。
+- 候选窗/菜单是 `WS_POPUP | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` 的原生窗口，不抢焦点。绘制期间对重入 `WM_PAINT` 免疫，按键/菜单回调有 panic 边界，UI 缺陷不会带崩宿主。
+- 候选用 librime 返回的 `RimeMenu` 与 `select_labels` 原样呈现，序号补点（`1.`）只在显示时完成；Rime 自己的数字键选词逻辑保持不变。
+
+## 验证摘要
+
+详细证据、限制与复现步骤见 [docs/TESTING.md](docs/TESTING.md)。
+
+- `cargo test -p imee-core`：10 个测试通过（1 个库内单元测试 + 9 个集成测试），新增覆盖 `key_binder.bindings` 到面板快捷键的映射、分组开关记忆的原子读写/重置；其余覆盖万象 YAML 开关/选项组解析、librime 编译结果优先、方案补丁保留、只读镜像的硬链接/增量/清理、设置编码与隔离管道、非管理员时系统 TSF 注册被明确拒绝且不写 HKLM。
+- 真实词库：用本机 `C:\Users\user\AppData\Roaming\Rime` 的万象 Pro 部署，镜像 89 个源文件，librime 1.17.0 编译产出 `wanxiang_pro.prism.bin` / `table.bin` 等；直接试打与经常驻引擎试打均得到真实候选，`/wx` Lua 指令有响应。
+- 真实 TSF COM：用本机线程语言配置在 WinForms RichEdit 宿主激活 `imee_tsf.dll`。键盘输入 `nihao` + 空格得到 `你哈`；输入 `xian` 显示 6 个中文候选，鼠标点第 2 个候选上屏 `西岸`；``Ctrl + ` `` 打开 15 组开关菜单，`Enter` 将 `ascii_mode` 从中文切到英文；右键候选窗打开同一菜单；鼠标点选把注释组切到「辅助开」。
+- 图形安装器：正式 EXE 已编译并核验 PE x64 GUI 子系统、内嵌 `requireAdministrator` 清单、约10.8 MiB 单文件。`DEV_PREVIEW` 预览构建从真实嵌入载荷抽取到测试目录，109 个文件逐项核对，核心二进制与发布目录 SHA-256 一致；通过实际点击按钮验证了目录校验错误、进度条、模拟成功页。预览构建带明显「预览」标记，不执行系统注册。
+- 系统安装：随后由用户在提升的图形安装器中完成了真实安装到 `D:\Program Files\Imee`；本机可观察到 HKCU 启动项、HKLM x64 COM InProcServer32、由官方 `ITfInputProcessorProfileMgr` 写入的语言配置与两类键盘 TIP 分类，以及程序日志中来自实际应用线程的 `activated` 记录。用户提供的实际使用截图也确认系统输入法工作。`Win+Space` 等系统快捷键仍由 Windows 管理，第三方宿主兼容性按实际应用而异；ARM64/32 位不支持。
+
+## 已知边界
+
+- 目前是 **Windows x64**、每组 TSF 线程一个服务实例的原生 TIP；不提供 ARM64、x86 或 Linux/macOS 前端。
+- 应用内不显示带下划线的内联预编辑（composition）；预编辑与候选显示在 Imee 的独立自绘候选窗中，最终中文通过 TSF 编辑会话插入。对绝大多数输入框可用，但需要 IME 内联组合的个别游戏/远程桌面场景可能体验不同。
+- 菜单位置以 TSF 光标矩形为锚点，取不到时回退到鼠标位置；多显示器边缘做了工作区夹取。极多开关的自定义方案会按可用高度缩小菜单，但未实现滚轮长列表。
+- 菜单总开关目前固定识别 `Control+grave`，设置界面只展示不提供修改。各方案开关的动态快捷键来自万象 effective `key_binder.bindings`（当前为上面的 Ctrl+E/T/A/S/G 等），受 Rime 的 `when` 条件约束；Imee 没有另外占用全局热键。未声明 `toggle` 的开关目前只能通过面板切换，但面板切换后的值同样会固化。
+- 每个开关的固化值只在该方案再次激活时应用；清空或切回默认用 `reset-options`。若手动编辑 `options.json` 期间引擎正在运行，需要重启引擎才会重新读取。
+- `Win+Space`、`Ctrl+Shift`、`Alt+Shift` 是 Windows 自己的输入法/键盘切换机制，Imee 只负责正确注册并被系统列出；不同 Windows 版本或用户自定义按键可能导致列表顺序/循环行为不同。安装器不会强制把 Imee 设为默认输入法。
+- 发布包未签名，SmartScreen 可能在首次运行时提示；这不影响本地构建与使用。发布前如需分发请自行签名。
+- Imee 是独立项目，与 Rime/Weasel/万象官方无隶属关系；商标和第三方许可归各自所有者。
+
+## License
+
+Imee 源码：MIT（[LICENSE](LICENSE)）。随包的 librime/Weasel 运行时与预设数据遵循其上游许可（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。万象词库不随包分发。

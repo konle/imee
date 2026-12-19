@@ -1,0 +1,570 @@
+//! Registration of Imee's out-of-process TSF text service.
+//!
+//! There are two deliberately separate scopes:
+//! * current-user COM metadata (HKCU), useful for development and local probes;
+//! * machine TSF registration (elevated): COM server + official
+//!   `ITfInputProcessorProfileMgr::RegisterProfile`, `ITfCategoryMgr` categories
+//!   and `InstallLayoutOrTip` for the signed-in user's keyboard list.
+//!
+//! The machine path mirrors the sequence used by Rime Weasel's own TSF server,
+//! but uses only the stable public Windows APIs. It never touches other TIPs.
+
+use crate::config::clean_path;
+use crate::error::{ImeeError, Result};
+use crate::{TSF_CLSID, TSF_LANGID, TSF_PROFILE_GUID};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegSetValueExW,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hive_label(root: HKEY) -> &'static str {
+    if root == HKEY_LOCAL_MACHINE {
+        "HKLM"
+    } else {
+        "HKCU"
+    }
+}
+
+fn reg_create(root: HKEY, subkey: &str) -> Result<HKEY> {
+    let w = wide(subkey);
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            root,
+            w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        let hint = if status == 5 {
+            "；需要管理员权限"
+        } else {
+            ""
+        };
+        return Err(ImeeError::Other(format!(
+            "无法写入注册表项 {}\\{subkey}（错误 {status}{hint}）",
+            hive_label(root)
+        )));
+    }
+    Ok(key)
+}
+
+fn reg_set_sz(root: HKEY, subkey: &str, name: &str, value: &str) -> Result<()> {
+    let key = reg_create(root, subkey)?;
+    let name_w = wide(name);
+    let value_w = wide(value);
+    let bytes = (value_w.len() * 2) as u32;
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            name_w.as_ptr(),
+            0,
+            REG_SZ,
+            value_w.as_ptr() as *const u8,
+            bytes,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(ImeeError::Other(format!(
+            "写入注册表值 {}\\{subkey}\\{name} 失败（错误 {status}）",
+            hive_label(root)
+        )));
+    }
+    Ok(())
+}
+
+fn reg_set_dword(root: HKEY, subkey: &str, name: &str, value: u32) -> Result<()> {
+    let key = reg_create(root, subkey)?;
+    let name_w = wide(name);
+    let data = value.to_le_bytes();
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            name_w.as_ptr(),
+            0,
+            REG_DWORD,
+            data.as_ptr(),
+            data.len() as u32,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(ImeeError::Other(format!(
+            "写入注册表值 {}\\{subkey}\\{name} 失败（错误 {status}）",
+            hive_label(root)
+        )));
+    }
+    Ok(())
+}
+
+fn reg_delete_tree(root: HKEY, subkey: &str) -> Result<()> {
+    let w = wide(subkey);
+    let status = unsafe { RegDeleteTreeW(root, w.as_ptr()) };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        let hint = if status == 5 {
+            "；需要管理员权限"
+        } else {
+            ""
+        };
+        return Err(ImeeError::Other(format!(
+            "清理注册表项 {}\\{subkey} 失败（错误 {status}{hint}）",
+            hive_label(root)
+        )));
+    }
+    Ok(())
+}
+
+fn reg_delete_key(root: HKEY, subkey: &str) {
+    let w = wide(subkey);
+    unsafe { RegDeleteKeyW(root, w.as_ptr()) };
+}
+
+fn clsid_key() -> String {
+    format!("Software\\Classes\\CLSID\\{TSF_CLSID}")
+}
+
+fn tip_key() -> String {
+    format!("Software\\Microsoft\\CTF\\TIP\\{TSF_CLSID}")
+}
+
+fn prepare_dll(dll: &Path) -> Result<(PathBuf, String)> {
+    let dll = clean_path(
+        std::fs::canonicalize(dll)
+            .map_err(|e| ImeeError::Other(format!("找不到 TSF 组件 {}：{e}", dll.display())))?,
+    );
+    if !dll.is_file() {
+        return Err(ImeeError::Other(format!(
+            "TSF 组件不存在：{}",
+            dll.display()
+        )));
+    }
+    let dll_s = dll.to_string_lossy().into_owned();
+    Ok((dll, dll_s))
+}
+
+fn write_com_registration(root: HKEY, dll: &str) -> Result<()> {
+    let cls = clsid_key();
+    reg_set_sz(root, &cls, "", "Imee Text Service")?;
+    reg_set_sz(root, &format!("{cls}\\InprocServer32"), "", dll)?;
+    reg_set_sz(
+        root,
+        &format!("{cls}\\InprocServer32"),
+        "ThreadingModel",
+        "Apartment",
+    )?;
+    Ok(())
+}
+
+/// Write the COM in-proc server registration for the current user (HKCU).
+/// This alone does not publish a keyboard profile; use [`register_system`]
+/// from an elevated installer to register the input method with Windows.
+pub fn register_tsf(dll: &Path) -> Result<()> {
+    let (_, dll_s) = prepare_dll(dll)?;
+    write_com_registration(HKEY_CURRENT_USER, &dll_s)?;
+    // Optional HKCU profile hints. They are not a substitute for the official
+    // elevated registration, but make in-process/local-thread development
+    // hosts discover the COM class without writing machine state.
+    let profile = format!(
+        "{}\\LanguageProfile\\0x{TSF_LANGID:08x}\\{TSF_PROFILE_GUID}",
+        tip_key()
+    );
+    reg_set_sz(
+        HKEY_CURRENT_USER,
+        &profile,
+        "Description",
+        "Imee 万象输入法",
+    )?;
+    reg_set_sz(HKEY_CURRENT_USER, &profile, "IconFile", &dll_s)?;
+    reg_set_dword(HKEY_CURRENT_USER, &profile, "IconIndex", 0)?;
+    reg_set_dword(HKEY_CURRENT_USER, &profile, "Enable", 1)?;
+    for category in DEV_PROFILE_CATEGORIES {
+        reg_set_sz(
+            HKEY_CURRENT_USER,
+            &format!("{}\\Category\\Category\\{category}\\{TSF_CLSID}", tip_key()),
+            "",
+            "",
+        )?;
+        reg_set_sz(
+            HKEY_CURRENT_USER,
+            &format!("{}\\Category\\Item\\{TSF_CLSID}\\{category}", tip_key()),
+            "",
+            "",
+        )?;
+    }
+    Ok(())
+}
+
+const DEV_PROFILE_CATEGORIES: [&str; 5] = [
+    "{34745C63-B2F0-4784-8B67-5E12C8701A31}",
+    "{49D2F9CF-1F5E-11D7-A6D3-00065B84435C}",
+    "{CCF05DD7-4A87-11D7-A6E2-00065B84435C}",
+    "{13A016DF-560B-46CD-947A-4C3AF1E0E35D}",
+    "{25504FB4-7BAB-4BC1-9C69-CF81890F0EF5}",
+];
+
+/// Remove only Imee's HKCU COM and legacy profile entries.
+pub fn unregister() -> Result<()> {
+    reg_delete_tree(HKEY_CURRENT_USER, &tip_key())?;
+    reg_delete_tree(HKEY_CURRENT_USER, &clsid_key())?;
+    reg_delete_key(
+        HKEY_CURRENT_USER,
+        "Software\\Microsoft\\CTF\\TIP\\{8E4B1F3A-2D76-4C9B-A7E1-5F0C3D8B6A21}\\LanguageProfile",
+    );
+    Ok(())
+}
+
+/// True when Imee's COM server registration exists in the current user's hive.
+pub fn is_registered() -> bool {
+    registry_key_exists(
+        HKEY_CURRENT_USER,
+        &format!("{}\\InprocServer32", clsid_key()),
+    )
+}
+
+/// True when Imee's COM server is registered in the machine hive.
+pub fn is_registered_machine() -> bool {
+    registry_key_exists(
+        HKEY_LOCAL_MACHINE,
+        &format!("{}\\InprocServer32", clsid_key()),
+    )
+}
+
+fn registry_key_exists(root: HKEY, key: &str) -> bool {
+    let w = wide(key);
+    let mut handle: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        windows_sys::Win32::System::Registry::RegOpenKeyExW(
+            root,
+            w.as_ptr(),
+            0,
+            windows_sys::Win32::System::Registry::KEY_READ,
+            &mut handle,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        unsafe { RegCloseKey(handle) };
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether this process has an elevated administrator token.
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn enter() -> Self {
+        // S_OK and S_FALSE both require a matching CoUninitialize; a changed
+        // threading model returns an error and must not be balanced.
+        let hr = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+fn imee_guids() -> (windows::core::GUID, windows::core::GUID) {
+    (
+        windows::core::GUID::from_u128(0x8e4b1f3a_2d76_4c9b_a7e1_5f0c3d8b6a21),
+        windows::core::GUID::from_u128(0xd1c6b52e_9c4a_4d77_8f0d_9c4e7a2b1f63),
+    )
+}
+
+fn profile_categories() -> [windows::core::GUID; 2] {
+    use windows::Win32::UI::TextServices::{GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD};
+    [GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD]
+}
+
+fn publish_profile(dll: &Path) -> std::result::Result<usize, String> {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
+    use windows::Win32::UI::TextServices::{
+        CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
+        ITfInputProcessorProfileMgr,
+    };
+    let (clsid, profile) = imee_guids();
+    let desc: Vec<u16> = "Imee 万象输入法".encode_utf16().collect();
+    let icon: Vec<u16> = dll.to_string_lossy().encode_utf16().collect();
+    unsafe {
+        let mgr: ITfInputProcessorProfileMgr =
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("无法连接 Windows TSF 配置管理器：{e}"))?;
+        mgr.RegisterProfile(
+            &clsid,
+            TSF_LANGID,
+            &profile,
+            &desc,
+            &icon,
+            0,
+            HKL(std::ptr::null_mut()),
+            0,
+            BOOL(1),
+            0,
+        )
+        .map_err(|e| {
+            if is_elevated() {
+                format!("Windows 拒绝了 TSF 语言配置注册：{e}")
+            } else {
+                format!("TSF 语言配置注册需要管理员权限：{e}")
+            }
+        })?;
+
+        let categories: ITfCategoryMgr =
+            CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("无法连接 Windows TSF 分类管理器：{e}"))?;
+        let mut count = 0usize;
+        for category in profile_categories() {
+            if let Err(e) = categories.RegisterCategory(
+                std::ptr::from_ref(&clsid),
+                std::ptr::from_ref(&category),
+                std::ptr::from_ref(&clsid),
+            ) {
+                let _ = mgr.UnregisterProfile(&clsid, TSF_LANGID, &profile, 0);
+                return Err(format!("注册键盘 TSF 分类失败：{e}"));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+fn unpublish_profile() -> (bool, bool) {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::TextServices::{
+        CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
+        ITfInputProcessorProfileMgr,
+    };
+    let (clsid, profile) = imee_guids();
+    unsafe {
+        let mut categories_removed = false;
+        if let Ok(categories) =
+            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+        {
+            categories_removed = true;
+            for category in profile_categories() {
+                if categories
+                    .UnregisterCategory(
+                        &clsid,
+                        std::ptr::from_ref(&category),
+                        std::ptr::from_ref(&clsid),
+                    )
+                    .is_err()
+                {
+                    categories_removed = false;
+                }
+            }
+        }
+        let mut profile_removed = false;
+        if let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+            &CLSID_TF_InputProcessorProfiles,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            profile_removed = mgr
+                .UnregisterProfile(&clsid, TSF_LANGID, &profile, 0)
+                .is_ok();
+        }
+        (profile_removed, categories_removed)
+    }
+}
+
+/// Add or remove Imee from the signed-in user's keyboard/input list.
+/// `input.dll` is the same API used by Windows Settings and other IME installers.
+fn install_layout_or_tip(tip: &str, enable: bool) -> bool {
+    let tip_w = wide(tip);
+    let dll_name = wide("input.dll");
+    unsafe {
+        let module = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(dll_name.as_ptr());
+        if module.is_null() {
+            return false;
+        }
+        let symbol = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module,
+            c"InstallLayoutOrTip".as_ptr() as *const u8,
+        );
+        let mut ok = false;
+        if let Some(symbol) = symbol {
+            let function: unsafe extern "system" fn(*const u16, u32) -> i32 =
+                std::mem::transmute(symbol);
+            ok = function(tip_w.as_ptr(), if enable { 0 } else { 0x0000_0001 }) != 0;
+        }
+        windows_sys::Win32::Foundation::FreeLibrary(module);
+        ok
+    }
+}
+
+/// Result of a real machine-wide TSF installation.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SystemRegistration {
+    pub dll: PathBuf,
+    pub elevation: bool,
+    pub machine_com: bool,
+    pub profile_registered: bool,
+    pub categories_registered: usize,
+    pub added_to_input_list: bool,
+    pub tip: String,
+}
+
+/// Register Imee into the Windows input-method list. Must run elevated.
+/// Writes the x64 COM server and keyboard TIP profile to HKLM through the
+/// official TSF managers, then enables the profile for the current user.
+pub fn register_system(dll: &Path) -> Result<SystemRegistration> {
+    let (dll, dll_s) = prepare_dll(dll)?;
+    if !is_elevated() {
+        return Err(ImeeError::Other(
+            "注册到系统输入法列表需要管理员权限，请从安装程序或“以管理员身份运行”执行".into(),
+        ));
+    }
+    write_com_registration(HKEY_LOCAL_MACHINE, &dll_s)?;
+    let _com = ComApartment::enter();
+    let categories = match publish_profile(&dll) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_key());
+            return Err(ImeeError::Other(e));
+        }
+    };
+    let tip = input_method_tip();
+    let added = install_layout_or_tip(&tip, true);
+    Ok(SystemRegistration {
+        dll,
+        elevation: true,
+        machine_com: true,
+        profile_registered: true,
+        categories_registered: categories,
+        added_to_input_list: added,
+        tip,
+    })
+}
+
+/// Info returned after removing the machine-wide registration.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SystemRemoval {
+    pub profile_removed: bool,
+    pub machine_com_removed: bool,
+    pub input_list_updated: bool,
+}
+
+/// Remove Imee's TIP profile, keyboard categories and HKLM COM registration.
+/// Other input methods and the user's Wanxiang source directory are untouched.
+pub fn unregister_system() -> Result<SystemRemoval> {
+    if !is_elevated() {
+        return Err(ImeeError::Other("注销系统输入法需要管理员权限".into()));
+    }
+    let _com = ComApartment::enter();
+    let (profile_removed, _categories_removed) = unpublish_profile();
+    let input_list_updated = install_layout_or_tip(&input_method_tip(), false);
+    let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, &tip_key());
+    reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_key())?;
+    Ok(SystemRemoval {
+        profile_removed,
+        machine_com_removed: !registry_key_exists(
+            HKEY_LOCAL_MACHINE,
+            &format!("{}\\InprocServer32", clsid_key()),
+        ),
+        input_list_updated,
+    })
+}
+
+/// Locate the DLL containing this code; used by DllRegisterServer.
+pub fn register_inproc() -> Result<()> {
+    let dll = current_module_path(register_inproc as *const () as *const u16)?;
+    if is_elevated() {
+        register_system(&dll).map(|_| ())
+    } else {
+        register_tsf(&dll)
+    }
+}
+
+/// Called by DllUnregisterServer. Elevation selects the matching scope.
+pub fn unregister_inproc() -> Result<()> {
+    if is_elevated() {
+        unregister_system().map(|_| ())
+    } else {
+        unregister()
+    }
+}
+
+pub fn current_module_path(address: *const u16) -> Result<PathBuf> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    let mut module: HMODULE = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address,
+            &mut module,
+        )
+    };
+    if ok == 0 {
+        return Err(ImeeError::Other("GetModuleHandleExW 失败".into()));
+    }
+    let mut buf = vec![0u16; 32768];
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(ImeeError::Other("GetModuleFileNameW 失败".into()));
+    }
+    buf.truncate(len);
+    Ok(PathBuf::from(OsString::from_wide(&buf)))
+}
+
+/// Build the TIP profile identifier understood by language-list APIs.
+pub fn input_method_tip() -> String {
+    format!("{TSF_LANGID:04x}:{TSF_CLSID}{TSF_PROFILE_GUID}")
+}

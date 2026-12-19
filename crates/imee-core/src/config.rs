@@ -1,0 +1,167 @@
+use crate::error::{ImeeError, IoContext, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// User-editable settings. Stored as pretty JSON in `<home>/settings.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Path to the user's Wanxiang (万象) Rime directory. Never modified by Imee.
+    pub wanxiang_path: Option<PathBuf>,
+    /// Optional explicit librime DLL path. Auto-detected when absent.
+    pub engine_path: Option<PathBuf>,
+    /// Optional explicit Rime shared-data directory. Auto-detected when absent.
+    pub shared_data_dir: Option<PathBuf>,
+    /// Enabled schemas, in menu order. `None` means "inherit source default.yaml".
+    pub enabled_schemas: Option<Vec<String>>,
+    /// Candidate window palette: "ink" (warm paper), "midnight" (dark), "jade" (green).
+    pub palette: String,
+    /// Accent used by the settings app: "auto", "light" or "dark".
+    pub appearance: String,
+    pub show_comments: bool,
+    pub menu_hotkey: String,
+    pub candidate_scale: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            wanxiang_path: auto_detect_wanxiang(),
+            engine_path: None,
+            shared_data_dir: None,
+            enabled_schemas: None,
+            palette: "ink".into(),
+            appearance: "light".into(),
+            show_comments: true,
+            menu_hotkey: "Control+grave".into(),
+            candidate_scale: 1.0,
+        }
+    }
+}
+
+fn auto_detect_wanxiang() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("IMEE_WANXIANG_PATH") {
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    let roaming = std::env::var_os("APPDATA")?;
+    let candidate = PathBuf::from(roaming).join("Rime");
+    if candidate.join("wanxiang_pro.schema.yaml").is_file()
+        || candidate.join("wanxiang.schema.yaml").is_file()
+    {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AppPaths {
+    pub home: PathBuf,
+    pub settings: PathBuf,
+    pub workspace: PathBuf,
+    pub logs: PathBuf,
+    pub state: PathBuf,
+    pub catalog: PathBuf,
+    pub mirror_manifest: PathBuf,
+    /// Durable user-selected Rime/Wanxiang switch states (per schema).
+    pub options: PathBuf,
+    pub pid_file: PathBuf,
+    pub deploy_report: PathBuf,
+}
+
+impl AppPaths {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        let home = home.into();
+        Self {
+            workspace: home.join("rime"),
+            logs: home.join("logs"),
+            state: home.join("state"),
+            settings: home.join("settings.json"),
+            catalog: home.join("state").join("catalog.json"),
+            mirror_manifest: home.join("state").join("mirror.json"),
+            options: home.join("state").join("options.json"),
+            pid_file: home.join("state").join("engine.pid"),
+            deploy_report: home.join("state").join("deploy-report.json"),
+            home,
+        }
+    }
+
+    /// Resolve `%IMEE_HOME%` or `%LOCALAPPDATA%\Imee`. An explicit environment
+    /// override keeps development/test instances isolated from the installed one.
+    pub fn discover() -> Self {
+        if let Some(raw) = std::env::var_os("IMEE_HOME") {
+            if !raw.is_empty() {
+                return Self::new(PathBuf::from(raw));
+            }
+        }
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::new(base.join("Imee"))
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        for dir in [&self.home, &self.state, &self.logs] {
+            std::fs::create_dir_all(dir).at(dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> Result<Settings> {
+        if !self.settings.is_file() {
+            return Ok(Settings::default());
+        }
+        let text = std::fs::read_to_string(&self.settings).at(&self.settings)?;
+        serde_json::from_str(&text)
+            .map_err(|e| ImeeError::Config(format!("{}: {e}", self.settings.display())))
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        self.ensure_dirs()?;
+        let body =
+            serde_json::to_string_pretty(settings).map_err(|e| ImeeError::Config(e.to_string()))?;
+        let tmp = self.settings.with_extension("json.tmp");
+        std::fs::write(&tmp, format!("{body}\n")).at(&tmp)?;
+        std::fs::rename(&tmp, &self.settings).at(&self.settings)?;
+        Ok(())
+    }
+
+    /// Per-home named pipe so test instances never talk to the installed daemon.
+    pub fn pipe_name(&self) -> String {
+        let normalized = self.home.to_string_lossy().to_lowercase();
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in normalized.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!(r"\\.\pipe\imee-engine-{hash:016x}")
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        std::fs::read_to_string(&self.pid_file)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+}
+
+pub fn settings_path_for(home: &Path) -> PathBuf {
+    home.join("settings.json")
+}
+
+/// Remove Windows' `\\?\` verbatim prefix for display and storage.
+pub fn clean_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}

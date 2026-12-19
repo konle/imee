@@ -1,0 +1,17 @@
+[package]
+name = "imee-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Configuration, Wanxiang workspace, Rime FFI and IPC shared by Imee"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+windows.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
