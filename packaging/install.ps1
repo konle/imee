@@ -72,6 +72,11 @@ if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out
 $engine = Join-Path $InstallDir "imee-engine.exe"
 $homeDir = Join-Path $env:LOCALAPPDATA "Imee"
 Set-ItemProperty -Path $runKey -Name "ImeeEngine" -Value ('"' + $engine + '" --home "' + $homeDir + '"')
+$tray = Join-Path $InstallDir "imee-tray.exe"
+if (Test-Path -LiteralPath $tray) {
+    Set-ItemProperty -Path $runKey -Name "ImeeTray" -Value ('"' + $tray + '" --home "' + $homeDir + '"')
+    Start-Process -FilePath $tray -ArgumentList @("--home", $homeDir) -ErrorAction SilentlyContinue
+}
 
 if ($WanxiangPath) {
     Write-Host "Deploying Wanxiang from $WanxiangPath (first build can take about a minute) ..."

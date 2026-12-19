@@ -40,11 +40,11 @@ Imee 的做法不同：
 
 ### 方式 A：双击图形安装程序（推荐）
 
-发布产物 **[Imee-Setup-0.1.2-win-x64.exe](dist/Imee-Setup-0.1.2-win-x64.exe)** 是单个约 10.8 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+发布产物 **[Imee-Setup-0.1.3-win-x64.exe](dist/Imee-Setup-0.1.3-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
 
 ![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
 
-1. **双击 `Imee-Setup-0.1.2-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+1. **双击 `Imee-Setup-0.1.3-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
 2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
    - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
    - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
@@ -72,14 +72,22 @@ Imee 的做法不同：
 
 ### 从旧版原位升级
 
-直接双击新的 `Imee-Setup-0.1.2-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+直接双击新的 `Imee-Setup-0.1.3-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
 
 - 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
 - 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
-- Windows 会锁住已被应用加载的 TSF DLL（例如已经激活过 Imee 的 Explorer、QQ 或终端宿主），无法可靠地热覆盖。因此从 0.1.1 起采用版本化 DLL：0.1.2 写入同目录的 `imee_tsf_0_1_2.dll`，并将系统注册指向它；旧的 `imee_tsf_0_1_1.dll` / `imee_tsf.dll` 留给正在运行的进程使用。新引擎和设置程序立即生效；**已经加载旧 DLL 的应用需要重启该应用或注销/重启 Windows 后才会换用新的长候选与注释排版**。建议升级后注销一次再登录，之后所有新宿主都加载 0.1.2 的 TSF。
+- Windows 会锁住已被应用加载的 TSF DLL（例如已经激活过 Imee 的 Explorer、QQ 或终端宿主），无法可靠地热覆盖。因此从 0.1.1 起采用版本化 DLL：0.1.3 写入同目录的 `imee_tsf_0_1_3.dll`，并将系统注册指向它；旧 DLL 留给正在运行的进程使用。引擎、托盘和设置程序可立即更新；**已经加载旧候选窗代码的宿主需要正常退出该应用（或注销一次）才会换用新的注释排版**。这是从实验版 0.1.2 的一次性迁移限制；完全脱离宿主热更新需要把绘制移到常驻 UI 进程，见 [架构说明](docs/ARCHITECTURE.md)。
 - 安装结束页会重新启动新引擎；随后可以用 `imee-cli saved-options` 查看旧状态是否已保留。
 
 ### 用快捷键切换输入法
+
+### 0.1.3：右键快捷菜单、托盘与热重启引擎
+
+- **候选窗右键**不再直接铺开长面板，而是打开 Windows 原生快捷菜单：顶部「万象拼音 PRO · 中文/英文」子菜单按编译后的 YAML 动态生成全部开关；二态项显示复选标记，三态/四态组（原编码/声调、注释模式、简繁）自动成为单选二级菜单。无候选时仍用 ``Ctrl + ` ``（也列在菜单第一项）打开完整状态面板。
+- 菜单操作包括「打开状态面板…」「打开 Imee 设置…」「重启引擎」「重载界面与配置」。重启会先取消当前未上屏的 preedit、优雅停止并拉起新引擎，下一次按键自动重连；已经上屏的文字、用户词库和持久化开关不受影响。重载会重新读取配色、字号、注释配置并重建会话。
+- 新托盘宿主 `imee-tray.exe` 与候选窗共享同一份原生动态菜单。托盘右键打开菜单，左键打开设置；安装器将其加入当前用户登录启动项 `ImeeTray`，升级时会关闭旧托盘进程。Windows 默认可能把新图标收在任务栏 `^` 隐藏区，可在任务栏设置中固定显示。
+- 引擎成为开关状态的发布中心：托盘、设置预览或右键菜单修改后，立即同步到同一方案所有仍存活的 TSF 会话，包括正在组词的会话，不需要切走再切回。原生快捷键仍由真实 librime 处理，变化后同样广播。
+- `imee-cli restart` 可在不注销的情况下完成引擎热重启。升级 0.1.3 时已在 Explorer/QQ 等进程内加载的 **0.1.2 TSF DLL 不能在原进程内热替换**，正常退出该应用后新进程就会加载版本化的 `imee_tsf_0_1_3.dll`；不需要注销 Windows。为何仍有一轮宿主更新、以及后续把可热更新 UI 完全移出 TSF 的方案，详见 [架构说明](docs/ARCHITECTURE.md)。
 
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
@@ -96,7 +104,7 @@ Imee 的做法不同：
 
 ### 方式 B：免安装便携运行（开发/调试）
 
-解压 `Imee-0.1.2-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+解压 `Imee-0.1.3-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
 
 ```powershell
 # 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
@@ -271,12 +279,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
 2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
 3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并从本机已安装的 Weasel 目录复制 librime 的 `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
-4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.2-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.3-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
-   - **`dist\Imee-Setup-0.1.2-win-x64.exe`**：本次要的双击图形安装程序；
-   - `dist\Imee-Setup-0.1.2-win-x64.exe.sha256`；
-   - `dist\Imee-0.1.2-win-x64.zip` 及 `.sha256`；
+   - **`dist\Imee-Setup-0.1.3-win-x64.exe`**：本次要的双击图形安装程序；
+   - `dist\Imee-Setup-0.1.3-win-x64.exe.sha256`；
+   - `dist\Imee-0.1.3-win-x64.zip` 及 `.sha256`；
    - `dist\Imee\`：解压后的便携目录版本。
 
 构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。

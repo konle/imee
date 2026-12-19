@@ -1,0 +1,14 @@
+[package]
+name = "imee-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Imee Windows notification-area host and shared dynamic context menu"
+
+[[bin]]
+name = "imee-tray"
+path = "src/main.rs"
+
+[dependencies]
+imee-core = { path = "../imee-core" }
+windows.workspace = true

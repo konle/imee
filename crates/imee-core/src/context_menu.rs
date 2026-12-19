@@ -2,7 +2,7 @@
 //! Its schema section is rebuilt from the engine's compiled YAML model on every
 //! open, so custom schemes and Wanxiang releases need no code changes here.
 
-use imee_core::protocol::MenuModel;
+use crate::protocol::MenuModel;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP,

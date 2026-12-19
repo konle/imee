@@ -4,6 +4,8 @@
 pub mod catalog;
 pub mod client;
 pub mod config;
+#[cfg(windows)]
+pub mod context_menu;
 pub mod deploy;
 pub mod engine;
 pub mod error;

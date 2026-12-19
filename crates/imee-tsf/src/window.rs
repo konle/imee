@@ -455,8 +455,11 @@ unsafe extern "system" fn candidate_proc(
                         // the window's own UI thread so the native menu can run
                         // its modal loop; re-entrant focus callbacks are guarded
                         // by try_borrow_mut and never unwind across extern "system".
-                        let cmd = crate::context::execute_context_command(owner.0 as usize, &model);
-                        let action = crate::context::decode_context_command(cmd);
+                        let cmd = imee_core::context_menu::execute_context_command(
+                            owner.0 as usize,
+                            &model,
+                        );
+                        let action = imee_core::context_menu::decode_context_command(cmd);
                         if let Ok(mut inner) = rc.try_borrow_mut() {
                             inner.finish_context_menu(action);
                         }

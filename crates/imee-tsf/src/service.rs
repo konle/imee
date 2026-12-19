@@ -1,10 +1,10 @@
 //! TSF text service: Rime RPC client, key routing, commit edit sessions and menu logic.
 
-use crate::context::ContextAction;
 use crate::keys::{self, ALT_MASK, CONTROL_MASK, GRAVE};
 use crate::window::{self, MenuHit};
 use imee_core::client::{restart_daemon_with, spawn_daemon};
 use imee_core::config::{AppPaths, Settings};
+use imee_core::context_menu::ContextAction;
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
 use std::cell::{Cell, RefCell};

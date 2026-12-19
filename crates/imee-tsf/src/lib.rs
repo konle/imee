@@ -4,7 +4,6 @@
 //! all linguistic work to librime in `imee-engine.exe` and renders candidates
 //! and YAML-derived menus itself.
 
-mod context;
 mod keys;
 mod service;
 mod window;

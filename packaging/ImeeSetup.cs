@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.1.2", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.1.3", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -323,7 +323,7 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_1_2.dll";
+        private const string VersionedTsfName = "imee_tsf_0_1_3.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -931,6 +931,7 @@ namespace ImeeSetup
             if (!isAdmin) throw new InvalidOperationException("需要管理员权限才能写入安装目录并注册输入法。");
             string cli = Path.Combine(cfg.InstallDir, "imee-cli.exe");
             string engine = Path.Combine(cfg.InstallDir, "imee-engine.exe");
+            string tray = Path.Combine(cfg.InstallDir, "imee-tray.exe");
             string dll = Path.Combine(cfg.InstallDir, VersionedTsfName);
             string gui = Path.Combine(cfg.InstallDir, "imee.exe");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
@@ -982,8 +983,16 @@ namespace ImeeSetup
             Report("配置后台引擎", 38);
             using (RegistryKey run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
             {
-                if (cfg.Autostart) run.SetValue("ImeeEngine", Quote(engine) + " --home " + Quote(home), RegistryValueKind.String);
-                else run.DeleteValue("ImeeEngine", false);
+                if (cfg.Autostart)
+                {
+                    run.SetValue("ImeeEngine", Quote(engine) + " --home " + Quote(home), RegistryValueKind.String);
+                    if (File.Exists(tray)) run.SetValue("ImeeTray", Quote(tray) + " --home " + Quote(home), RegistryValueKind.String);
+                }
+                else
+                {
+                    run.DeleteValue("ImeeEngine", false);
+                    run.DeleteValue("ImeeTray", false);
+                }
             }
             if (cfg.Autostart) LogLine("✓ 已设置登录 Windows 后自动启动引擎。");
             if (cfg.DesktopShortcut)
@@ -1007,6 +1016,7 @@ namespace ImeeSetup
             outcome.EngineStarted = StartEngineAsUser(engine);
             if (outcome.EngineStarted) LogLine("✓ 后台引擎已就绪，可以立即输入。");
             else LogLine("提示：引擎将由登录启动项或第一次切换输入法时自动拉起。");
+            if (File.Exists(tray)) StartTrayAsUser(tray, home);
             Report("安装完成", 100);
             LogLine("安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
             outcome.Success = true;
@@ -1017,7 +1027,7 @@ namespace ImeeSetup
         private void StopOldProcesses(string installDir)
         {
             string target = Path.GetFullPath(installDir).TrimEnd('\\');
-            foreach (string processName in new string[] { "imee", "imee-engine" })
+            foreach (string processName in new string[] { "imee", "imee-engine", "imee-tray" })
             {
                 foreach (Process p in Process.GetProcessesByName(processName))
                 {
@@ -1160,6 +1170,18 @@ namespace ImeeSetup
                 catch { }
             }
             return false;
+        }
+
+        /// <summary>Start the tray in the interactive user's session; failure never blocks installation.</summary>
+        private static void StartTrayAsUser(string tray, string home)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("explorer.exe", Quote(tray) + " --home " + Quote(home));
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+            }
+            catch { }
         }
 
         private static void CreateShortcut(string linkPath, string target, string arguments, string workdir, string description, string iconPath, int iconIndex)
