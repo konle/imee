@@ -105,11 +105,25 @@ pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
 
 /// Start the daemon if it is not already running and wait for a Pong.
 pub fn ensure_daemon(paths: &AppPaths, timeout: Duration) -> Result<()> {
+    ensure_daemon_with(paths, None, timeout)
+}
+
+/// Like `ensure_daemon`, but allows a host such as the TSF DLL to pass the
+/// engine beside that DLL. This matters for development hosts whose executable
+/// lives in another directory, and for side-by-side application layouts.
+pub fn ensure_daemon_with(
+    paths: &AppPaths,
+    explicit_engine: Option<&Path>,
+    timeout: Duration,
+) -> Result<()> {
     if try_ping(paths).is_some() {
         return Ok(());
     }
     paths.ensure_dirs()?;
-    let exe = daemon_engine_path()?;
+    let exe = match explicit_engine {
+        Some(path) if path.is_file() => path.to_path_buf(),
+        _ => daemon_engine_path()?,
+    };
     spawn_daemon(paths, &exe)?;
     let start = Instant::now();
     loop {
@@ -158,9 +172,19 @@ pub fn restart_daemon(
     stop_timeout: Duration,
     start_timeout: Duration,
 ) -> Result<(Option<u32>, u32)> {
+    restart_daemon_with(paths, None, stop_timeout, start_timeout)
+}
+
+/// Graceful restart with an explicit daemon binary supplied by the frontend.
+pub fn restart_daemon_with(
+    paths: &AppPaths,
+    explicit_engine: Option<&Path>,
+    stop_timeout: Duration,
+    start_timeout: Duration,
+) -> Result<(Option<u32>, u32)> {
     let old_pid = try_ping(paths).map(|(pid, _, _)| pid);
     stop_daemon(paths, stop_timeout)?;
-    ensure_daemon(paths, start_timeout)?;
+    ensure_daemon_with(paths, explicit_engine, start_timeout)?;
     let new_pid = try_ping(paths)
         .map(|(pid, _, _)| pid)
         .ok_or_else(|| ImeeError::Ipc("引擎重启后未能确认新进程就绪。".into()))?;

@@ -1,8 +1,9 @@
 //! TSF text service: Rime RPC client, key routing, commit edit sessions and menu logic.
 
+use crate::context::ContextAction;
 use crate::keys::{self, ALT_MASK, CONTROL_MASK, GRAVE};
 use crate::window::{self, MenuHit};
-use imee_core::client::spawn_daemon;
+use imee_core::client::{restart_daemon_with, spawn_daemon};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
@@ -96,6 +97,9 @@ pub struct Inner {
     pub menu_layout: window::MenuLayout,
     pub candidate_scale: f32,
     pub show_comments: bool,
+    /// TrackPopupMenuEx runs a nested Win32 message loop; don't route those
+    /// keyboard events through Rime while our native context menu is open.
+    context_active: bool,
     pending_down: bool,
     pending_up: bool,
     last_caret: Option<RECT>,
@@ -137,6 +141,7 @@ impl Inner {
                 menu_layout: Default::default(),
                 candidate_scale,
                 show_comments,
+                context_active: false,
                 pending_down: false,
                 pending_up: false,
                 last_caret: None,
@@ -384,6 +389,9 @@ impl Inner {
         if !self.active {
             return false;
         }
+        if self.context_active {
+            return false;
+        }
         if self.menu.is_some() {
             if is_up {
                 return false;
@@ -536,8 +544,120 @@ impl Inner {
         }
     }
 
-    pub fn on_candidate_right_click(&mut self) {
-        self.open_menu();
+    /// First phase of right-click handling, called with a short RefCell borrow.
+    /// The blocking native TrackPopupMenu loop runs only after this borrow is
+    /// released, because it can dispatch TSF focus callbacks into this service.
+    pub fn prepare_context_menu(&mut self) -> Option<(HWND, MenuModel)> {
+        let Some(hwnd) = self.candidate_hwnd else {
+            return None;
+        };
+        let Some(Response::Menu(model)) = self.rpc(&Request::GetMenu) else {
+            return None;
+        };
+        self.context_active = true;
+        Some((hwnd, model))
+    }
+
+    /// Second phase, after the native menu returned. Reacquire the state only
+    /// now to apply the selected action.
+    pub fn finish_context_menu(&mut self, action: Option<ContextAction>) {
+        self.context_active = false;
+        self.run_context_action(action);
+    }
+
+    fn run_context_action(&mut self, action: Option<ContextAction>) {
+        match action {
+            None => {}
+            Some(ContextAction::OpenPanel) => self.open_menu(),
+            Some(ContextAction::OpenSettings) => self.open_settings(),
+            Some(ContextAction::RestartEngine) => {
+                // The native menu was invoked while composing: discard only
+                // this uncommitted preedit, committed text is already in the app.
+                self.cancel_composition();
+                self.snapshot = EngineSnapshot::unavailable("正在重启 Rime 引擎，请稍候重新输入…");
+                let paths = self.paths.clone();
+                let engine_exe = locate_engine_exe();
+                // Do not send the next keystroke into the old pipe while the
+                // worker is stopping it. The next key reconnects (or starts the
+                // newly located daemon) through ensure_client.
+                self.client = None;
+                self.spawn_attempted = false;
+                log_line(
+                    &paths,
+                    "engine restart requested from candidate context menu",
+                );
+                std::thread::spawn(move || {
+                    match restart_daemon_with(
+                        &paths,
+                        engine_exe.as_deref(),
+                        Duration::from_secs(15),
+                        Duration::from_secs(45),
+                    ) {
+                        Ok((old, new)) => log_line(
+                            &paths,
+                            &format!("engine restarted old_pid={old:?} new_pid={new}"),
+                        ),
+                        Err(e) => log_line(&paths, &format!("engine restart failed: {e}")),
+                    }
+                });
+            }
+            Some(ContextAction::ReloadFrontend) => self.reload_frontend(),
+            Some(ContextAction::SetSwitch { index, state }) => {
+                let response = self.rpc(&Request::MenuAction {
+                    action: MenuAction::SetSwitch { index, state },
+                });
+                if response.is_some() {
+                    if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
+                        self.snapshot = snapshot;
+                    }
+                    self.refresh_settings();
+                    self.update_candidates();
+                    if let Some(hwnd) = self.candidate_hwnd {
+                        unsafe {
+                            let _ =
+                                windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_settings(&self) {
+        let Some(dir) = module_dir() else {
+            return;
+        };
+        let exe = dir.join("imee.exe");
+        if !exe.is_file() {
+            log_line(&self.paths, "open settings skipped: imee.exe not found");
+            return;
+        }
+        match std::process::Command::new(exe)
+            .arg("--page")
+            .arg("menus")
+            .spawn()
+        {
+            Ok(_) => log_line(&self.paths, "settings opened from candidate context menu"),
+            Err(e) => log_line(&self.paths, &format!("open settings failed: {e}")),
+        }
+    }
+
+    fn reload_frontend(&mut self) {
+        self.close_menu_silent();
+        window::hide_window(self.candidate_hwnd);
+        self.refresh_settings();
+        // Drop the current engine session; the next key reconnects to the
+        // engine with a fresh Rime session and replays persisted switches.
+        self.client = None;
+        self.spawn_attempted = false;
+        self.snapshot = EngineSnapshot::unavailable("界面与配置已重载，输入后自动重连引擎…");
+        log_line(
+            &self.paths,
+            &format!(
+                "frontend reloaded palette={} scale={} comments={}",
+                self.settings.palette, self.candidate_scale, self.show_comments
+            ),
+        );
     }
 
     pub fn open_menu(&mut self) {
@@ -775,9 +895,14 @@ impl ITfThreadMgrEventSink_Impl for ThreadSink_Impl {
         _pdimprevfocus: Option<&ITfDocumentMgr>,
     ) -> WinResult<()> {
         let top = pdimfocus.and_then(|dim| unsafe { dim.GetTop().ok() });
-        self.inner
-            .borrow_mut()
-            .on_thread_focus_changed(top.as_ref());
+        // Focus notifications can be re-entrant while a nested Win32 menu or
+        // another TSF callback owns the state. Never panic across `extern
+        // "system"` (that aborts the host application); defer this transient
+        // notification instead. Normal focus changes always acquire the cell.
+        match self.inner.try_borrow_mut() {
+            Ok(mut inner) => inner.on_thread_focus_changed(top.as_ref()),
+            Err(_) => {}
+        }
         Ok(())
     }
     fn OnPushContext(&self, _pic: Option<&ITfContext>) -> WinResult<()> {

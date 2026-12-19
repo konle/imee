@@ -22,11 +22,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
+    GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, PostMessageW,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WNDPROC, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WNDPROC,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -439,9 +439,27 @@ unsafe extern "system" fn candidate_proc(
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
+                // Defer context-menu creation until the WM_RBUTTONUP dispatch
+                // has released the RefCell borrow held by this window proc.
+                let _ = PostMessageW(hwnd, WM_APP + 1, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            m if m == WM_APP + 1 => {
                 if let Some(rc) = take_weak(hwnd) {
-                    if let Ok(mut inner) = rc.try_borrow_mut() {
-                        inner.on_candidate_right_click();
+                    let prepared = match rc.try_borrow_mut() {
+                        Ok(mut inner) => inner.prepare_context_menu(),
+                        Err(_) => None,
+                    };
+                    if let Some((owner, model)) = prepared {
+                        // The RefCell borrow is released. TrackPopupMenuEx needs
+                        // the window's own UI thread so the native menu can run
+                        // its modal loop; re-entrant focus callbacks are guarded
+                        // by try_borrow_mut and never unwind across extern "system".
+                        let cmd = crate::context::execute_context_command(owner.0 as usize, &model);
+                        let action = crate::context::decode_context_command(cmd);
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            inner.finish_context_menu(action);
+                        }
                     }
                 }
                 LRESULT(0)
