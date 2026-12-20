@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui::{self, Align, Color32, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2};
+use imee_core::appearance::broadcast_settings_changed;
 use imee_core::catalog::Catalog;
 use imee_core::client::{ensure_daemon, stop_daemon, try_ping};
 use imee_core::config::{AppPaths, Settings};
@@ -310,7 +311,9 @@ impl App {
                             let target = report.target.clone();
                             self.path_text = target.display().to_string();
                             self.settings.wanxiang_path = Some(target.clone());
-                            let _ = self.paths.save_settings(&self.settings);
+                            if self.paths.save_settings(&self.settings).is_ok() {
+                                broadcast_settings_changed();
+                            }
                             self.edition = report.edition.clone();
                             self.scheme = report.scheme.clone();
                             self.scheme_touched = false;
@@ -1927,7 +1930,12 @@ impl App {
             });
         });
         if changed {
-            let _ = self.paths.save_settings(&self.settings);
+            if self.paths.save_settings(&self.settings).is_ok() {
+                // Renderers reload the atomic file themselves. This message is
+                // only a wake-up, so even an old shim need not understand any
+                // newly added appearance fields for an idle popup to repaint.
+                broadcast_settings_changed();
+            }
         }
         ui.add_space(14.0);
         Self::card(ui, |ui| {
