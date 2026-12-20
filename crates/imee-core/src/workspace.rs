@@ -68,10 +68,16 @@ fn is_generated_dir(name: &str) -> bool {
 
 fn is_ignored_root_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "installation.yaml" | "user.yaml" | "version.txt" | "weasel.yaml" | "weasel.custom.yaml"
-    ) || lower.ends_with(".md")
+    lower.starts_with(".imee-")
+        || matches!(
+            lower.as_str(),
+            "installation.yaml"
+                | "user.yaml"
+                | "version.txt"
+                | "weasel.yaml"
+                | "weasel.custom.yaml"
+        )
+        || lower.ends_with(".md")
         || lower.ends_with(".jpg")
         || lower.ends_with(".png")
 }

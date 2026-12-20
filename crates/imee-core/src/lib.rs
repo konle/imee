@@ -18,6 +18,7 @@ pub mod render_protocol;
 pub mod rime;
 pub mod runtime;
 pub mod tsf_install;
+pub mod upstream;
 pub mod voice;
 pub mod workspace;
 

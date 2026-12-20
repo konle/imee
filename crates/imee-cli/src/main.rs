@@ -38,6 +38,8 @@ impl Args {
                             | "schema"
                             | "dll"
                             | "wav"
+                            | "dir"
+                            | "edition"
                     );
                     if takes_value {
                         flags.push((rest.to_string(), it.next()));
@@ -77,7 +79,9 @@ fn print_json<T: serde::Serialize>(value: &T) {
 
 fn print_help() {
     println!(
-        "{PRODUCT_LABEL}  v{}\n\n用法：imee-cli <命令> [选项]\n\n命令：\n  deploy        停用旧引擎 → 镜像词库 → 由 Rime 部署 → 生成菜单 → 试打验证\n  inspect       只读检查指定的万象词库目录\n  doctor        检查配置、运行时、编译产物、菜单与引擎状态\n  start / stop  启动或停止引擎服务\n  restart       优雅重启引擎（保留学习数据与固化开关，前端自动重连）\n  status        查看引擎服务、词库与菜单摘要\n  menu          从运行中的引擎获取根据 YAML 生成的实时菜单\n  probe         通过真实引擎试打（默认 nihao），可加 --schema、--text、--json\n  saved-options 查看已固定保存的 Rime/万象开关状态（可加 --json）\n  reset-options 清除已固定状态并恢复 YAML 默认值（可加 --schema，自动重启引擎）\n  path          打印配置与工作目录\n\n常用选项：\n  --wanxiang <目录>   手动指定万象词库根目录\n  --engine <文件>     手动指定 rime.dll\n  --shared <目录>     手动指定 Rime 共享 data 目录\n  --schemas a,b       启用方案及菜单顺序（默认沿用 default.yaml）\n  --no-probe          部署后不加载引擎试打（仅调试）\n  --json              机器可读输出",
+        "{PRODUCT_LABEL}  v{}\n\n用法：imee-cli <命令> [选项]\n\n命令：\n  deploy        停用旧引擎 → 镜像词库 → 由 Rime 部署 → 生成菜单 → 试打验证\n  inspect       只读检查指定的万象词库目录\n  doctor        检查配置、运行时、编译产物、菜单与引擎状态\n  start / stop  启动或停止引擎服务\n  restart       优雅重启引擎（保留学习数据与固化开关，前端自动重连）\n  status        查看引擎服务、词库与菜单摘要\n  menu          从运行中的引擎获取根据 YAML 生成的实时菜单\n  probe         通过真实引擎试打（默认 nihao），可加 --schema、--text、--json\n  saved-options 查看已固定保存的 Rime/万象开关状态（可加 --json）\n  reset-options 清除已固定状态并恢复 YAML 默认值（可加 --schema，自动重启引擎）\n  path          打印配置与工作目录\n  wanxiang-check    查询官方仓库最新稳定版与 LTS 语法模型（不修改文件）\n  wanxiang-install  校验并安装/更新官方万象到 --dir；--edition 选版本（默认 zrm-fuzhu）\n\n常用选项：\n  --wanxiang <目录>   手动指定万象词库根目录\n  --engine <文件>     手动指定 rime.dll\n  --shared <目录>     手动指定 Rime 共享 data 目录\n  --schemas a,b       启用方案及菜单顺序（默认沿用 default.yaml）\n  --no-probe          部署后不加载引擎试打（仅调试）\n  --dir <目录>        官方托管词库的目标目录（不会覆盖非托管目录）
+  --edition <id>      官方发行版本：zrm-fuzhu（默认）、flypy-fuzhu、wx-fuzhu、base、lite、pure 等
+  --json              机器可读输出",
         imee_core::VERSION
     );
 }
@@ -629,6 +633,71 @@ fn main() {
         "probe" => cmd_probe(&args),
         "menu" => cmd_menu(&args),
         "status" => cmd_status(&args),
+        "wanxiang-check" => match imee_core::upstream::check_upstream() {
+            Ok(release) => {
+                if args.has("json") {
+                    print_json(&release);
+                } else {
+                    println!(
+                        "万象官方最新稳定版：{}（{}）",
+                        release.tag, release.published_at
+                    );
+                    for a in &release.assets {
+                        println!(
+                            "  {} · {:.1} MiB · {}",
+                            a.name,
+                            a.size as f64 / 1048576.0,
+                            a.digest.as_deref().unwrap_or("-")
+                        );
+                    }
+                    println!(
+                        "必装语法模型：{} · {} · {:.1} MiB",
+                        release.grammar.name,
+                        release.grammar_tag,
+                        release.grammar.size as f64 / 1048576.0
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                false
+            }
+        },
+        "wanxiang-install" => {
+            let Some(dir) = args.value("dir").map(PathBuf::from) else {
+                eprintln!("请使用 --dir <配置目录> 指定托管词库目录。");
+                std::process::exit(1);
+            };
+            let edition = args.value("edition").unwrap_or("zrm-fuzhu");
+            match imee_core::upstream::install_or_update(&dir, edition) {
+                Ok(report) => {
+                    if args.has("json") {
+                        print_json(&report);
+                    } else {
+                        println!(
+                            "官方万象 {}（{}）已安装到 {}：更新 {} 个文件，未变 {} 个，保留用户修改 {} 个；语法包{}。",
+                            report.release_tag,
+                            report.edition,
+                            report.target.display(),
+                            report.files_installed,
+                            report.files_unchanged,
+                            report.user_modified_preserved.len(),
+                            if report.grammar_downloaded {
+                                "已下载并校验"
+                            } else {
+                                "已是最新"
+                            }
+                        );
+                    }
+                    true
+                }
+                Err(e) => {
+                    eprintln!("安装官方万象失败：{e}");
+                    false
+                }
+            }
+        }
         "voice-check" => match imee_core::voice::recognizer_status() {
             Ok(info) => {
                 println!("离线语音识别器就绪（本地 Windows Speech，不联网）：{info}");

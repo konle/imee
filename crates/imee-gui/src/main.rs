@@ -10,6 +10,10 @@ use imee_core::ipc::connect_pipe;
 use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use imee_core::runtime::{RimeRuntime, detect_runtime};
 use imee_core::tsf_install;
+use imee_core::upstream::{
+    EDITIONS, InstallReport, UpstreamRelease, check_upstream, default_managed_dir,
+    install_or_update, load_managed, update_status,
+};
 use imee_core::workspace::{SourceInspection, inspect_source};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -44,6 +48,8 @@ enum TaskOutcome {
     Engine(std::result::Result<(), String>),
     Stopped(std::result::Result<bool, String>),
     Registered(std::result::Result<(), String>),
+    UpstreamChecked(std::result::Result<UpstreamRelease, String>),
+    UpstreamInstalled(std::result::Result<InstallReport, String>),
 }
 
 struct App {
@@ -65,6 +71,9 @@ struct App {
     tsf_registered: bool,
     font_choices: Vec<String>,
     font_filter: String,
+    edition: String,
+    upstream_release: Option<UpstreamRelease>,
+    upstream_error: Option<String>,
 }
 
 impl App {
@@ -108,6 +117,9 @@ impl App {
             tsf_registered: tsf_install::is_registered(),
             font_choices: imee_fonts::system_font_families(),
             font_filter: String::new(),
+            edition: "zrm-fuzhu".into(),
+            upstream_release: None,
+            upstream_error: None,
         };
         app.refresh();
         app
@@ -149,6 +161,38 @@ impl App {
         self.task_label = label.to_string();
         self.task_rx = Some(rx);
         self.toast = None;
+    }
+
+    fn start_upstream_check(&mut self) {
+        let (tx, rx) = channel();
+        self.start_task("正在查询 GitHub 官方万象最新稳定版与语法模型…", rx);
+        std::thread::spawn(move || {
+            let result = check_upstream().map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::UpstreamChecked(result));
+        });
+    }
+
+    fn start_upstream_install(&mut self) {
+        let raw = self.path_text.trim().trim_matches('"');
+        let target = if raw.is_empty() {
+            default_managed_dir(&self.paths.home)
+        } else {
+            PathBuf::from(raw)
+        };
+        let edition = self.edition.clone();
+        let label = format!(
+            "正在从官方仓库下载 {} 并校验 SHA-256、解包、下载 LTS 语法模型，请保持联网…",
+            imee_core::upstream::edition(&edition)
+                .map(|e| e.label)
+                .unwrap_or("万象")
+        );
+        let (tx, rx) = channel();
+        self.start_task(&label, rx);
+        self.upstream_error = None;
+        std::thread::spawn(move || {
+            let result = install_or_update(&target, &edition).map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::UpstreamInstalled(result));
+        });
     }
 
     fn poll_task(&mut self, ctx: &egui::Context) {
@@ -208,6 +252,43 @@ impl App {
                             Err(e) => (format!("TSF 注册失败：{e}"), false),
                         });
                     }
+                    TaskOutcome::UpstreamChecked(result) => match result {
+                        Ok(release) => {
+                            self.toast =
+                                Some((format!("官方万象最新稳定版：{}", release.tag), true));
+                            self.upstream_release = Some(release);
+                            self.upstream_error = None;
+                        }
+                        Err(e) => {
+                            self.upstream_error = Some(e.clone());
+                            self.toast = Some((format!("检查官方更新失败：{e}"), false));
+                        }
+                    },
+                    TaskOutcome::UpstreamInstalled(result) => match result {
+                        Ok(report) => {
+                            let target = report.target.clone();
+                            self.path_text = target.display().to_string();
+                            self.settings.wanxiang_path = Some(target.clone());
+                            let _ = self.paths.save_settings(&self.settings);
+                            self.edition = report.edition.clone();
+                            self.upstream_error = None;
+                            self.inspection = inspect_source(&target).map_err(|e| e.to_string());
+                            let summary = format!(
+                                "官方万象 {} 已下载并通过 SHA-256 校验：写入 {} 个文件，保留用户修改 {} 个；正交给 Rime 部署…",
+                                report.release_tag,
+                                report.files_installed + report.files_unchanged,
+                                report.user_modified_preserved.len()
+                            );
+                            self.start_deploy();
+                            // start_deploy clears transient toast; keep the
+                            // download result visible during deployment.
+                            self.toast = Some((summary, true));
+                        }
+                        Err(e) => {
+                            self.upstream_error = Some(e.clone());
+                            self.toast = Some((format!("官方万象下载/安装失败：{e}"), false));
+                        }
+                    },
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -217,6 +298,189 @@ impl App {
                 self.task_rx = None;
                 self.toast = Some(("后台任务意外中断。".into(), false));
             }
+        }
+    }
+
+    fn upstream_card(&mut self, ui: &mut egui::Ui) {
+        let path = PathBuf::from(self.path_text.trim().trim_matches('"'));
+        let managed = load_managed(&path).ok().flatten();
+        let latest = self.upstream_release.clone();
+        let status = match &latest {
+            Some(release) if managed.is_some() => update_status(&path, release).ok().flatten(),
+            _ => None,
+        };
+        let busy = self.task_rx.is_some();
+        let info = imee_core::upstream::edition(&self.edition);
+        let mut action = 0u8;
+        Self::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("官方万象词库 · 下载与更新")
+                        .color(INK)
+                        .size(15.0)
+                        .strong(),
+                );
+                if managed.is_some() {
+                    ui.label(
+                        RichText::new(" Imee 托管 ")
+                            .color(GREEN)
+                            .size(11.0)
+                            .strong(),
+                    );
+                }
+            });
+            ui.label(
+                RichText::new("唯一上游：github.com/amzxyz/rime-wanxiang 官方 GitHub Releases。下载到上方指定的配置目录；首次安装会同时取得必装的 LTS 语法模型。Imee 校验官方 SHA-256 后才解包，不运行包内脚本。")
+                    .color(MUTED)
+                    .size(11.5),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("wanxiang_official_edition")
+                    .selected_text(info.map(|e| e.label).unwrap_or("选择官方发行版本"))
+                    .width(270.0)
+                    .show_ui(ui, |ui| {
+                        for e in EDITIONS {
+                            if ui
+                                .selectable_label(
+                                    self.edition == e.id,
+                                    format!("{}  —  {}", e.label, e.detail),
+                                )
+                                .clicked()
+                            {
+                                self.edition = e.id.to_string();
+                            }
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("使用默认托管目录").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    action = 3;
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("检查官方最新版本").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    action = 1;
+                }
+                let install_label = if managed.is_some() {
+                    "从官方下载更新"
+                } else {
+                    "从官方下载并安装"
+                };
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new(install_label)
+                                .color(Color32::from_rgb(255, 250, 244))
+                                .strong(),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    action = 2;
+                }
+            });
+            if let Some(e) = info {
+                ui.label(
+                    RichText::new(format!("{}：{}", e.label, e.detail))
+                        .color(MUTED)
+                        .size(11.5),
+                );
+            }
+            ui.label(
+                RichText::new("建议先用「使用默认托管目录」或「浏览文件夹…」选择一个新目录。已有个人配置（例如 AppData\\Roaming\\Rime）不会被覆盖；Imee 托管目录更新时会保留你改过的官方文件，其余官方文件升级到新版本。")
+                    .color(MUTED)
+                    .size(11.0),
+            );
+            if let Some(m) = &managed {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new(format!(
+                        "已安装：{} · {} · 发布于 {} · 语法模型 {}（{:.1} MiB）",
+                        imee_core::upstream::edition(&m.edition)
+                            .map(|e| e.label)
+                            .unwrap_or("万象"),
+                        m.release_tag,
+                        m.published_at.get(0..10).unwrap_or(&m.published_at),
+                        m.grammar_tag,
+                        m.grammar_size as f64 / 1048576.0
+                    ))
+                    .color(GREEN)
+                    .size(12.0),
+                );
+            }
+            if let Some(release) = &latest {
+                ui.label(
+                    RichText::new(format!(
+                        "官方最新稳定版：{} · 发布于 {} · 必装 LTS 语法模型 {:.1} MiB（已校验 SHA-256）",
+                        release.tag,
+                        release.published_at.get(0..10).unwrap_or(&release.published_at),
+                        release.grammar.size as f64 / 1048576.0
+                    ))
+                    .color(NAVY)
+                    .size(12.0),
+                );
+                if let Some(s) = &status {
+                    if s.update_available {
+                        ui.label(
+                            RichText::new(format!("发现更新：{}", s.reasons.join("；")))
+                                .color(ACCENT)
+                                .size(12.0)
+                                .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("已安装版本与官方最新版及语法模型摘要一致，无需更新。")
+                                .color(GREEN)
+                                .size(12.0),
+                        );
+                    }
+                }
+            }
+            if busy && self.task_label.contains("官方") {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(&self.task_label).color(ACCENT).size(12.0));
+                });
+            }
+            if let Some(e) = &self.upstream_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("官方源：{e}")).color(RED).size(11.5));
+            }
+        });
+        match action {
+            1 => self.start_upstream_check(),
+            2 => self.start_upstream_install(),
+            3 => {
+                let dir = default_managed_dir(&self.paths.home);
+                self.path_text = dir.display().to_string();
+                self.inspection = inspect_source(&dir).map_err(|e| e.to_string());
+                self.need_inspect = false;
+                self.toast = Some((
+                    format!(
+                        "已选择默认托管目录 {}。可检查官方版本或直接下载安装。",
+                        dir.display()
+                    ),
+                    true,
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -444,7 +708,7 @@ impl App {
         self.header(
             ui,
             "连接你的万象词库",
-            "手动指定已有万象方案目录。Imee 只读镜像，不会改动你的原词库，也不会干扰官方小狼毫。",
+            "使用本机已有方案（只读），或从万象官方仓库下载到指定目录并在这里检查更新。Imee 不会改动已有个人词库，也不会干扰官方小狼毫。",
         );
         Self::card(ui, |ui| {
             ui.label(RichText::new("万象词库路径").color(INK).size(14.5).strong());
@@ -527,6 +791,8 @@ impl App {
                 }
             });
         });
+        ui.add_space(14.0);
+        self.upstream_card(ui);
         ui.add_space(14.0);
         match &self.inspection {
             Ok(info) if info.valid => self.inspection_card(ui, info.clone()),
