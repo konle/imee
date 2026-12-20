@@ -50,7 +50,7 @@ Weasel 等成熟前端把常驻职责放在独立服务器进程：宿主内只�
 - Windows/Android 共用 Rust `imee-voice` 门面，推理使用随应用本地运行的 ONNX Runtime，例如 sherpa-onnx 的 Paraformer/Zipformer 中文离线模型（量化版通常比桌面 Whisper small 更小，更适合 CPU 和移动端；最终引擎与模型需实测选型）。
 - 麦克风音频只写进程内环形缓冲，VAD 判定一段话结束后本地推理，确认文字以普通提交路径上屏；无 TTS 联网、无遥测。模型文件与许可证单独分发/校验哈希，离线安装，不由安装器联网下载。
 - Android 录音需 `RECORD_AUDIO` 权限与前台服务约束；Windows 需麦克风权限。模型体积、内存、CPU 指令集和中文准确率必须分别验收。
-- **当前版本尚未包含录音、ASR 引擎或任何语音模型下载**；在完成真实离线识别测试前不将占位按钮当作功能交付。
+- **0.1.5 Windows 实验实现**：`imee-core::voice` 通过系统 `System.Speech` 的实机 `zh-CN` 离线听写引擎识别一段语音（Rust 进程不联网），候选右键选择本地识别后，后台线程把文本投递回 TSF 的接收窗口并由 `insert_text` 提交。`imee-cli voice-check` 已验证 `MS-2052-80-DESK`、离线中文模型和 DictationGrammar 可加载；没有采集真实说话音频，因此麦克风端到端准确率、降噪和超时体验尚未验收，也未集成任何 ONNX/Whisper 本地大模型。Android 语音仍未实现。
 
 ## Rime 运行时分发
 

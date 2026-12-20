@@ -24,6 +24,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub struct UiHost {
     child: Child,
     stdin: ChildStdin,
+    receiver: HWND,
 }
 
 unsafe extern "system" fn receiver_proc(
@@ -157,7 +158,11 @@ impl UiHost {
             }
         });
         log_line(paths, &format!("ui host started pid={}", child.id()));
-        Some(Self { child, stdin })
+        Some(Self {
+            child,
+            stdin,
+            receiver,
+        })
     }
 
     pub fn send(&mut self, command: &HostCommand) -> bool {
@@ -167,6 +172,10 @@ impl UiHost {
         line.push('\n');
         let ok = self.stdin.write_all(line.as_bytes()).is_ok() && self.stdin.flush().is_ok();
         ok
+    }
+
+    pub fn receiver_addr(&self) -> usize {
+        self.receiver.0 as usize
     }
 }
 

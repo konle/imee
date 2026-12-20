@@ -334,6 +334,21 @@ impl Inner {
                 self.host = None;
                 self.host_disabled = true;
             }
+            HostEvent::VoiceText { text } => {
+                if self.active && !text.is_empty() {
+                    log_line(
+                        &self.paths,
+                        &format!("offline voice commit chars={}", text.chars().count()),
+                    );
+                    self.insert_text(&text);
+                }
+            }
+            HostEvent::VoiceError { message } => {
+                log_line(
+                    &self.paths,
+                    &format!("offline voice unavailable: {message}"),
+                );
+            }
         }
     }
 
@@ -734,6 +749,35 @@ impl Inner {
                 });
             }
             Some(ContextAction::ReloadFrontend) => self.reload_frontend(),
+            Some(ContextAction::VoiceInput) => {
+                let Some(receiver) = self.host.as_ref().map(|h| h.receiver_addr()) else {
+                    return;
+                };
+                self.cancel_composition();
+                let paths = self.paths.clone();
+                log_line(&paths, "offline voice capture started");
+                std::thread::spawn(move || {
+                    let event = match imee_core::voice::recognize_once(12) {
+                        Ok(text) => HostEvent::VoiceText { text },
+                        Err(e) => HostEvent::VoiceError {
+                            message: e.to_string(),
+                        },
+                    };
+                    unsafe {
+                        let raw = Box::into_raw(Box::new(event));
+                        if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            HWND(receiver as *mut _),
+                            0x8000 + 310,
+                            WPARAM(0),
+                            LPARAM(raw as isize),
+                        )
+                        .is_err()
+                        {
+                            drop(Box::from_raw(raw));
+                        }
+                    }
+                });
+            }
             Some(ContextAction::SetSwitch { index, state }) => {
                 let response = self.rpc(&Request::MenuAction {
                     action: MenuAction::SetSwitch { index, state },

@@ -261,7 +261,8 @@ fn main() {
                 // Run the native popup on this disposable host thread. TSF's UI
                 // thread remains completely free; the returned numeric command
                 // is sent back through stdout for the shim to decode/execute.
-                let cmd = imee_core::context_menu::execute_context_command(hwnd.0 as usize, &model);
+                let cmd =
+                    imee_core::context_menu::execute_context_command(hwnd.0 as usize, &model, true);
                 state
                     .borrow()
                     .emit(HostEvent::ContextCommand { command: cmd });

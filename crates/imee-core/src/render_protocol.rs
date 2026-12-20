@@ -48,12 +48,27 @@ pub enum MenuHitMsg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent {
-    CandidateClick { index: usize },
+    CandidateClick {
+        index: usize,
+    },
     CandidateContext,
-    MenuClick { hit: MenuHitMsg },
+    MenuClick {
+        hit: MenuHitMsg,
+    },
     MenuClose,
-    ContextCommand { command: u32 },
-    HostUnavailable { reason: String },
+    ContextCommand {
+        command: u32,
+    },
+    HostUnavailable {
+        reason: String,
+    },
+    /// Injected into the shim's event receiver by the local dictation worker.
+    VoiceText {
+        text: String,
+    },
+    VoiceError {
+        message: String,
+    },
 }
 
 /// Protocol version is deliberately additive: both sides ignore unknown JSON

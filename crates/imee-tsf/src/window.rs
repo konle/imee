@@ -458,6 +458,7 @@ unsafe extern "system" fn candidate_proc(
                         let cmd = imee_core::context_menu::execute_context_command(
                             owner.0 as usize,
                             &model,
+                            true,
                         );
                         let action = imee_core::context_menu::decode_context_command(cmd);
                         if let Ok(mut inner) = rc.try_borrow_mut() {

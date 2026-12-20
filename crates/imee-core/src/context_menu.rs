@@ -15,6 +15,7 @@ const CMD_OPEN_PANEL: u32 = 1;
 const CMD_OPEN_SETTINGS: u32 = 2;
 const CMD_RESTART_ENGINE: u32 = 3;
 const CMD_RELOAD_FRONTEND: u32 = 4;
+const CMD_VOICE_INPUT: u32 = 5;
 const CMD_BINARY_BASE: u32 = 100;
 const CMD_GROUP_BASE: u32 = 1000;
 
@@ -24,6 +25,7 @@ pub enum ContextAction {
     OpenSettings,
     RestartEngine,
     ReloadFrontend,
+    VoiceInput,
     SetSwitch { index: usize, state: usize },
 }
 
@@ -56,7 +58,7 @@ fn append(
 /// Build and run the native menu on a worker thread. The callback must have
 /// released its RefCell borrow: Windows dispatches TSF focus notifications into
 /// the host UI thread while the menu's modal message loop is active.
-pub fn execute_context_command(owner: usize, model: &MenuModel) -> u32 {
+pub fn execute_context_command(owner: usize, model: &MenuModel, include_voice: bool) -> u32 {
     let hwnd = HWND(owner as *mut std::ffi::c_void);
     let Ok(root) = (unsafe { CreatePopupMenu() }) else {
         return 0;
@@ -172,6 +174,15 @@ pub fn execute_context_command(owner: usize, model: &MenuModel) -> u32 {
         CMD_RELOAD_FRONTEND as usize,
         "重载界面与配置",
     );
+    if include_voice {
+        append(root.0, MF_SEPARATOR, 0, "");
+        append(
+            root.0,
+            MF_STRING,
+            CMD_VOICE_INPUT as usize,
+            "离线语音输入（本地识别）…",
+        );
+    }
 
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
@@ -212,6 +223,7 @@ pub fn decode_context_command(cmd: u32) -> Option<ContextAction> {
         CMD_OPEN_SETTINGS => Some(ContextAction::OpenSettings),
         CMD_RESTART_ENGINE => Some(ContextAction::RestartEngine),
         CMD_RELOAD_FRONTEND => Some(ContextAction::ReloadFrontend),
+        CMD_VOICE_INPUT => Some(ContextAction::VoiceInput),
         c if c >= CMD_BINARY_BASE && c < CMD_BINARY_BASE + 100 => {
             let relative = c - CMD_BINARY_BASE;
             let index = (relative / 2) as usize;

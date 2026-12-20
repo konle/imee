@@ -628,6 +628,26 @@ fn main() {
         "probe" => cmd_probe(&args),
         "menu" => cmd_menu(&args),
         "status" => cmd_status(&args),
+        "voice-check" => match imee_core::voice::recognizer_status() {
+            Ok(info) => {
+                println!("离线语音识别器就绪（本地 Windows Speech，不联网）：{info}");
+                true
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                false
+            }
+        },
+        "voice-listen" => match imee_core::voice::recognize_once(12) {
+            Ok(text) => {
+                println!("{text}");
+                true
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                false
+            }
+        },
         "start" => {
             let paths = args.paths();
             match ensure_daemon(&paths, Duration::from_secs(45)) {

@@ -177,6 +177,7 @@ fn apply_action(paths: &AppPaths, action: ContextAction) -> Option<MenuModel> {
             log(paths, "tray refreshed from engine");
             Some(load_menu(paths))
         }
+        ContextAction::VoiceInput => None,
         ContextAction::SetSwitch { index, state } => {
             let request = Request::MenuAction {
                 action: MenuAction::SetSwitch { index, state },
@@ -228,7 +229,7 @@ unsafe extern "system" fn tray_proc(
                 let state = &mut *raw;
                 state.model = load_menu(&state.paths);
                 let _ = SetForegroundWindow(hwnd);
-                let cmd = execute_context_command(hwnd.0 as usize, &state.model);
+                let cmd = execute_context_command(hwnd.0 as usize, &state.model, false);
                 let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                 if let Some(action) = decode_context_command(cmd) {
                     if let Some(model) = apply_action(&state.paths, action) {

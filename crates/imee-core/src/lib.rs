@@ -17,6 +17,7 @@ pub mod render_protocol;
 pub mod rime;
 pub mod runtime;
 pub mod tsf_install;
+pub mod voice;
 pub mod workspace;
 
 pub use error::{ImeeError, Result};
