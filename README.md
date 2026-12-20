@@ -40,11 +40,11 @@ Imee 的做法不同：
 
 ### 方式 A：双击图形安装程序（推荐）
 
-发布产物 **[Imee-Setup-0.1.7-win-x64.exe](dist/Imee-Setup-0.1.7-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+发布产物 **[Imee-Setup-0.1.8-win-x64.exe](dist/Imee-Setup-0.1.8-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
 
 ![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
 
-1. **双击 `Imee-Setup-0.1.7-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+1. **双击 `Imee-Setup-0.1.8-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
 2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
    - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
    - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
@@ -72,7 +72,7 @@ Imee 的做法不同：
 
 ### 从旧版原位升级
 
-直接双击新的 `Imee-Setup-0.1.7-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+直接双击新的 `Imee-Setup-0.1.8-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
 
 - 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
 - 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
@@ -112,6 +112,12 @@ Imee 的做法不同：
 - 新增候选字体设置：外观页列出系统 GDI 字体族，可搜索选择，也可通过「从字体文件导入…」选 `.ttf/.otf/.ttc/.otc`。导入只把字体复制到 Imee 安装目录的 `fonts\\` 并私有加载，不写入系统字体目录、不修改源字体；字体族名从 OpenType `name` 表读取。候选正文、预编辑、注释、菜单标题使用选择字体，符号和数字标签保留专用回退字体。
 - 字体选择与导入路径持久化在 `settings.json` 的 `candidate_font` / `candidate_font_path`。导入失败（非字体、过大、目录只读）给出明确提示，不改变当前设置。
 
+### 0.1.8：高分屏/Electron 宿主的跟随与清晰度修复
+
+- 根因：`imee-ui-host.exe` 未声明 DPI 感知，进程为 `DPI_AWARENESS_UNAWARE (0)`、窗口 96 DPI；DeepSeek Harness 是 Chromium Per-Monitor-V2 `(2)`、144 DPI。TSF 给出的光标矩形是物理像素，但 unaware 宿主把坐标当逻辑像素，再由 DWM 按 150% 位图放大。结果 DSH 中候选框被移到物理 `(1494,1706)`，落在 DSH 窗口底部之外；字体和边框被位图拉伸而发虚、变大。旧版 DSH 进程加载的内嵌 TSF 在 DSH 自身 aware 进程中绘制，所以它以前没有这个外部宿主问题。
+- 0.1.8 在创建任何窗口前调用 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，直接用物理像素绘制；按 `GetDpiForWindow(hwnd)/96` 计算有效缩放，应用到字体、内边距、行高、圆角、最小宽度、工作区夹取和菜单命中测试。150% 时以真实 33px 字体和186px候选高度直接绘制，不再先按96 DPI画再放大1.5倍。100%/125%/150%以及不同候选字体都有独立几何，不改变各用户原有配色和字体配置。
+- 保留 `imee-ui-host.exe` 可热替换：已安装 0.1.7 的进程加载的是稳定桥，安装 0.1.8 后可仅替换宿主并重启它；新启动或新激活的宿主才使用新版 DPI 代码。
+
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
 - **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。
@@ -127,7 +133,7 @@ Imee 的做法不同：
 
 ### 方式 B：免安装便携运行（开发/调试）
 
-解压 `Imee-0.1.7-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+解压 `Imee-0.1.8-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
 
 ```powershell
 # 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
@@ -302,12 +308,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
 2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
 3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
-4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.7-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.8-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
-   - **`dist\Imee-Setup-0.1.7-win-x64.exe`**：本次要的双击图形安装程序；
-   - `dist\Imee-Setup-0.1.7-win-x64.exe.sha256`；
-   - `dist\Imee-0.1.7-win-x64.zip` 及 `.sha256`；
+   - **`dist\Imee-Setup-0.1.8-win-x64.exe`**：本次要的双击图形安装程序；
+   - `dist\Imee-Setup-0.1.8-win-x64.exe.sha256`；
+   - `dist\Imee-0.1.8-win-x64.zip` 及 `.sha256`；
    - `dist\Imee\`：解压后的便携目录版本。
 
 构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。

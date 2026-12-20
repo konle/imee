@@ -57,6 +57,10 @@ Weasel 等成熟前端把常驻职责放在独立服务器进程：宿主内只�
 
 `settings.json` 是设置唯一真源；GUI 原子写入。已激活 TSF 宿主在每次按键前重新读取（复用现有 refresh_settings），下一次快照把 `palette/scale/show_comments/candidate_font/candidate_font_path` 发送给独立 UI 宿主，宿主对同一窗口调用重绘。对于已经映射旧版实验 DLL 的进程仍不能注入更新代码，这是二进制热替换边界，不是设置保存问题。第三方字体通过纯 Rust sfnt `name` 表读取族名、原子复制到 `<安装目录>/fonts`，宿主用 `AddFontResourceExW(FR_PRIVATE)` 进程内私有加载，不污染系统字体。
 
+## 0.1.8 DPI 坐标一致性
+
+Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、150% 下光标物理矩形需直接作为屏幕物理坐标使用；DPI-unaware helper 的坐标被系统虚拟化，绘制表面还会被 DWM 位图放大。独立宿主现在最早阶段声明 PMv2，GDI 使用物理像素；从 `GetDpiForWindow` 取得96基数乘数，`effective_scale = candidate_scale * dpi/96`。字体像素、边距、圆角、命中测试全部共用 effective_scale，避免只放大字形却保留旧几何或反之。
+
 ## Rime 运行时分发
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。

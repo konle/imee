@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
@@ -603,7 +604,7 @@ unsafe fn paint(hwnd: HWND, is_menu: bool) {
 /// additional rows around a wide sentence instead of stealing its space.
 pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> CandidateLayout {
     let snap: &EngineSnapshot = &inner.snapshot;
-    let s = inner.candidate_scale.clamp(0.8, 1.6);
+    let s = inner.candidate_scale.clamp(0.8, 1.6) * inner.dpi_scale.clamp(0.75, 4.0);
     unsafe {
         let fonts = Fonts::new(dc, s, inner.candidate_font.as_deref());
         let pad = (16.0 * s).round() as i32;
@@ -751,7 +752,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
     unsafe {
         let (snap, pal, s, show_comments, fonts, layout) = {
             let inner = full.borrow();
-            let s = inner.candidate_scale.clamp(0.8, 1.6);
+            let s = inner.candidate_scale.clamp(0.8, 1.6) * inner.dpi_scale.clamp(0.75, 4.0);
             let fonts = Fonts::new(dc, s, inner.candidate_font.as_deref());
             (
                 inner.snapshot.clone(),
@@ -934,7 +935,7 @@ pub fn layout_menu(inner: &UiState, dc: HDC) -> MenuLayout {
     let Some(model) = inner.menu.clone() else {
         return MenuLayout::default();
     };
-    let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05);
+    let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05) * inner.dpi_scale.clamp(0.75, 4.0);
     unsafe {
         let fonts = Fonts::new(dc, s * 1.06, inner.candidate_font.as_deref());
         let width = (492.0 * s).round() as i32;
@@ -1027,7 +1028,8 @@ unsafe fn paint_menu(full: &Rc<RefCell<UiState>>, dc: HDC, uiw: i32, _h: i32) {
     unsafe {
         let (model, layout, pal, s, selected, fonts) = {
             let inner = full.borrow();
-            let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05);
+            let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05)
+                * inner.dpi_scale.clamp(0.75, 4.0);
             (
                 inner.menu.clone(),
                 inner.menu_layout.clone(),
@@ -1412,6 +1414,7 @@ pub fn show_candidate_window(inner: &mut UiState) -> bool {
         }
     };
     let caret = inner.caret_rect();
+    inner.dpi_scale = (unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0).max(0.75);
     let anchor = (caret.left, caret.bottom);
     let work = work_area_for(anchor, (0, 0));
     // Leave a small safety margin and never use more than the monitor's work
@@ -1446,6 +1449,7 @@ pub fn show_menu_window(inner: &mut UiState) -> bool {
             h
         }
     };
+    inner.dpi_scale = (unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0).max(0.75);
     let dc = unsafe { GetDC(hwnd) };
     let mut layout = layout_menu(inner, dc);
     // Shrink very dense custom menus just enough to remain inside the work area.

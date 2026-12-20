@@ -36,6 +36,8 @@ pub struct UiState {
     pub candidate_layout: window::CandidateLayout,
     pub menu_layout: window::MenuLayout,
     pub candidate_scale: f32,
+    /// Physical-pixel scale of the popup's monitor (144 DPI -> 1.5).
+    pub dpi_scale: f32,
     pub show_comments: bool,
     pub candidate_font: Option<String>,
     pub candidate_font_path: Option<String>,
@@ -167,6 +169,15 @@ unsafe extern "system" fn pump_proc(
 }
 
 fn main() {
+    // TSF host applications (Chromium/Electron, Qt, WinUI) are per-monitor
+    // DPI aware and report caret coordinates in physical pixels. This helper
+    // must use the same coordinate space; otherwise Windows bitmap-scales our
+    // GDI surface (blurry text) and virtualizes/misplaces the popup.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let (tx, rx) = mpsc::channel::<HostCommand>();
     // Dedicated stdin thread keeps the UI/message pump responsive even while
     // modal context menus are open or Windows delivers nested paint messages.
@@ -240,6 +251,7 @@ fn main() {
             candidate_layout: Default::default(),
             menu_layout: Default::default(),
             candidate_scale: 1.0,
+            dpi_scale: 1.0,
             show_comments: true,
             candidate_font: None,
             candidate_font_path: None,
