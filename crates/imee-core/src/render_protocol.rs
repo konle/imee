@@ -27,6 +27,12 @@ pub struct RenderState {
     pub candidate_font: Option<String>,
     #[serde(default)]
     pub candidate_font_path: Option<String>,
+    /// New renderers own appearance and reload the global settings snapshot
+    /// themselves. Zero means an older shim; the typed fields below are then
+    /// only a fallback. This additive marker lets future renderers identify
+    /// host-owned peers without requiring the shim to know new fields.
+    #[serde(default)]
+    pub appearance_owner: u32,
     pub protocol: u32,
 }
 

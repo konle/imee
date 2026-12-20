@@ -2,6 +2,7 @@
 
 use crate::keys::{self, ALT_MASK, CONTROL_MASK, GRAVE};
 use crate::window::{self, MenuHit};
+use imee_core::appearance::APPEARANCE_OWNER_RENDERER;
 use imee_core::client::{restart_daemon_with, spawn_daemon};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::context_menu::ContextAction;
@@ -264,6 +265,10 @@ impl Inner {
             }),
             candidate_font: self.settings.candidate_font.clone(),
             candidate_font_path: self.settings.candidate_font_path.clone(),
+            // Compatibility envelope for older helpers. From 0.3.0 the real
+            // renderer reloads its global appearance and fonts on its own;
+            // these legacy typed values are kept frozen for rolling upgrades.
+            appearance_owner: APPEARANCE_OWNER_RENDERER,
             protocol: RENDER_PROTOCOL,
         }
     }
