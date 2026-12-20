@@ -73,6 +73,10 @@ Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、
 
 `imee-ui-host` 仍是 Per-Monitor V2 aware：这让 `GetWindowRect`/TSF 光标/工作区都是真实物理像素，GDI直接在同像素表面绘制，避免0.1.7的位图拉伸与错位。但布局不再乘 `GetDpiForWindow/96`。`candidate_scale` 是唯一乘数，基准字体和所有尺寸由它缩放，同一全局设置在任何宿主应用、任何系统缩放百分比下得到同一物理像素观感（跨不同物理PPI显示器时物理像素大小按硬件本身不同）。菜单沿用同一物理基准。这样不必也无法给各应用分别补偿旧内嵌渲染器差异；长期方案是旧进程一次性迁移后全部使用同一宿主。若未来提供自动 OS缩放，应是明确可见的全局选项，不能按应用隐性决定。
 
+### 0.3.0 稳定桥与外观所有权
+
+依赖方向固定为：GUI 原子持久化统一设置 → 发出固定注册消息 `Imee.SettingsChanged.v1` → 各独立宿主自行读盘并比较 `RuntimeAppearance` → 仅在归一化外观变化时重载字体、重算布局、重绘可见的候选/菜单。消息只是无数据的唤醒；不需要发件人枚举进程，也不存在某应用专属设置副本。TSF 保留通用按键、候选快照、光标、提交和语义事件；`RenderState` 的旧 palette/scale/comments/font 字段供尚未升级的 helper 回退，`appearance_owner=2` 明示新宿主所有。旧 TSF 启动新宿主时，新宿主仍优先以磁盘为准，所以不需要同步升级所有进程。新增外观字段的变更面只有 core Settings/RuntimeAppearance、GUI、helper，TSF 保持冻结。只有必须进入进程内完成的新 TSF 能力才要求相关应用重启；不通过注入/远程卸载规避 Windows 边界。私有外部字体由 helper 自己以 `AddFontResourceExW(FR_PRIVATE)` 加载；公开 GDI 族名取英文 legacy 名称。
+
 ## Rime 运行时分发
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。
