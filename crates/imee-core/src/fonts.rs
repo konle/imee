@@ -38,7 +38,7 @@ pub fn font_family_from_bytes(bytes: &[u8]) -> Option<String> {
     let name = bytes.get(base..base.checked_add(name_len)?)?;
     let count = u16be(name, 2)? as usize;
     let strings = u16be(name, 4)? as usize;
-    let mut best: Option<(u8, String)> = None;
+    let mut best: Option<(i32, String)> = None;
     for i in 0..count {
         let r = 6 + i * 12;
         let platform = u16be(name, r)?;
@@ -66,12 +66,21 @@ pub fn font_family_from_bytes(bytes: &[u8]) -> Option<String> {
         if text.is_empty() {
             continue;
         }
-        let mut score = if id == 16 { 40 } else { 0 };
-        if platform == 3 && language == 0x0409 {
-            score += 30;
+        // GDI's face-name matching on Windows resolves the English legacy
+        // family (name ID 1, en-US), even on a Chinese UI. CJK fonts often also
+        // carry a localized typographic ID 16; preferring that made imported
+        // fonts silent fallbacks because CreateFontW could not find it.
+        let score = if platform == 3 && language == 0x0409 {
+            1000 + if id == 1 { 200 } else { 190 }
+        } else if platform == 0 {
+            500 + if id == 1 { 20 } else { 10 }
+        } else if platform == 1 && language == 0 {
+            300 + if id == 1 { 20 } else { 10 }
         } else if platform == 3 {
-            score += 20;
-        }
+            100 + if id == 16 { 20 } else { 10 }
+        } else {
+            10
+        };
         if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
             best = Some((score, text));
         }

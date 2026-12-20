@@ -432,7 +432,7 @@ fn private_font_import_copies_font_into_install_fonts_directory() {
     let (dest, family) = imee_core::fonts::import_private_font(source, dir.path()).unwrap();
     assert_eq!(dest.parent().unwrap(), dir.path().join("fonts"));
     assert_eq!(fs::read(&dest).unwrap(), fs::read(source).unwrap());
-    assert!(!family.is_empty());
+    assert_eq!(family, "KaiTi", "persist the English GDI-resolvable family");
     assert!(
         fs::metadata(source).unwrap().len() > 0,
         "original font stays intact"
