@@ -7,6 +7,10 @@
 
 mod window;
 
+use imee_core::appearance::{
+    RuntimeAppearance, load_render_appearance, settings_changed_message_id,
+};
+use imee_core::config::AppPaths;
 use imee_core::protocol::{EngineSnapshot, MenuModel};
 use imee_core::render_protocol::{HostCommand, HostEvent, RENDER_PROTOCOL, RenderState};
 use std::cell::RefCell;
@@ -19,13 +23,18 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM}
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_NCDESTROY, WM_NULL,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    GetWindowLongPtrW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
+    WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::w;
 
 pub struct UiState {
+    /// Global per-user configuration. This disposable process is the owner of
+    /// appearance interpretation; the TSF shim only forwards input/UI facts.
+    pub paths: AppPaths,
+    pub appearance: RuntimeAppearance,
+    private_font_loaded: Option<String>,
     pub palette: window::Palette,
     pub weak_self: Weak<RefCell<UiState>>,
     pub snapshot: EngineSnapshot,
@@ -84,32 +93,63 @@ fn to_rect(r: imee_core::render_protocol::UiRect) -> RECT {
     }
 }
 
+fn register_private_font(path: &str) -> bool {
+    if !std::path::Path::new(path).is_file() {
+        return false;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        // Private, process-scoped registration from Imee's managed fonts copy.
+        // No system font installation or HKLM change is needed.
+        windows::Win32::Graphics::Gdi::AddFontResourceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            windows::Win32::Graphics::Gdi::FR_PRIVATE,
+            None,
+        ) > 0
+    }
+}
+
+fn set_appearance(inner: &mut UiState, appearance: RuntimeAppearance) {
+    let appearance = appearance.normalized();
+    inner.palette = window::palette(&appearance.palette);
+    inner.candidate_scale = appearance.candidate_scale;
+    inner.show_comments = appearance.show_comments;
+    inner.candidate_font = appearance.candidate_font.clone();
+    inner.candidate_font_path = appearance.candidate_font_path.clone();
+    if inner.private_font_loaded.as_deref() != appearance.candidate_font_path.as_deref() {
+        inner.private_font_loaded = appearance
+            .candidate_font_path
+            .as_deref()
+            .filter(|path| register_private_font(path))
+            .map(str::to_string);
+    }
+    inner.appearance = appearance;
+}
+
+fn appearance_from_disk(inner: &UiState) -> Option<RuntimeAppearance> {
+    load_render_appearance(&inner.paths).ok().flatten()
+}
+
 fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
     let mut inner = state.borrow_mut();
-    inner.palette = window::palette(&render.palette);
     inner.snapshot = render.snapshot;
     inner.menu = render.menu;
     inner.menu_selected = render.menu_selected;
-    inner.candidate_scale = render.scale.clamp(0.72, 1.6);
-    inner.show_comments = render.show_comments;
-    inner.candidate_font = render.candidate_font;
-    let font_path = render.candidate_font_path;
-    inner.candidate_font_path = font_path.clone();
-    if let Some(path) = font_path {
-        if std::path::Path::new(&path).is_file() {
-            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                // Private process-scoped registration: third-party fonts are
-                // loaded from Imee's own installed fonts/ copy, never installed
-                // system-wide and never require modifying HKLM.
-                let _ = windows::Win32::Graphics::Gdi::AddFontResourceExW(
-                    windows::core::PCWSTR(wide.as_ptr()),
-                    windows::Win32::Graphics::Gdi::FR_PRIVATE,
-                    None,
-                );
-            }
+    // The persisted per-user snapshot is authoritative even when an older TSF
+    // shim launched this helper: that shim knows only frozen typed fields.
+    // Typed RenderState values are solely a rolling-upgrade fallback when the
+    // settings file does not exist yet.
+    let appearance = appearance_from_disk(&inner).unwrap_or_else(|| {
+        RuntimeAppearance {
+            palette: render.palette,
+            candidate_scale: render.scale,
+            show_comments: render.show_comments,
+            candidate_font: render.candidate_font,
+            candidate_font_path: render.candidate_font_path,
         }
-    }
+        .normalized()
+    });
+    set_appearance(&mut inner, appearance);
     inner.caret = render.caret.map(to_rect);
     if inner.menu.is_some() {
         window::hide_window(inner.candidate_hwnd);
@@ -147,6 +187,52 @@ fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
     }
 }
 
+/// Reload renderer-owned appearance after the GUI broadcasts a settings
+/// revision. Repaint/re-layout only windows that are actually on screen, so an
+/// idle but visible candidate popup changes font/theme without another key.
+/// Returns true when the normalized snapshot changed.
+fn refresh_visible_appearance(state: &Rc<RefCell<UiState>>) -> bool {
+    let Some(appearance) = ({
+        let inner = state.borrow();
+        appearance_from_disk(&inner)
+    }) else {
+        return false;
+    };
+    let mut inner = state.borrow_mut();
+    if inner.appearance == appearance {
+        return false;
+    }
+    let candidate_visible = inner
+        .candidate_hwnd
+        .map(|h| unsafe { IsWindowVisible(h).as_bool() })
+        .unwrap_or(false);
+    let menu_visible = inner
+        .menu_hwnd
+        .map(|h| unsafe { IsWindowVisible(h).as_bool() })
+        .unwrap_or(false);
+    set_appearance(&mut inner, appearance);
+    if menu_visible {
+        let _ = window::show_menu_window(&mut inner);
+    } else if candidate_visible {
+        let _ = window::show_candidate_window(&mut inner);
+    }
+    let hwnd = if menu_visible {
+        inner.menu_hwnd
+    } else if candidate_visible {
+        inner.candidate_hwnd
+    } else {
+        None
+    };
+    drop(inner);
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        }
+    }
+    true
+}
+
 unsafe extern "system" fn pump_proc(
     hwnd: HWND,
     msg: u32,
@@ -154,6 +240,15 @@ unsafe extern "system" fn pump_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if msg == settings_changed_message_id() {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Weak<RefCell<UiState>>;
+            if !raw.is_null() {
+                if let Some(state) = (*raw).upgrade() {
+                    let _ = refresh_visible_appearance(&state);
+                }
+            }
+            return LRESULT(0);
+        }
         if msg == WM_NCDESTROY {
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Weak<RefCell<UiState>>;
             if !raw.is_null() {
@@ -237,9 +332,26 @@ fn main() {
     if hwnd.0.is_null() {
         return;
     }
+    let paths = AppPaths::discover();
+    let initial = load_render_appearance(&paths)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let private_font_loaded = initial
+        .candidate_font_path
+        .as_deref()
+        .filter(|path| register_private_font(path))
+        .map(str::to_string);
     let state: Rc<RefCell<UiState>> = Rc::new_cyclic(|weak| {
         RefCell::new(UiState {
-            palette: window::palette("ink"),
+            paths: paths.clone(),
+            palette: window::palette(&initial.palette),
+            candidate_scale: initial.candidate_scale,
+            show_comments: initial.show_comments,
+            candidate_font: initial.candidate_font.clone(),
+            candidate_font_path: initial.candidate_font_path.clone(),
+            private_font_loaded,
+            appearance: initial.clone(),
             weak_self: weak.clone(),
             snapshot: EngineSnapshot::unavailable(""),
             menu: None,
@@ -248,10 +360,6 @@ fn main() {
             candidate_hwnd: None,
             candidate_layout: Default::default(),
             menu_layout: Default::default(),
-            candidate_scale: 1.0,
-            show_comments: true,
-            candidate_font: None,
-            candidate_font_path: None,
             caret: None,
         })
     });
