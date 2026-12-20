@@ -51,6 +51,7 @@ Weasel 等成熟前端把常驻职责放在独立服务器进程：宿主内只�
 - 麦克风音频只写进程内环形缓冲，VAD 判定一段话结束后本地推理，确认文字以普通提交路径上屏；无 TTS 联网、无遥测。模型文件与许可证单独分发/校验哈希，离线安装，不由安装器联网下载。
 - Android 录音需 `RECORD_AUDIO` 权限与前台服务约束；Windows 需麦克风权限。模型体积、内存、CPU 指令集和中文准确率必须分别验收。
 - **0.1.5 Windows 实验实现**：`imee-core::voice` 通过系统 `System.Speech` 的实机 `zh-CN` 离线听写引擎识别一段语音（Rust 进程不联网），候选右键选择本地识别后，后台线程把文本投递回 TSF 的接收窗口并由 `insert_text` 提交。`imee-cli voice-check` 已验证 `MS-2052-80-DESK`、离线中文模型和 DictationGrammar 可加载；没有采集真实说话音频，因此麦克风端到端准确率、降噪和超时体验尚未验收，也未集成任何 ONNX/Whisper 本地大模型。Android 语音仍未实现。
+- **0.1.6 离线文件转写验收**：新增 `transcribe_wave` 与 `imee-cli voice-transcribe --wav`，用 `SpeechRecognitionEngine.SetInputToWaveFile` 离线处理 PCM WAV。以本机 `Microsoft Huihui Desktop` 合成「今天天气很好」的104730字节 WAV，再由独立 Imee 进程识别，实际输出恰好「今天天气很好」（6字，exit0）。这验证了真实离线识别链路，不采集物理麦克风；真实说话仍待用户体验。
 
 ## Rime 运行时分发
 

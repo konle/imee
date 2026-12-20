@@ -88,13 +88,35 @@ try {
 /// Capture and transcribe one utterance locally. No network API is used.
 pub fn recognize_once(timeout_secs: u32) -> Result<String> {
     let timeout = timeout_secs.clamp(3, 30);
+    run_adapter(&sapi_script(timeout), timeout as u64 + 8)
+}
+
+/// Transcribe an existing PCM WAV entirely offline. This also enables
+/// repeatable acceptance tests without recording a physical microphone.
+pub fn transcribe_wave(path: &std::path::Path, timeout_secs: u32) -> Result<String> {
+    if !path.is_file() {
+        return Err(ImeeError::Other(format!(
+            "音频文件不存在：{}",
+            path.display()
+        )));
+    }
+    let timeout = timeout_secs.clamp(3, 30);
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    let script = sapi_script(timeout).replace(
+        "$engine.SetInputToDefaultAudioDevice()",
+        &format!("$engine.SetInputToWaveFile('{escaped}')"),
+    );
+    run_adapter(&script, timeout as u64 + 8)
+}
+
+fn run_adapter(script: &str, wall_timeout_secs: u64) -> Result<String> {
     let mut child = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-STA",
             "-EncodedCommand",
-            &utf16_base64(&sapi_script(timeout)),
+            &utf16_base64(script),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -109,7 +131,7 @@ pub fn recognize_once(timeout_secs: u32) -> Result<String> {
         {
             break;
         }
-        if start.elapsed() > Duration::from_secs(timeout as u64 + 8) {
+        if start.elapsed() > Duration::from_secs(wall_timeout_secs) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(ImeeError::Other(

@@ -37,6 +37,7 @@ impl Args {
                             | "text"
                             | "schema"
                             | "dll"
+                            | "wav"
                     );
                     if takes_value {
                         flags.push((rest.to_string(), it.next()));
@@ -645,6 +646,24 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("{e}");
+                false
+            }
+        },
+        "voice-transcribe" => match args.value("wav") {
+            Some(path) => {
+                match imee_core::voice::transcribe_wave(std::path::Path::new(&path), 15) {
+                    Ok(text) => {
+                        println!("{text}");
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        false
+                    }
+                }
+            }
+            None => {
+                eprintln!("用法：imee-cli voice-transcribe --wav <PCM WAV 文件>");
                 false
             }
         },

@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.1.5", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.1.6", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -323,7 +323,7 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_1_5.dll";
+        private const string VersionedTsfName = "imee_tsf_0_1_6.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
