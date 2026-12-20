@@ -69,6 +69,10 @@ Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、
 
 官方资产（辅助码词库）与基础拼音/双拼 algebra 是两个维度。`InstallReport.scheme` 和 manifest `scheme` 持久化实际选择；`replace_scheme_tokens` 按上游 Lua 的 token 边界，只改 `wanxiang_algebra:/<profile>/` 后的已知方案名，不触碰 `/直接辅助`、`/间接辅助`、模糊音、`/26jian` 或注释选项列表文字。`apply_input_scheme` 对现有根目录 `.custom.yaml` 做最小替换，缺失时从包内 `custom/` 初始化五份官方文件，确保 Rime 实际读取的是根目录 patcher 文件而非未生效的嵌套模板。替换后由既有部署流程重新生成 `build/*.schema.yaml` 并真实 probe；QA 已确认小鹤 `gw→给/gx→挂/gz→够` 与 `gwsk→给`。
 
+### 0.2.1 单一尺寸模型
+
+`imee-ui-host` 仍是 Per-Monitor V2 aware：这让 `GetWindowRect`/TSF 光标/工作区都是真实物理像素，GDI直接在同像素表面绘制，避免0.1.7的位图拉伸与错位。但布局不再乘 `GetDpiForWindow/96`。`candidate_scale` 是唯一乘数，基准字体和所有尺寸由它缩放，同一全局设置在任何宿主应用、任何系统缩放百分比下得到同一物理像素观感（跨不同物理PPI显示器时物理像素大小按硬件本身不同）。菜单沿用同一物理基准。这样不必也无法给各应用分别补偿旧内嵌渲染器差异；长期方案是旧进程一次性迁移后全部使用同一宿主。若未来提供自动 OS缩放，应是明确可见的全局选项，不能按应用隐性决定。
+
 ## Rime 运行时分发
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。

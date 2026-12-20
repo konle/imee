@@ -1762,7 +1762,12 @@ impl App {
                 }
             });
             ui.add_space(18.0);
-            ui.label(RichText::new("字号缩放").color(INK).size(14.0).strong());
+            ui.label(
+                RichText::new("候选窗大小（所有窗口统一）")
+                    .color(INK)
+                    .size(14.0)
+                    .strong(),
+            );
             if ui
                 .add(
                     egui::Slider::new(&mut self.settings.candidate_scale, 0.8..=1.4)
@@ -1773,6 +1778,11 @@ impl App {
             {
                 changed = true;
             }
+            ui.label(
+                RichText::new("100% 为统一的紧凑物理像素基准（正文 22px、注释 12.5px）；这里只使用你的全局缩放，不再因某个窗口是 150% DPI 而隐性放大。调整后，所有已迁移到独立宿主的窗口在下一次按键一起按相同比例变化。")
+                    .color(MUTED)
+                    .size(11.0),
+            );
             ui.add_space(6.0);
             ui.checkbox(
                 &mut self.settings.show_comments,
@@ -2021,7 +2031,7 @@ impl App {
                     });
                 });
             ui.add_space(7.0);
-            ui.label(RichText::new("提示：配色、字号缩放、注释与字体保存在当前用户 Imee 配置中；0.1.7 起在已激活窗口的下一次按键就会重新读取，无需重开应用或切换输入法。预览为界面配色示意，真实候选由独立宿主绘制。").color(MUTED).size(11.5));
+            ui.label(RichText::new("提示：配色、候选窗大小、注释与字体保存在当前用户 Imee 配置中，并在已激活窗口的下一次按键重新读取。0.2.1 起独立宿主统一使用物理像素基准，不再按各窗口 DPI 放大；仍加载旧内嵌渲染器的程序需正常重启一次才能跟随全部设置。预览仅示意界面配色。").color(MUTED).size(11.5));
         });
     }
 

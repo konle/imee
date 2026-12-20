@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "imee-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "imee-core",
  "serde",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "imee-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "imee-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "imee-core",
  "serde",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "imee-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "imee-core",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "imee-tray"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "imee-core",
  "windows",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "imee-tsf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "imee-core",
  "serde",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "imee-ui-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "imee-core",
  "serde",

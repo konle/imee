@@ -36,8 +36,6 @@ pub struct UiState {
     pub candidate_layout: window::CandidateLayout,
     pub menu_layout: window::MenuLayout,
     pub candidate_scale: f32,
-    /// Physical-pixel scale of the popup's monitor (144 DPI -> 1.5).
-    pub dpi_scale: f32,
     pub show_comments: bool,
     pub candidate_font: Option<String>,
     pub candidate_font_path: Option<String>,
@@ -251,7 +249,6 @@ fn main() {
             candidate_layout: Default::default(),
             menu_layout: Default::default(),
             candidate_scale: 1.0,
-            dpi_scale: 1.0,
             show_comments: true,
             candidate_font: None,
             candidate_font_path: None,
