@@ -40,11 +40,11 @@ Imee 的做法不同：
 
 ### 方式 A：双击图形安装程序（推荐）
 
-发布产物 **[Imee-Setup-0.1.9-win-x64.exe](dist/Imee-Setup-0.1.9-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+发布产物 **[Imee-Setup-0.2.0-win-x64.exe](dist/Imee-Setup-0.2.0-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
 
 ![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
 
-1. **双击 `Imee-Setup-0.1.9-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+1. **双击 `Imee-Setup-0.2.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
 2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
    - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
    - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
@@ -72,7 +72,7 @@ Imee 的做法不同：
 
 ### 从旧版原位升级
 
-直接双击新的 `Imee-Setup-0.1.9-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+直接双击新的 `Imee-Setup-0.2.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
 
 - 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
 - 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
@@ -120,12 +120,21 @@ Imee 的做法不同：
 
 ### 0.1.9：指向万象官方仓库、下载到指定目录与检查更新
 
-- 万象词库页新增「官方万象词库 · 下载与更新」。上游固定为 `github.com/amzxyz/rime-wanxiang` 的稳定 GitHub Releases；可选官方 Pro（自然码/小鹤/万象/首右/首右+/虎码/墨奇/五笔/汉心辅助）、Base、Lite、Pure 共 12 种发行版，默认推荐 Pro 自然码辅助 `zrm-fuzhu`。
+- 万象词库页新增「官方万象词库 · 下载与更新」。上游固定为 `github.com/amzxyz/rime-wanxiang` 的稳定 GitHub Releases；可选官方 Pro（自然码/小鹤/万象/首右/首右+/虎码/墨奇/五笔/汉心辅助码包）、Base、Lite、Pure 共 12 种发行版，默认推荐 Pro 自然码辅助 `zrm-fuzhu`。包名选择的是**辅助码词库**，基础双拼映射须独立配置；0.2.0 修正了0.1.9把包名误当作完整双拼方案的问题。
 - 「使用默认托管目录」指向 `%LOCALAPPDATA%\\Imee\\wanxiang`；也可用「浏览文件夹…」或输入另一个空目录。「从官方下载并安装」下载所选完整配置包及 `amzxyz/RIME-LMDG` 的必装简体 LTS 语法模型 `wanxiang-lts-zh-hans.gram`（当前约 366 MiB），校验官方 SHA-256 与大小后解包，再自动保存路径、交给 Rime 部署并重启引擎。
 - 「检查官方最新版本」只查询 GitHub API，列出最新稳定版和语法模型信息，不更改本地文件。托管目录内的 `.imee-wanxiang.json` 记录发行版本、release tag、资产与逐文件 SHA-256；新版通过 tag、资产摘要或语法模型摘要判定。
 - **保护已有词库**：已有个人目录（包括自动检测的 `%APPDATA%\\Rime`）不是托管目录时拒绝覆盖，仍可只读使用。托管目录内更新时只覆盖官方文件；用户修改过的官方文件（当前 SHA-256 不同于安装时记录）被保留并在结果中报告，不会悄悄丢失；摘要相同的语法模型不重复下载。
 - 下载只允许固定官方 HTTPS 仓库资产 URL，不执行压缩包内脚本。压缩包只通过系统 `tar.exe` 解包到临时目录，验证结构后才写入目标；`.imee-*` 元数据不会被镜像到 Rime 工作区。更新过程中断不会把未校验归档当作新版本。
 - 命令行：`imee-cli wanxiang-check [--json]`、`imee-cli wanxiang-install --dir <目录> --edition <id> [--json]`。下载与校验可后台运行，GUI 保持响应。
+
+### 0.2.0：分开选择辅助码发行包与基础双拼方案，修复小鹤双拼仍按自然码切分
+
+- 2026-12-20 实际检查用户托管目录 `<rime-user-dir>`：清单为 `edition=flypy-fuzhu`、官方 tag `v18.4.1`，但根目录没有任何 `*.custom.yaml`，官方 `wanxiang_pro.schema.yaml` 的 `speller/algebra` 是 `/pro/自然码`。因此输入 `gw` 得到「挂」（自然码：挂=gw、给=gz），而小鹤双拼应为 给/gei=`gw`、挂/gua=`gx`。这是 Imee 0.1.9 下载集成没有执行官方初始化造成的，用户没有配错按键。
+- 官方 Pro ZIP 文件名里的 `zrm/flypy/wx/...-fuzhu` 表示辅助码词库类型；所有完整包内置模板默认 `/pro/自然码`，所以 `flypy-fuzhu` 不等于已启用小鹤双拼，也不代表只能用某一种双拼。上游通过输入 `/flypy` 由 Lua 修改五份根目录 custom 文件中的 base algebra，同时保留 `/pro/直接辅助` 等辅助规则。
+- 0.2.0 在下载更新界面把「官方辅助码包」与「基础方案」分为两个下拉框。基础方案支持官方 `set_input_types.lua` 的全部16种名称：小鹤双拼、自然码、全拼、微软双拼、搜狗双拼、智能ABC、紫光双拼、拼音加加、国标双拼、乱序17、蓝天双拼、首道双拼、大牛双拼、万象双拼、自然龙、汉心龙。选择 `flypy-fuzhu` 时默认预选小鹤双拼，用户手动改选后不会被覆盖。
+- 新安装会从官方 `custom/` 模板生成根目录的五份配置（`wanxiang_pro`（或相应主方案）、`wanxiang_mixedcode`、`wanxiang_reverse`、`wanxiang_abbrev`、`wanxiang_phrase` `.custom.yaml`），只替换已知的基本拼音/双拼映射值；辅助规则、模糊音、其他用户设置不动。托管清单新增持久化 `scheme` 字段，0.1.9旧清单缺少此字段时安全视为未初始化；已有个人目录仍绝不会被改写。
+- 已有0.1.9托管目录无需重新下载：选择基础方案后点击「仅应用基础方案到本地」，或运行 `imee-cli wanxiang-scheme --dir <托管目录> --scheme 小鹤双拼 --json`。它只修改/生成这五份配置、记录清单，随后 Imee 自动重新部署。`wanxiang-install` 也新增 `--scheme`；`flypy-fuzhu` 的默认基础方案改为小鹤双拼，其他包默认自然码。
+- 已实际为用户的 `<rime-user-dir>` 写入小鹤配置并备份旧清单到临时目录。真实隔离部署的 librime 验证：`gw` →「给」、`gx` →「挂」、`gz` →「够/购/构/狗」（证明不再把 gz 当给）；附小鹤辅助码 `gwsk` →「给」，Lua `/wx` 扩展仍正常。
 
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
@@ -142,7 +151,7 @@ Imee 的做法不同：
 
 ### 方式 B：免安装便携运行（开发/调试）
 
-解压 `Imee-0.1.9-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+解压 `Imee-0.2.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
 
 ```powershell
 # 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
@@ -317,12 +326,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
 2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
 3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
-4. 用 `Compress-Archive` 生成 `dist\Imee-0.1.9-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.2.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
-   - **`dist\Imee-Setup-0.1.9-win-x64.exe`**：本次要的双击图形安装程序；
-   - `dist\Imee-Setup-0.1.9-win-x64.exe.sha256`；
-   - `dist\Imee-0.1.9-win-x64.zip` 及 `.sha256`；
+   - **`dist\Imee-Setup-0.2.0-win-x64.exe`**：本次要的双击图形安装程序；
+   - `dist\Imee-Setup-0.2.0-win-x64.exe.sha256`；
+   - `dist\Imee-0.2.0-win-x64.zip` 及 `.sha256`；
    - `dist\Imee\`：解压后的便携目录版本。
 
 构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。

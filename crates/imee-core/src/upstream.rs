@@ -37,56 +37,56 @@ pub const EDITIONS: &[EditionInfo] = &[
     EditionInfo {
         id: "zrm-fuzhu",
         asset: "rime-wanxiang-zrm-fuzhu.zip",
-        label: "万象 Pro · 自然码辅助",
-        detail: "双拼 + 自然码辅助码（Pro 常用选择）",
+        label: "万象 Pro · 自然码辅助码包",
+        detail: "自然码辅助码（Pro 常用选择）；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "flypy-fuzhu",
         asset: "rime-wanxiang-flypy-fuzhu.zip",
-        label: "万象 Pro · 小鹤辅助",
-        detail: "小鹤双拼 + 小鹤辅助码",
+        label: "万象 Pro · 小鹤辅助码包",
+        detail: "小鹤辅助码；官方完整包不会自动设置基础双拼，请将下方方案选为小鹤双拼",
     },
     EditionInfo {
         id: "wx-fuzhu",
         asset: "rime-wanxiang-wx-fuzhu.zip",
-        label: "万象 Pro · 万象辅助",
-        detail: "双拼 + 万象辅助码",
+        label: "万象 Pro · 万象辅助码包",
+        detail: "万象辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "shouyou-fuzhu",
         asset: "rime-wanxiang-shouyou-fuzhu.zip",
-        label: "万象 Pro · 首右辅助",
-        detail: "双拼 + 首右辅助码",
+        label: "万象 Pro · 首右辅助码包",
+        detail: "首右辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "shyplus-fuzhu",
         asset: "rime-wanxiang-shyplus-fuzhu.zip",
-        label: "万象 Pro · 首右+辅助",
-        detail: "首右增强辅助方案",
+        label: "万象 Pro · 首右+辅助码包",
+        detail: "首右增强辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "tiger-fuzhu",
         asset: "rime-wanxiang-tiger-fuzhu.zip",
-        label: "万象 Pro · 虎码首末辅助",
-        detail: "双拼 + 虎码首末辅助码",
+        label: "万象 Pro · 虎码首末辅助码包",
+        detail: "虎码首末辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "moqi-fuzhu",
         asset: "rime-wanxiang-moqi-fuzhu.zip",
-        label: "万象 Pro · 墨奇辅助",
-        detail: "双拼 + 墨奇辅助码",
+        label: "万象 Pro · 墨奇辅助码包",
+        detail: "墨奇辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "wubi-fuzhu",
         asset: "rime-wanxiang-wubi-fuzhu.zip",
-        label: "万象 Pro · 五笔前2辅助",
-        detail: "双拼 + 五笔前二字辅助",
+        label: "万象 Pro · 五笔前2辅助码包",
+        detail: "五笔前二字辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "hanxin-fuzhu",
         asset: "rime-wanxiang-hanxin-fuzhu.zip",
-        label: "万象 Pro · 汉心辅助",
-        detail: "双拼 + 汉心辅助码",
+        label: "万象 Pro · 汉心辅助码包",
+        detail: "汉心辅助码；基础双拼方案由下方单独选择",
     },
     EditionInfo {
         id: "base",
@@ -110,6 +110,39 @@ pub const EDITIONS: &[EditionInfo] = &[
 
 pub fn edition(id: &str) -> Option<EditionInfo> {
     EDITIONS.iter().copied().find(|e| e.id == id)
+}
+
+/// Names recognised by upstream's `set_input_types.lua` algebra patcher.
+/// The package asset chooses the auxiliary-code dictionary; this choice is
+/// independent and selects the base full-pinyin/double-pinyin mapping.
+pub const INPUT_SCHEMES: &[&str] = &[
+    "小鹤双拼",
+    "自然码",
+    "全拼",
+    "微软双拼",
+    "搜狗双拼",
+    "智能ABC",
+    "紫光双拼",
+    "拼音加加",
+    "国标双拼",
+    "乱序17",
+    "蓝天双拼",
+    "首道双拼",
+    "大牛双拼",
+    "万象双拼",
+    "自然龙",
+    "汉心龙",
+];
+
+/// The upstream Pro archives all ship with the natural-code (自然码) base
+/// algebra by default, including `flypy-fuzhu` (which names the auxiliary
+/// code set). For the named flypy package we preselect 小鹤双拼 in the UI;
+/// it is still written explicitly to the user's `.custom.yaml` configuration.
+pub fn suggested_scheme(edition_id: &str) -> &'static str {
+    match edition_id {
+        "flypy-fuzhu" => "小鹤双拼",
+        _ => "自然码",
+    }
 }
 
 pub fn default_managed_dir(home: &Path) -> PathBuf {
@@ -149,6 +182,10 @@ pub struct ManagedInstall {
     pub grammar_name: String,
     pub grammar_digest: Option<String>,
     pub grammar_size: u64,
+    /// Base pinyin/double-pinyin mapping written to root *.custom.yaml files.
+    /// Older 0.1.9 manifests lack this field and default to None.
+    #[serde(default)]
+    pub scheme: Option<String>,
     /// SHA-256 of each upstream file at the time it was installed. A file whose
     /// current digest differs is user-modified and is preserved on update.
     pub file_digests: BTreeMap<String, String>,
@@ -167,6 +204,7 @@ pub struct InstallReport {
     pub target: PathBuf,
     pub release_tag: String,
     pub edition: String,
+    pub scheme: String,
     pub release_downloaded: bool,
     pub grammar_downloaded: bool,
     pub files_installed: usize,
@@ -600,16 +638,166 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
+fn validate_edition_and_scheme(edition_id: &str, scheme: &str) -> Result<()> {
+    edition(edition_id)
+        .ok_or_else(|| ImeeError::Other(format!("未知万象发行版本：{edition_id}")))?;
+    if !INPUT_SCHEMES.contains(&scheme) {
+        return Err(ImeeError::Other(format!(
+            "未知万象输入方案：{scheme}。可选：{}",
+            INPUT_SCHEMES.join("、")
+        )));
+    }
+    Ok(())
+}
+
+/// Mirror upstream `replace_schema_content`: replace only values immediately
+/// following `wanxiang_algebra:/<profile>/` that are known scheme names.
+/// Auxiliary rules, fuzzy rules, comments and unrelated spectrum entries stay
+/// byte-for-byte intact.
+pub fn replace_scheme_tokens(content: &str, target_scheme: &str) -> (String, usize) {
+    const PREFIX: &str = "wanxiang_algebra:/";
+    let mut output = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut replacements = 0usize;
+    while let Some(pos) = rest.find(PREFIX) {
+        output.push_str(&rest[..pos]);
+        output.push_str(PREFIX);
+        let after_prefix = &rest[pos + PREFIX.len()..];
+        let Some(slash) = after_prefix.find('/') else {
+            rest = after_prefix;
+            continue;
+        };
+        let (profile_and_slash, after_profile) = after_prefix.split_at(slash + 1);
+        output.push_str(profile_and_slash);
+        let end = after_profile
+            .find(|c: char| c.is_whitespace() || c == '#')
+            .unwrap_or(after_profile.len());
+        let (token, remainder) = after_profile.split_at(end);
+        if INPUT_SCHEMES.contains(&token) {
+            output.push_str(target_scheme);
+            replacements += 1;
+        } else {
+            output.push_str(token);
+        }
+        rest = remainder;
+    }
+    output.push_str(rest);
+    (output, replacements)
+}
+
+fn save_manifest(target: &Path, manifest: &ManagedInstall) -> Result<()> {
+    let body =
+        serde_json::to_string_pretty(manifest).map_err(|e| ImeeError::Other(e.to_string()))?;
+    let mp = target.join(MANIFEST_NAME);
+    let mtmp = target.join(format!("{MANIFEST_NAME}.tmp"));
+    std::fs::write(&mtmp, format!("{body}\n")).at(&mtmp)?;
+    let _ = std::fs::remove_file(&mp);
+    std::fs::rename(&mtmp, &mp).at(&mp)?;
+    Ok(())
+}
+
+/// Apply a base scheme to the five upstream `.custom.yaml` files without
+/// downloading anything. Existing user-owned root files are edited only at
+/// recognised scheme tokens; if absent they are generated from `custom/`.
+pub fn apply_input_scheme(target: &Path, scheme: &str) -> Result<Vec<String>> {
+    if !INPUT_SCHEMES.contains(&scheme) {
+        return Err(ImeeError::Other(format!("未知万象输入方案：{scheme}")));
+    }
+    let mut manifest = load_managed(target)?.ok_or_else(|| {
+        ImeeError::Other(format!(
+            "{} 不是 Imee 托管目录，不会改写其中的个人配置",
+            target.display()
+        ))
+    })?;
+    let templates = target.join("custom");
+    let main_files = [
+        "wanxiang_pro.custom.yaml",
+        "wanxiang.custom.yaml",
+        "wanxiang_lite.custom.yaml",
+        "wanxiang_pure.custom.yaml",
+    ];
+    let has_main = main_files
+        .iter()
+        .any(|n| target.join(n).is_file() || templates.join(n).is_file());
+    if !has_main {
+        return Err(ImeeError::Other(
+            "此官方发行包未包含可切换输入方案的主 custom 模板".into(),
+        ));
+    }
+    let candidates = [
+        "wanxiang_pro.custom.yaml",
+        "wanxiang.custom.yaml",
+        "wanxiang_lite.custom.yaml",
+        "wanxiang_pure.custom.yaml",
+        "wanxiang_mixedcode.custom.yaml",
+        "wanxiang_reverse.custom.yaml",
+        "wanxiang_abbrev.custom.yaml",
+        "wanxiang_phrase.custom.yaml",
+        "wanxiang_english.custom.yaml",
+    ];
+    let mut log = Vec::new();
+    for name in candidates {
+        let dest = target.join(name);
+        if dest.is_file() {
+            let old = std::fs::read_to_string(&dest).at(&dest)?;
+            let (new, hits) = replace_scheme_tokens(&old, scheme);
+            if hits > 0 && new != old {
+                let tmp = target.join(format!(".{name}.imee-scheme.tmp"));
+                std::fs::write(&tmp, new).at(&tmp)?;
+                let _ = std::fs::remove_file(&dest);
+                std::fs::rename(&tmp, &dest).at(&dest)?;
+                log.push(format!("updated:{name}"));
+            } else if hits > 0 {
+                log.push(format!("unchanged:{name}"));
+            }
+        } else {
+            let source = templates.join(name);
+            if !source.is_file() {
+                continue;
+            }
+            let template = std::fs::read_to_string(&source).at(&source)?;
+            let (new, _hits) = replace_scheme_tokens(&template, scheme);
+            // Upstream's /flypy command generates all five root custom files,
+            // including abbrev/phrase templates that contain only /26jian and
+            // therefore have no scheme token to replace.
+            std::fs::write(&dest, new).at(&dest)?;
+            log.push(format!("created:{name}"));
+        }
+    }
+    if !log.iter().any(|s| {
+        s.ends_with("wanxiang_pro.custom.yaml")
+            || s.ends_with("wanxiang.custom.yaml")
+            || s.ends_with("wanxiang_lite.custom.yaml")
+            || s.ends_with("wanxiang_pure.custom.yaml")
+    }) {
+        return Err(ImeeError::Other(format!(
+            "未找到可切换到「{scheme}」的官方主方案配置；未修改托管清单"
+        )));
+    }
+    manifest.scheme = Some(scheme.to_string());
+    save_manifest(target, &manifest)?;
+    Ok(log)
+}
+
 /// Download, verify, unpack and activate the selected official edition.
 ///
 /// An existing unmanaged directory is never overwritten. Inside a directory
 /// managed by Imee, upstream files that the user edited are preserved and
 /// reported; all other files move to the verified new release.
 pub fn install_or_update(target: &Path, edition_id: &str) -> Result<InstallReport> {
-    edition(edition_id)
-        .ok_or_else(|| ImeeError::Other(format!("未知万象发行版本：{edition_id}")))?;
+    install_or_update_with_scheme(target, edition_id, suggested_scheme(edition_id))
+}
+
+/// Download/update an official package and explicitly apply the chosen base
+/// pinyin or double-pinyin mapping (independently of its auxiliary-code set).
+pub fn install_or_update_with_scheme(
+    target: &Path,
+    edition_id: &str,
+    scheme: &str,
+) -> Result<InstallReport> {
+    validate_edition_and_scheme(edition_id, scheme)?;
     let latest = check_upstream()?;
-    install_from_release(target, edition_id, &latest)
+    install_from_release_with_scheme(target, edition_id, scheme, &latest)
 }
 
 pub fn install_from_release(
@@ -617,6 +805,16 @@ pub fn install_from_release(
     edition_id: &str,
     latest: &UpstreamRelease,
 ) -> Result<InstallReport> {
+    install_from_release_with_scheme(target, edition_id, suggested_scheme(edition_id), latest)
+}
+
+pub fn install_from_release_with_scheme(
+    target: &Path,
+    edition_id: &str,
+    scheme: &str,
+    latest: &UpstreamRelease,
+) -> Result<InstallReport> {
+    validate_edition_and_scheme(edition_id, scheme)?;
     let info = edition(edition_id)
         .ok_or_else(|| ImeeError::Other(format!("未知万象发行版本：{edition_id}")))?;
     let asset = latest
@@ -772,19 +970,19 @@ pub fn install_from_release(
         grammar_name: latest.grammar.name.clone(),
         grammar_digest: latest.grammar.digest.clone(),
         grammar_size: latest.grammar.size,
+        scheme: Some(scheme.to_string()),
         file_digests,
     };
-    let body =
-        serde_json::to_string_pretty(&manifest).map_err(|e| ImeeError::Other(e.to_string()))?;
-    let mp = target.join(MANIFEST_NAME);
-    let mtmp = target.join(format!("{MANIFEST_NAME}.tmp"));
-    std::fs::write(&mtmp, format!("{body}\n")).at(&mtmp)?;
-    let _ = std::fs::remove_file(&mp);
-    std::fs::rename(&mtmp, &mp).at(&mp)?;
+    save_manifest(target, &manifest)?;
+    // The official archives default to natural-code inside custom/ templates.
+    // Initialize root custom files explicitly so Imee's first deploy already
+    // uses the selected base scheme instead of requiring a manual /flypy entry.
+    apply_input_scheme(target, scheme)?;
     Ok(InstallReport {
         target: target.to_path_buf(),
         release_tag: latest.tag.clone(),
         edition: edition_id.into(),
+        scheme: scheme.to_string(),
         release_downloaded: true,
         grammar_downloaded,
         files_installed,
@@ -831,5 +1029,38 @@ mod tests {
             ..good
         };
         assert!(remote_asset(&bad, RELEASE_URL, true).is_err());
+    }
+    #[test]
+    fn flypy_scheme_patch_changes_only_known_base_algebra_names() {
+        let template = "patch:\n  speller/algebra:\n    __patch:\n      - wanxiang_algebra:/pro/自然码\n      # - wanxiang_algebra:/pro/小鹤双拼 可选\n      - wanxiang_algebra:/pro/直接辅助\n      - wanxiang_algebra:/模糊音_nl\n      - wanxiang_algebra:/pro/自然码提权\n";
+        let (patched, hits) = replace_scheme_tokens(template, "小鹤双拼");
+        assert_eq!(hits, 2);
+        assert!(patched.contains("- wanxiang_algebra:/pro/小鹤双拼\n"));
+        assert!(patched.contains("- wanxiang_algebra:/pro/直接辅助\n"));
+        assert!(patched.contains("- wanxiang_algebra:/模糊音_nl\n"));
+        assert!(patched.contains("/pro/自然码提权\n"));
+        let (unchanged, hits) = replace_scheme_tokens(&patched, "小鹤双拼");
+        assert_eq!(hits, 2);
+        assert_eq!(unchanged, patched);
+        assert!(
+            replace_scheme_tokens(template, "小鹤双拼")
+                .0
+                .contains("小鹤双拼")
+        );
+    }
+    #[test]
+    fn suggested_flypy_base_is_xiaohe_and_legacy_manifest_defaults_to_none() {
+        assert_eq!(suggested_scheme("flypy-fuzhu"), "小鹤双拼");
+        assert_eq!(suggested_scheme("zrm-fuzhu"), "自然码");
+        let manifest: ManagedInstall = serde_json::from_str(
+            r#"{
+          "version":1,"repo":"amzxyz/rime-wanxiang","edition":"flypy-fuzhu",
+          "release_tag":"v18.4.1","published_at":"x","asset_name":"a",
+          "asset_digest":null,"installed_at_unix":1,"grammar_tag":"LTS",
+          "grammar_name":"g","grammar_digest":null,"grammar_size":1,"file_digests":{}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.scheme, None);
     }
 }

@@ -11,8 +11,9 @@ use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use imee_core::runtime::{RimeRuntime, detect_runtime};
 use imee_core::tsf_install;
 use imee_core::upstream::{
-    EDITIONS, InstallReport, UpstreamRelease, check_upstream, default_managed_dir,
-    install_or_update, load_managed, update_status,
+    EDITIONS, INPUT_SCHEMES, InstallReport, UpstreamRelease, apply_input_scheme, check_upstream,
+    default_managed_dir, install_or_update_with_scheme, load_managed, suggested_scheme,
+    update_status,
 };
 use imee_core::workspace::{SourceInspection, inspect_source};
 use std::path::PathBuf;
@@ -50,6 +51,7 @@ enum TaskOutcome {
     Registered(std::result::Result<(), String>),
     UpstreamChecked(std::result::Result<UpstreamRelease, String>),
     UpstreamInstalled(std::result::Result<InstallReport, String>),
+    SchemeApplied(std::result::Result<Vec<String>, String>),
 }
 
 struct App {
@@ -72,6 +74,8 @@ struct App {
     font_choices: Vec<String>,
     font_filter: String,
     edition: String,
+    scheme: String,
+    scheme_touched: bool,
     upstream_release: Option<UpstreamRelease>,
     upstream_error: Option<String>,
 }
@@ -98,6 +102,18 @@ impl App {
             "diagnostics" => Page::Diagnostics,
             _ => Page::Library,
         };
+        let initial_managed = settings
+            .wanxiang_path
+            .as_deref()
+            .and_then(|p| load_managed(p).ok().flatten());
+        let initial_edition = initial_managed
+            .as_ref()
+            .map(|m| m.edition.clone())
+            .unwrap_or_else(|| "zrm-fuzhu".into());
+        let initial_scheme = initial_managed
+            .as_ref()
+            .and_then(|m| m.scheme.clone())
+            .unwrap_or_else(|| suggested_scheme(&initial_edition).to_string());
         let mut app = Self {
             paths,
             settings,
@@ -117,7 +133,9 @@ impl App {
             tsf_registered: tsf_install::is_registered(),
             font_choices: imee_fonts::system_font_families(),
             font_filter: String::new(),
-            edition: "zrm-fuzhu".into(),
+            edition: initial_edition,
+            scheme: initial_scheme,
+            scheme_touched: false,
             upstream_release: None,
             upstream_error: None,
         };
@@ -180,18 +198,41 @@ impl App {
             PathBuf::from(raw)
         };
         let edition = self.edition.clone();
+        let scheme = self.scheme.clone();
         let label = format!(
-            "正在从官方仓库下载 {} 并校验 SHA-256、解包、下载 LTS 语法模型，请保持联网…",
+            "正在从官方仓库下载 {}（基础方案 {}），校验 SHA-256、解包与下载 LTS 语法模型，请保持联网…",
             imee_core::upstream::edition(&edition)
                 .map(|e| e.label)
-                .unwrap_or("万象")
+                .unwrap_or("万象"),
+            scheme
         );
         let (tx, rx) = channel();
         self.start_task(&label, rx);
         self.upstream_error = None;
         std::thread::spawn(move || {
-            let result = install_or_update(&target, &edition).map_err(|e| e.to_string());
+            let result = install_or_update_with_scheme(&target, &edition, &scheme)
+                .map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::UpstreamInstalled(result));
+        });
+    }
+
+    fn start_apply_scheme(&mut self) {
+        let raw = self.path_text.trim().trim_matches('"');
+        if raw.is_empty() {
+            self.toast = Some(("请先选择 Imee 托管的万象目录。".into(), false));
+            return;
+        }
+        let target = PathBuf::from(raw);
+        let scheme = self.scheme.clone();
+        let (tx, rx) = channel();
+        self.start_task(
+            &format!("正在为托管目录写入「{scheme}」基础方案规则并保存清单…"),
+            rx,
+        );
+        self.upstream_error = None;
+        std::thread::spawn(move || {
+            let result = apply_input_scheme(&target, &scheme).map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::SchemeApplied(result));
         });
     }
 
@@ -271,11 +312,14 @@ impl App {
                             self.settings.wanxiang_path = Some(target.clone());
                             let _ = self.paths.save_settings(&self.settings);
                             self.edition = report.edition.clone();
+                            self.scheme = report.scheme.clone();
+                            self.scheme_touched = false;
                             self.upstream_error = None;
                             self.inspection = inspect_source(&target).map_err(|e| e.to_string());
                             let summary = format!(
-                                "官方万象 {} 已下载并通过 SHA-256 校验：写入 {} 个文件，保留用户修改 {} 个；正交给 Rime 部署…",
+                                "官方万象 {}（基础方案 {}）已通过校验：写入 {} 个文件，保留用户修改 {} 个；正交给 Rime 部署…",
                                 report.release_tag,
+                                report.scheme,
                                 report.files_installed + report.files_unchanged,
                                 report.user_modified_preserved.len()
                             );
@@ -287,6 +331,24 @@ impl App {
                         Err(e) => {
                             self.upstream_error = Some(e.clone());
                             self.toast = Some((format!("官方万象下载/安装失败：{e}"), false));
+                        }
+                    },
+                    TaskOutcome::SchemeApplied(result) => match result {
+                        Ok(log) => {
+                            let target = PathBuf::from(self.path_text.trim());
+                            self.upstream_error = None;
+                            self.inspection = inspect_source(&target).map_err(|e| e.to_string());
+                            let summary = format!(
+                                "已把基础方案「{}」写入托管配置（{}）；正在重新部署并验证真实候选…",
+                                self.scheme,
+                                log.join("，")
+                            );
+                            self.start_deploy();
+                            self.toast = Some((summary, true));
+                        }
+                        Err(e) => {
+                            self.upstream_error = Some(e.clone());
+                            self.toast = Some((format!("应用基础方案失败：{e}"), false));
                         }
                     },
                 }
@@ -311,6 +373,9 @@ impl App {
         };
         let busy = self.task_rx.is_some();
         let info = imee_core::upstream::edition(&self.edition);
+        let installed_scheme = managed.as_ref().and_then(|m| m.scheme.clone());
+        let scheme_mismatch =
+            managed.is_some() && installed_scheme.as_deref() != Some(self.scheme.as_str());
         let mut action = 0u8;
         Self::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -349,6 +414,25 @@ impl App {
                                 .clicked()
                             {
                                 self.edition = e.id.to_string();
+                                if !self.scheme_touched {
+                                    self.scheme = suggested_scheme(e.id).to_string();
+                                }
+                            }
+                        }
+                    });
+                ui.label(RichText::new("基础方案").color(MUTED).size(11.5));
+                egui::ComboBox::from_id_salt("wanxiang_base_scheme")
+                    .selected_text(if self.scheme == "小鹤双拼" {
+                        "小鹤双拼（flypy）".to_string()
+                    } else {
+                        self.scheme.clone()
+                    })
+                    .width(145.0)
+                    .show_ui(ui, |ui| {
+                        for &scheme in INPUT_SCHEMES {
+                            if ui.selectable_label(self.scheme == scheme, scheme).clicked() {
+                                self.scheme = scheme.to_string();
+                                self.scheme_touched = true;
                             }
                         }
                     });
@@ -394,6 +478,24 @@ impl App {
                 {
                     action = 2;
                 }
+                if managed.is_some() {
+                    let apply_label = if scheme_mismatch {
+                        "仅应用基础方案到本地"
+                    } else {
+                        "重新应用基础方案"
+                    };
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new(apply_label).color(INK))
+                                .fill(Color32::from_rgb(239, 233, 224))
+                                .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        action = 4;
+                    }
+                }
             });
             if let Some(e) = info {
                 ui.label(
@@ -411,11 +513,12 @@ impl App {
                 ui.add_space(5.0);
                 ui.label(
                     RichText::new(format!(
-                        "已安装：{} · {} · 发布于 {} · 语法模型 {}（{:.1} MiB）",
+                        "已安装：{} · {} · 基础方案：{} · 发布于 {} · 语法模型 {}（{:.1} MiB）",
                         imee_core::upstream::edition(&m.edition)
                             .map(|e| e.label)
                             .unwrap_or("万象"),
                         m.release_tag,
+                        m.scheme.as_deref().unwrap_or("尚未初始化（0.1.9 旧配置）"),
                         m.published_at.get(0..10).unwrap_or(&m.published_at),
                         m.grammar_tag,
                         m.grammar_size as f64 / 1048576.0
@@ -424,6 +527,22 @@ impl App {
                     .size(12.0),
                 );
             }
+            if scheme_mismatch {
+                ui.label(
+                    RichText::new(format!(
+                        "当前选择的「{}」尚未写入此托管目录。点击「仅应用基础方案到本地」：不联网、不重新下载，只修改 custom 配置中的基础拼音/双拼映射并自动重新部署；也可直接点官方下载更新。",
+                        self.scheme
+                    ))
+                    .color(ACCENT)
+                    .size(11.5)
+                    .strong(),
+                );
+            }
+            ui.label(
+                RichText::new("注意：官方 Pro 包名中的「自然码/小鹤/万象辅助」指辅助码词库；官方完整包默认基础映射是自然码。小鹤双拼必须把「基础方案」设为小鹤双拼并应用：此时 给/gei = gw，挂/gua = gx；自然码则是 给 = gz，挂 = gw。")
+                    .color(MUTED)
+                    .size(11.0),
+            );
             if let Some(release) = &latest {
                 ui.label(
                     RichText::new(format!(
@@ -452,7 +571,11 @@ impl App {
                     }
                 }
             }
-            if busy && self.task_label.contains("官方") {
+            if busy
+                && (self.task_label.contains("官方")
+                    || self.task_label.contains("基础方案")
+                    || self.task_label.contains("托管目录"))
+            {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -467,6 +590,7 @@ impl App {
         match action {
             1 => self.start_upstream_check(),
             2 => self.start_upstream_install(),
+            4 => self.start_apply_scheme(),
             3 => {
                 let dir = default_managed_dir(&self.paths.home);
                 self.path_text = dir.display().to_string();

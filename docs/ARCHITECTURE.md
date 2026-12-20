@@ -65,6 +65,10 @@ Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、
 
 `imee-core::upstream` 将 Wanxiang 源分成两种模式：用户已有目录只读镜像；Imee 托管目录可下载升级。官方 GitHub Release 通过 API 查询 tag、资产大小与 `sha256:` digest，语法模型位于官方 `RIME-LMDG`（API 资产域名可能规范化为 `rime-wanxiang-data`，两者均属 amzxyz，白名单限定 HTTPS 前缀）。纯 Rust SHA-256 验证归档、语法与逐文件摘要；系统 tar 解到专用 staging，校验后复制到托管目录。`ManagedInstall.file_digests` 是三方合并的基线：新包中的文件若本地 SHA 与旧基线不同即视为用户编辑并保留，只升级没改的官方文件。清单 `.imee-wanxiang.json` 在镜像阶段忽略。GUI 的下载/检查在后台线程，成功安装后沿用现有 stop→mirror→deploy→probe→start 流程启用。
 
+### 0.2.0 两层方案选择
+
+官方资产（辅助码词库）与基础拼音/双拼 algebra 是两个维度。`InstallReport.scheme` 和 manifest `scheme` 持久化实际选择；`replace_scheme_tokens` 按上游 Lua 的 token 边界，只改 `wanxiang_algebra:/<profile>/` 后的已知方案名，不触碰 `/直接辅助`、`/间接辅助`、模糊音、`/26jian` 或注释选项列表文字。`apply_input_scheme` 对现有根目录 `.custom.yaml` 做最小替换，缺失时从包内 `custom/` 初始化五份官方文件，确保 Rime 实际读取的是根目录 patcher 文件而非未生效的嵌套模板。替换后由既有部署流程重新生成 `build/*.schema.yaml` 并真实 probe；QA 已确认小鹤 `gw→给/gx→挂/gz→够` 与 `gwsk→给`。
+
 ## Rime 运行时分发
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。
