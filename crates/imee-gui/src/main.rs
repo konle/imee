@@ -79,6 +79,9 @@ struct App {
     scheme_touched: bool,
     upstream_release: Option<UpstreamRelease>,
     upstream_error: Option<String>,
+    preview_font_key: Option<String>,
+    preview_font_info: String,
+    preview_font_ok: bool,
 }
 
 impl App {
@@ -139,6 +142,9 @@ impl App {
             scheme_touched: false,
             upstream_release: None,
             upstream_error: None,
+            preview_font_key: None,
+            preview_font_info: "正在解析所选字体的真实字体文件…".into(),
+            preview_font_ok: true,
         };
         app.refresh();
         app
@@ -235,6 +241,61 @@ impl App {
             let result = apply_input_scheme(&target, &scheme).map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::SchemeApplied(result));
         });
+    }
+
+    /// Load the actual selected face into an egui-specific preview family.
+    /// Navigation and controls keep the bundled UI font; only mock candidate
+    /// text requests `imee-preview-user`.
+    fn sync_preview_font(&mut self, ctx: &egui::Context) -> bool {
+        let selected = self
+            .settings
+            .candidate_font
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let private = self
+            .settings
+            .candidate_font_path
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let family = selected
+            .clone()
+            .unwrap_or_else(|| "Microsoft YaHei UI".into());
+        let key = match &private {
+            Some(path) => format!("private:{path}"),
+            None => format!("system:{family}"),
+        };
+        if self.preview_font_key.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        self.preview_font_key = Some(key);
+        let loaded = if let Some(path) = private {
+            let kept = path.clone();
+            std::fs::read(&path)
+                .map(|bytes| (bytes, kept))
+                .map_err(|e| format!("无法读取私有字体 {path}：{e}"))
+        } else {
+            imee_core::fonts::resolve_system_font_file(&family)
+                .ok_or_else(|| "系统字体注册表里没有对应的普通字重文件".to_string())
+                .and_then(|path| {
+                    std::fs::read(&path)
+                        .map(|bytes| (bytes, path.display().to_string()))
+                        .map_err(|e| format!("无法读取 {}：{e}", path.display()))
+                })
+        };
+        match loaded {
+            Ok((bytes, path)) => {
+                install_preview_font(ctx, Some(bytes));
+                self.preview_font_ok = true;
+                self.preview_font_info = format!("预览字体：{family} · {path}");
+            }
+            Err(reason) => {
+                install_preview_font(ctx, None);
+                self.preview_font_ok = false;
+                self.preview_font_info =
+                    format!("预览字体：{family} 暂不可用（{reason}），候选文字已回退到界面字体。");
+            }
+        }
+        true
     }
 
     fn poll_task(&mut self, ctx: &egui::Context) {
@@ -1972,6 +2033,7 @@ impl App {
                             RichText::new("wan xiang")
                                 .color(text)
                                 .size(15.0 * scale)
+                                .font(FontId::new(15.0 * scale, preview_font_family()))
                                 .strong(),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1983,6 +2045,7 @@ impl App {
                                         RichText::new("万象拼音PRO · 中文")
                                             .color(accent)
                                             .size(10.5 * scale)
+                                            .font(FontId::new(10.5 * scale, preview_font_family()))
                                             .strong(),
                                     );
                                 });
@@ -2019,6 +2082,10 @@ impl App {
                                                 RichText::new(*word)
                                                     .color(text)
                                                     .size(20.0 * scale)
+                                                    .font(FontId::new(
+                                                        20.0 * scale,
+                                                        preview_font_family(),
+                                                    ))
                                                     .strong(),
                                             );
                                         });
@@ -2030,7 +2097,11 @@ impl App {
                                                     } else {
                                                         Color32::from_rgb(143, 134, 121)
                                                     })
-                                                    .size(10.5 * scale),
+                                                    .size(10.5 * scale)
+                                                    .font(FontId::new(
+                                                        10.5 * scale,
+                                                        preview_font_family(),
+                                                    )),
                                             );
                                         }
                                     });
@@ -2039,7 +2110,12 @@ impl App {
                     });
                 });
             ui.add_space(7.0);
-            ui.label(RichText::new("提示：配色、候选窗大小、注释与字体保存在当前用户的统一设置中。0.3.0 起独立宿主直接读取这些设置；保存后 GUI 只发一个「配置已更新」唤醒通知，所有可见候选窗自行重载并重绘，不需要按键或重启应用。0.2.1 起统一采用物理像素基准，不再按窗口 DPI 隐性放大；仍加载旧内嵌渲染器的程序需正常重启一次完成迁移。预览仅示意界面配色。").color(MUTED).size(11.5));
+            ui.label(
+                RichText::new(&self.preview_font_info)
+                    .color(if self.preview_font_ok { GREEN } else { AMBER })
+                    .size(11.5),
+            );
+            ui.label(RichText::new("提示：候选预览直接加载上方选择的真实字体文件；界面导航仍使用清晰的固定 UI 字体。配色、大小、注释与字体保存在统一设置中，独立宿主自行读取并在保存后重绘可见候选窗。仍加载旧内嵌渲染器的程序需正常重启一次完成迁移。").color(MUTED).size(11.5));
         });
     }
 
@@ -2295,6 +2371,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.sync_preview_font(ctx) {
+            // egui binds new font definitions at the beginning of the next
+            // pass. Defer this frame rather than laying out with an unbound
+            // preview family in the same pass that installed it.
+            ctx.request_repaint();
+            return;
+        }
         self.poll_task(ctx);
         // Pick up external changes (CLI deployment or palette saved on an earlier frame).
         if self.need_inspect && self.task_rx.is_none() {
@@ -2322,7 +2405,7 @@ impl eframe::App for App {
     }
 }
 
-fn install_fonts(ctx: &egui::Context) {
+fn ui_font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     for (key, path) in [
         ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
@@ -2345,7 +2428,39 @@ fn install_fonts(ctx: &egui::Context) {
                 .push(key.to_string());
         }
     }
+    fonts
+}
+
+fn preview_font_family() -> egui::FontFamily {
+    egui::FontFamily::Name(std::sync::Arc::from("imee-preview-user"))
+}
+
+/// Install the real user face as an extra egui family for the candidate mockup.
+/// If loading failed, the family still exists and transparently falls back to
+/// the normal UI fonts, so rendering never requests an unknown family.
+fn install_preview_font(ctx: &egui::Context, bytes: Option<Vec<u8>>) {
+    let mut fonts = ui_font_definitions();
+    let mut chain: Vec<String> = Vec::new();
+    if let Some(bytes) = bytes {
+        fonts.font_data.insert(
+            "imee-preview-user".into(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        chain.push("imee-preview-user".into());
+    }
+    if let Some(fallback) = fonts.families.get(&egui::FontFamily::Proportional) {
+        for name in fallback {
+            if !chain.contains(name) {
+                chain.push(name.clone());
+            }
+        }
+    }
+    fonts.families.insert(preview_font_family(), chain);
     ctx.set_fonts(fonts);
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(ui_font_definitions());
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);

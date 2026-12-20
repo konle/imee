@@ -191,6 +191,123 @@ pub fn system_font_families() -> Vec<String> {
     names
 }
 
+/// Map a GDI family name to an installed font file for GUI previews.
+/// Checks per-user fonts first (for example LXGW WenKai installed without
+/// elevation), then machine-wide fonts. Returns None instead of guessing when
+/// the family is absent.
+#[cfg(windows)]
+pub fn resolve_system_font_file(family: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, KEY_READ, REG_SZ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+    };
+    let family = family.trim();
+    if family.is_empty() {
+        return None;
+    }
+    let key_name: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut best: Option<(i32, PathBuf)> = None;
+    for root in [
+        windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+        windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+    ] {
+        let mut key: HKEY = std::ptr::null_mut();
+        let status = unsafe { RegOpenKeyExW(root, key_name.as_ptr(), 0, KEY_READ, &mut key) };
+        if status != 0 {
+            continue;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; 512];
+            let mut name_len = name.len() as u32;
+            let mut kind = 0u32;
+            let mut data = [0u16; 2048];
+            let mut data_bytes = (data.len() * 2) as u32;
+            let status = unsafe {
+                RegEnumValueW(
+                    key,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr() as *mut u8,
+                    &mut data_bytes,
+                )
+            };
+            index += 1;
+            if status != 0 {
+                break;
+            }
+            if kind != REG_SZ {
+                continue;
+            }
+            let value_name = String::from_utf16_lossy(&name[..name_len as usize]);
+            let value_data =
+                String::from_utf16_lossy(&data[..(data_bytes as usize / 2).min(data.len())]);
+            let value_data = value_data.trim_matches('\0').trim().trim_matches('"');
+            let Some(score) = font_value_score(&value_name, family) else {
+                continue;
+            };
+            let path = PathBuf::from(value_data);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                let windir = std::env::var_os("WINDIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                windir.join("Fonts").join(path)
+            };
+            if !path.is_file() {
+                continue;
+            }
+            if best.as_ref().map(|(old, _)| score > *old).unwrap_or(true) {
+                best = Some((score, path));
+            }
+        }
+        unsafe { RegCloseKey(key) };
+    }
+    best.map(|(_, path)| path)
+}
+
+#[cfg(windows)]
+fn font_value_score(value_name: &str, family: &str) -> Option<i32> {
+    let cleaned = value_name
+        .trim()
+        .trim_end_matches(" (TrueType)")
+        .trim_end_matches(" (OpenType)")
+        .trim();
+    let mut best: Option<i32> = None;
+    for alias in cleaned.split('&').map(str::trim) {
+        let score = if alias.eq_ignore_ascii_case(family) {
+            Some(100)
+        } else if alias.len() > family.len()
+            && alias
+                .get(..family.len())
+                .map(|prefix| prefix.eq_ignore_ascii_case(family))
+                .unwrap_or(false)
+            && alias.as_bytes().get(family.len()) == Some(&b' ')
+        {
+            let style = alias[family.len() + 1..].trim().to_ascii_lowercase();
+            Some(match style.as_str() {
+                "regular" | "normal" | "book" | "roman" => 95,
+                "medium" | "semibold" | "demibold" => 80,
+                "light" | "semilight" => 75,
+                "bold" | "italic" | "oblique" | "bold italic" => 60,
+                _ => 40,
+            })
+        } else {
+            None
+        };
+        if let Some(score) = score {
+            best = Some(best.map_or(score, |old| old.max(score)));
+        }
+    }
+    best
+}
+
 #[cfg(not(windows))]
 pub fn system_font_families() -> Vec<String> {
     Vec::new()
