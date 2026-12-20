@@ -16,7 +16,12 @@ use imee_core::upstream::{
     default_managed_dir, install_or_update_with_scheme, load_managed, suggested_scheme,
     update_status,
 };
+use imee_core::voice_local::{
+    ModelInstallReport, VoiceWorkerReply, inspect_model, install_sensevoice_model,
+    parse_worker_reply,
+};
 use imee_core::workspace::{SourceInspection, inspect_source};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -42,6 +47,7 @@ enum Page {
     Library,
     Menus,
     Appearance,
+    Voice,
     Diagnostics,
 }
 
@@ -53,6 +59,8 @@ enum TaskOutcome {
     UpstreamChecked(std::result::Result<UpstreamRelease, String>),
     UpstreamInstalled(std::result::Result<InstallReport, String>),
     SchemeApplied(std::result::Result<Vec<String>, String>),
+    VoiceModelInstalled(std::result::Result<ModelInstallReport, String>),
+    VoiceTested(std::result::Result<VoiceWorkerReply, String>),
 }
 
 struct App {
@@ -82,6 +90,8 @@ struct App {
     preview_font_key: Option<String>,
     preview_font_info: String,
     preview_font_ok: bool,
+    voice_model_dir_text: String,
+    voice_test_result: Option<(String, bool)>,
 }
 
 impl App {
@@ -103,6 +113,7 @@ impl App {
         let initial_page = match page {
             "menus" => Page::Menus,
             "appearance" => Page::Appearance,
+            "voice" => Page::Voice,
             "diagnostics" => Page::Diagnostics,
             _ => Page::Library,
         };
@@ -118,6 +129,12 @@ impl App {
             .as_ref()
             .and_then(|m| m.scheme.clone())
             .unwrap_or_else(|| suggested_scheme(&initial_edition).to_string());
+        let voice_model_dir_text = settings
+            .voice
+            .model_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let mut app = Self {
             paths,
             settings,
@@ -145,6 +162,8 @@ impl App {
             preview_font_key: None,
             preview_font_info: "正在解析所选字体的真实字体文件…".into(),
             preview_font_ok: true,
+            voice_model_dir_text,
+            voice_test_result: None,
         };
         app.refresh();
         app
@@ -157,6 +176,13 @@ impl App {
             if let Some(p) = &self.settings.wanxiang_path {
                 self.path_text = p.display().to_string();
             }
+            self.voice_model_dir_text = self
+                .settings
+                .voice
+                .model_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
         }
         self.inspection =
             inspect_source(&PathBuf::from(self.path_text.trim())).map_err(|e| e.to_string());
@@ -240,6 +266,68 @@ impl App {
         std::thread::spawn(move || {
             let result = apply_input_scheme(&target, &scheme).map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::SchemeApplied(result));
+        });
+    }
+
+    fn start_voice_model_install(&mut self) {
+        let paths = self.paths.clone();
+        let target = self.settings.voice.model_dir.clone();
+        let (tx, rx) = channel();
+        self.start_task(
+            "正在下载官方 SenseVoice Small INT8 模型（约 155 MiB），校验 SHA-256、解包并安装…",
+            rx,
+        );
+        std::thread::spawn(move || {
+            let result =
+                install_sensevoice_model(&paths, target.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::VoiceModelInstalled(result));
+        });
+    }
+
+    fn start_voice_microphone_test(&mut self) {
+        let exe = std::env::var_os("IMEE_VOICE_WORKER_EXE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("imee-voice-worker.exe")))
+                    .filter(|p| p.is_file())
+            });
+        let Some(exe) = exe else {
+            self.toast = Some((
+                "找不到 imee-voice-worker.exe；请构建或在 0.4.0 完整安装后重试。".into(),
+                false,
+            ));
+            return;
+        };
+        let home = self.paths.home.clone();
+        let (tx, rx) = channel();
+        self.start_task(
+            "正在加载模型并监听麦克风；请直接说话，停顿约 0.8 秒后自动识别。Ollama 不参与语音链路。",
+            rx,
+        );
+        self.voice_test_result = None;
+        std::thread::spawn(move || {
+            let result = (|| -> std::result::Result<VoiceWorkerReply, String> {
+                let output = std::process::Command::new(&exe)
+                    .arg("listen")
+                    .arg("--home")
+                    .arg(&home)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .creation_flags(0x08000000)
+                    .output()
+                    .map_err(|e| format!("无法启动 {}：{e}", exe.display()))?;
+                parse_worker_reply(&String::from_utf8_lossy(&output.stdout)).map_err(|mut e| {
+                    if e.trim().is_empty() {
+                        e = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    }
+                    e
+                })
+            })();
+            let _ = tx.send(TaskOutcome::VoiceTested(result));
         });
     }
 
@@ -413,6 +501,54 @@ impl App {
                         Err(e) => {
                             self.upstream_error = Some(e.clone());
                             self.toast = Some((format!("应用基础方案失败：{e}"), false));
+                        }
+                    },
+                    TaskOutcome::VoiceModelInstalled(result) => match result {
+                        Ok(report) => {
+                            self.settings.voice.model_dir = Some(report.directory.clone());
+                            self.voice_model_dir_text = report.directory.display().to_string();
+                            let _ = self.paths.save_settings(&self.settings);
+                            let message = if report.installed {
+                                format!(
+                                    "SenseVoice Small INT8 官方模型已下载并通过 SHA-256 校验，安装到 {}",
+                                    report.directory.display()
+                                )
+                            } else {
+                                format!("本地语音模型已经就绪：{}", report.directory.display())
+                            };
+                            self.voice_test_result = Some((message.clone(), true));
+                            self.toast = Some((message, true));
+                        }
+                        Err(e) => {
+                            let message = format!("语音模型安装失败：{e}");
+                            self.voice_test_result = Some((message.clone(), false));
+                            self.toast = Some((message, false));
+                        }
+                    },
+                    TaskOutcome::VoiceTested(result) => match result {
+                        Ok(reply) => {
+                            let summary = format!(
+                                "本地语音识别：{}  ·  {} ms 推理 / {} ms 音频（RTF {:.3}），模型加载 {:.0} ms，采集 {:.0} ms，总耗时 {:.0} ms{}",
+                                reply.text,
+                                reply.inference_ms.unwrap_or_default(),
+                                reply.audio_ms.unwrap_or_default(),
+                                reply.rtf.unwrap_or_default(),
+                                reply.model_load_ms.unwrap_or_default(),
+                                reply.capture_ms.unwrap_or_default(),
+                                reply.total_ms.unwrap_or_default(),
+                                reply
+                                    .device
+                                    .as_ref()
+                                    .map(|d| format!(" · 输入设备 {d}"))
+                                    .unwrap_or_default()
+                            );
+                            self.toast = Some((summary.clone(), true));
+                            self.voice_test_result = Some((summary, true));
+                        }
+                        Err(e) => {
+                            let message = format!("本地语音测试失败：{e}");
+                            self.toast = Some((message.clone(), false));
+                            self.voice_test_result = Some((message, false));
                         }
                     },
                 }
@@ -785,7 +921,8 @@ impl App {
                     (Page::Library, "万象词库", "01"),
                     (Page::Menus, "方案与菜单", "02"),
                     (Page::Appearance, "外观与交互", "03"),
-                    (Page::Diagnostics, "运行诊断", "04"),
+                    (Page::Voice, "语音输入", "04"),
+                    (Page::Diagnostics, "运行诊断", "05"),
                 ];
                 for (page, title, num) in entries {
                     let active = self.page == page;
@@ -2119,6 +2256,296 @@ impl App {
         });
     }
 
+    fn voice_page(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "本地离线语音输入",
+            "独立 Rust worker · sherpa-onnx SenseVoice CPU 本地识别 · 不调用 Ollama 或云端。",
+        );
+        let busy = self.task_rx.is_some();
+        let mut changed = false;
+        let mut install_clicked = false;
+        let mut test_clicked = false;
+        Self::card(ui, |ui| {
+            if ui
+                .checkbox(
+                    &mut self.settings.voice.enabled,
+                    RichText::new("启用 Imee 候选菜单中的本地离线语音输入")
+                        .color(INK)
+                        .size(13.5),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label(
+                RichText::new("在任意应用组词时，右键 Imee 候选窗并选择「离线语音输入（本地识别）…」。菜单关闭后请说话；检测到人声并停顿达到静音阈值后，独立 imee-voice-worker.exe 在 CPU 上识别，最终文字由原应用的 TSF 编辑会话提交。每次调用是隔离的 worker 进程，模型启动约需 1 秒，实际耗时以避免手工测速为准。")
+                    .color(MUTED)
+                    .size(11.5),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("本地模型目录").color(INK).size(14.0).strong());
+            ui.label(
+                RichText::new("留空使用当前用户的默认目录 Imee\\models\\sense-voice-int8；需要该目录直接包含官方包内的 model.int8.onnx 与 tokens.txt。不会读取或调用 Ollama、云端接口。")
+                    .color(MUTED)
+                    .size(11.0),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.voice_model_dir_text)
+                            .font(FontId::monospace(13.0))
+                            .text_color(INK)
+                            .desired_width(ui.available_width() - 330.0)
+                            .hint_text("留空 = %LOCALAPPDATA%\\Imee\\models\\sense-voice-int8"),
+                    )
+                    .changed()
+                {
+                    let raw = self.voice_model_dir_text.trim().trim_matches('"');
+                    self.settings.voice.model_dir = (!raw.is_empty()).then(|| PathBuf::from(raw));
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("浏览模型目录…").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    let start = {
+                        let raw = self.voice_model_dir_text.trim();
+                        let candidate = PathBuf::from(raw);
+                        if candidate.is_dir() {
+                            candidate
+                        } else {
+                            self.paths.home.clone()
+                        }
+                    };
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("选择包含 model.int8.onnx 与 tokens.txt 的模型目录")
+                        .set_directory(start)
+                        .pick_folder()
+                    {
+                        self.voice_model_dir_text = dir.display().to_string();
+                        self.settings.voice.model_dir = Some(dir);
+                        changed = true;
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("默认目录").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    self.voice_model_dir_text.clear();
+                    self.settings.voice.model_dir = None;
+                    changed = true;
+                }
+            });
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("识别与录音参数")
+                    .color(INK)
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("语言").color(INK).size(13.0));
+                let current = match self.settings.voice.language.as_str() {
+                    "zh" => "中文（普通话）",
+                    "en" => "英语",
+                    "ja" => "日语",
+                    "ko" => "韩语",
+                    "yue" => "粤语",
+                    _ => "自动检测",
+                };
+                egui::ComboBox::from_id_salt("imee_voice_language")
+                    .selected_text(current)
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in [
+                            ("auto", "自动检测"),
+                            ("zh", "中文（普通话）"),
+                            ("en", "英语"),
+                            ("ja", "日语"),
+                            ("ko", "韩语"),
+                            ("yue", "粤语"),
+                        ] {
+                            if ui
+                                .selectable_label(self.settings.voice.language == id, label)
+                                .clicked()
+                                && self.settings.voice.language != id
+                            {
+                                self.settings.voice.language = id.into();
+                                changed = true;
+                            }
+                        }
+                    });
+                if ui
+                    .checkbox(
+                        &mut self.settings.voice.use_itn,
+                        RichText::new("模型标点与数字规整（ITN）")
+                            .color(INK)
+                            .size(12.5),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.voice.num_threads, 1..=16)
+                        .text("CPU 推理线程数"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.voice.max_seconds, 4.0..=60.0)
+                        .step_by(1.0)
+                        .integer()
+                        .custom_formatter(|v, _| format!("{:.0} 秒", v))
+                        .text("最长聆听时间 / 等待人声"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.voice.silence_ms, 200..=3000)
+                        .step_by(50.0)
+                        .custom_formatter(|v, _| format!("{:.0} ms", v))
+                        .text("说话后静音多久自动结束"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.voice.speech_rms, 0.002..=0.08)
+                        .logarithmic(true)
+                        .step_by(0.001)
+                        .custom_formatter(|v, _| format!("{:.3}", v))
+                        .text("人声检测能量阈值（越小越灵敏）"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            let mut device = self.settings.voice.input_device.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("麦克风设备名").color(INK).size(13.0));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut device)
+                            .desired_width(420.0)
+                            .hint_text(
+                                "留空 = Windows 默认输入设备；也可填系统声音设置中的设备名称",
+                            ),
+                    )
+                    .changed()
+                {
+                    self.settings.voice.input_device =
+                        (!device.trim().is_empty()).then(|| device.trim().to_string());
+                    changed = true;
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new("从官方下载并安装 SenseVoice Small INT8 模型")
+                                .color(Color32::from_rgb(255, 250, 244))
+                                .strong(),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    install_clicked = true;
+                }
+                if ui
+                    .add_enabled(
+                        !busy
+                            && self.settings.voice.enabled
+                            && inspect_model(&self.paths, &self.settings.voice).ready,
+                        egui::Button::new(RichText::new("测试麦克风识别（本地）").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    test_clicked = true;
+                }
+            });
+        });
+        if changed && self.paths.save_settings(&self.settings).is_ok() {
+            broadcast_settings_changed();
+        }
+        ui.add_space(12.0);
+        let status = inspect_model(&self.paths, &self.settings.voice);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("模型状态与链路")
+                    .color(INK)
+                    .size(14.5)
+                    .strong(),
+            );
+            ui.add_space(5.0);
+            Self::banner(ui, &status.message, status.ready, true);
+            if status.ready {
+                if let (Some(model), Some(tokens)) = (&status.model, &status.tokens) {
+                    ui.label(
+                        RichText::new(format!(
+                            "模型：{}（{:.1} MiB）  ·  词表：{}",
+                            model.display(),
+                            std::fs::metadata(model)
+                                .map(|m| m.len() as f64 / 1048576.0)
+                                .unwrap_or_default(),
+                            tokens.display()
+                        ))
+                        .color(MUTED)
+                        .size(11.0),
+                    );
+                }
+            }
+            ui.label(
+                RichText::new("官方模型包固定为 sherpa-onnx 的 SenseVoice Small INT8（tar.bz2 155.5 MiB，校验大小与 SHA-256 后由系统 tar 解包；提取后 model.int8.onnx 约 228 MiB）。模型权重许可证见官方包内 LICENSE / FunASR 链接，需遵循上游条款；Imee 安装器不内置权重，仅在用户点击后从官方 GitHub Releases 下载。").color(MUTED).size(11.0),
+            );
+            ui.label(
+                RichText::new("推理运行在独立 Rust imee-voice-worker.exe：cpal→WASAPI 采集，混为单声道并按模型要求重采样到 16 kHz，SenseVoice 离线解码；最终只把纯文本交回稳定 TSF 桥。不发送音频到 Ollama、云端或任何网络地址。").color(MUTED).size(11.0),
+            );
+            if busy {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(&self.task_label).color(ACCENT).size(12.0));
+                });
+            }
+            if let Some((msg, ok)) = &self.voice_test_result {
+                ui.add_space(6.0);
+                Self::banner(ui, msg, *ok, false);
+            }
+        });
+        if install_clicked {
+            self.start_voice_model_install();
+        }
+        if test_clicked {
+            self.start_voice_microphone_test();
+        }
+    }
+
     fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
         self.header(
             ui,
@@ -2397,6 +2824,7 @@ impl eframe::App for App {
                             Page::Library => self.library_page(ui),
                             Page::Menus => self.menus_page(ui),
                             Page::Appearance => self.appearance_page(ui),
+                            Page::Voice => self.voice_page(ui),
                             Page::Diagnostics => self.diagnostics_page(ui),
                         }
                         ui.add_space(24.0);
