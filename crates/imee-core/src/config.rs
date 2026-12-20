@@ -27,6 +27,62 @@ pub struct Settings {
     pub candidate_font_path: Option<String>,
     /// Local, offline speech recognition. Independent of any text LLM.
     pub voice: VoiceSettings,
+    /// Cross-module behavior settings shown on the General page.
+    pub general: GeneralSettings,
+    /// Optional AI writing assistant providers. Independent of ASR.
+    pub ai: AiSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GeneralSettings {
+    /// When true, CapsLock toggles Chinese/English direct mode
+    /// (`good_old_caps_lock: false` in Imee's generated Rime patch).
+    pub capslock_switches_ime: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            capslock_switches_ime: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    /// Global hotkey opening the unified AI panel.
+    pub hotkey: String,
+    /// Optional global hotkey for explicit Chinese/English translation.
+    pub translate_hotkey: String,
+    /// "lmstudio" for LM Studio's local OpenAI-compatible server, or "openai" for an
+    /// OpenAI-compatible remote official API such as DeepSeek.
+    pub provider: String,
+    pub local_url: String,
+    pub local_model: String,
+    pub remote_url: String,
+    pub remote_model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: "Ctrl+Alt+Space".into(),
+            translate_hotkey: "Ctrl+Alt+I".into(),
+            provider: "lmstudio".into(),
+            local_url: "http://127.0.0.1:11434/v1".into(),
+            local_model: "google/gemma-4-e4b".into(),
+            remote_url: "https://api.deepseek.com".into(),
+            remote_model: "deepseek-chat".into(),
+            temperature: 0.35,
+            max_tokens: 2048,
+        }
+    }
 }
 
 /// Persisted settings for Imee's built-in sherpa-onnx worker. Ollama or other
@@ -85,6 +141,8 @@ impl Default for Settings {
             candidate_font: None,
             candidate_font_path: None,
             voice: VoiceSettings::default(),
+            general: GeneralSettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }

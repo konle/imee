@@ -29,6 +29,10 @@ Imee 自己的源代码采用 MIT License（见 [LICENSE](LICENSE)）。
 - **Imee 安装包不包含 SenseVoice 模型权重。** 用户在语音设置页主动点击后，Imee 才从官方 `k2-fsa/sherpa-onnx` GitHub Releases 的 `asr-models` 标签下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`，核对固定字节数与 SHA-256，再解包到用户自己的 Imee 模型目录。模型来自 FunAudioLLM/SenseVoice，许可说明见官方压缩包内的 `LICENSE`、<https://github.com/modelscope/FunASR?tab=readme-ov-file#license> 与 <https://github.com/FunAudioLLM/SenseVoice>；使用或再分发模型前请自行确认适用条款。
 - 语音推理只在独立 worker 中本地执行，不将音频发往 Ollama、云服务或遥测；Ollama 不属于语音识别依赖。
 
+## AI 写作助手（可选、按需联网）
+
+- `imee-ai-host.exe` 使用 Rust `ureq`（MIT/Apache-2.0）与 rustls 系 TLS 依赖；不内嵌任何大语言模型。默认连接用户本机运行的 LM Studio OpenAI 兼容接口，也可由用户明确配置 DeepSeek 等官方远程 API。远程请求只在用户选择远程供应商、保存凭据并主动执行 AI 动作后发送，不参与语音识别或普通打字。
+
 ## 开发与测试期间的第三方参考
 
 Weasel 源码仅用于核对 Windows TSF 注册方式、按键转换与 Rime 修饰键布局；没有复制其 C++ 源文件到 Imee。Rime 的稳定 C API 头文件信息用于 Rust FFI 声明。万象官方文档用于确认 Pro 方案的 YAML 结构、Lua 依赖与部署方式。

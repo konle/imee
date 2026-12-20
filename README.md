@@ -169,6 +169,15 @@ Imee 的做法不同：
 - **跨进程最终提交**：服务对发现的所有 `ImeeRenderReceiver.v1` 窗口发送 `WM_COPYDATA`（仅固定魔数、UTF-16、最大1MiB）。每个 TSF 接收窗只在自身 `active` 时通过原编辑会话插入文字并返回已提交；非前台实例忽略。修复 `UiHost::drop` 以前不销毁 receiver 导致重复窗可能重复提交的问题。右键候选菜单旧单次入口保留兼容；新快捷键完全不依赖它。
 - **实测边界**：隔离 QA 启动常驻 worker，预热后用真实系统 `keybd_event` 发送 Ctrl+Alt+V，在不组词、无候选窗的情况下底部胶囊立即出现并显示「正在聆听 1.4s」、真实麦克风波形和设备；Esc 后悬浮窗消失、服务继续存活。通过系统扬声器回放合成中文未在摄像头麦克风触发能量阈值，因此尚无用常驻服务和真实口述完成最终上屏的端到端验收；之前0.4.0的麦克风测试结果仍是独立的真实输入证据，不能冒充本版热键最终提交验收。
 
+### 0.6.0：稳定提交契约、通用设置、LM Studio／远程 AI 与 Emoji 修复
+
+- **稳定提交契约**：新增 [docs/COMMIT_PROTOCOL.md](docs/COMMIT_PROTOCOL.md)。语音、AI 和未来输入源统一调用 `commit_final_text`；原生路径仍是冻结的 v1 TSF 接收器。若旧窗口不确认，则明确标注为「兼容键入」用 Unicode `SendInput` 送入当前前台，不冒充原生 TSF；无目标时不提交。已加载的旧 TSF 不需为后续模型/动作升级，新能力只改服务与契约生产端。
+- **通用设置**：新增独立「通用设置」页，首项 CapsLock 行为持久化到 `general.capslock_switches_ime`，默认开启即生成 `ascii_composer/good_old_caps_lock: false`，关闭为 `true`。由 Imee 生成托管 Rime 补丁并自动重新部署，不直接编辑生成目录；以后行为设置按稳定标识、默认值、归一化与生效方式扩展。
+- **AI 写作助手**：新增独立 `imee-ai-host.exe`，全局 `Ctrl+Alt+Space` 打开统一面板，`Ctrl+Alt+I` 进入明确中英翻译（已检测到 Ctrl+Alt+A/T 在本机被其他程序占用，故采用探测可用的默认值，均可在设置页重录）。面板可直接打字、粘贴、用语音或选择动作；包含润色、精简、更正式、译英、译中、生成回复、解释/问答、整理结构、续写和自定义指令。结果流式预览，Enter 确认，改写替换选区，回复只插草稿绝不发送，解释默认信息卡复制。
+- **供应商中立**：本地默认且只配置 **LM Studio** OpenAI 兼容本机服务（`http://127.0.0.1:11434/v1`，模型 ID 默认本机已加载的 `google/gemma-4-e4b`）；也可切换 OpenAI 兼容远程官方 API（DeepSeek 默认 `https://api.deepseek.com`、`deepseek-chat`）。API Key 经 Windows DPAPI 加密保存在 Imee home 的 secrets 目录，不进 settings.json/日志；远程失败不会偷偷换厂商。Ollama 不再是本地 AI 选项或依赖，也不参与语音识别。
+- **Emoji 字体修复**：候选的 keycap 如 `3️⃣` 由数字＋FE0F＋U+20E3 组成，GDI 用霞鹜/隶书/微软雅黑甚至 Segoe UI Symbol 会画成 `3□`。ui-host 现在识别 Emoji/keycap 簇并使用独立的 Segoe UI Emoji GDI 轮廓字体；实测探针能正确绘制 `3️⃣ 4️⃣ 1️⃣ 😀 🍎 ❤️`，不再依赖用户所选字体是否含组合标记。
+- **边界**：AI 面板目前通过 UI Automation 读取焦点选区；无法读取的控件仍可在面板粘贴。远程官方 API 路径只验证了配置/密钥/错误适配与编译，未用真实付费 Key 发请求；本地 LM Studio 已实测流式中文翻译与自定义回复。AI 动作的语音填面板入口、精确选区回滚及所有应用的替换需继续验收，不能把本地流式成功当作所有应用自动编辑成功。
+
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
 - **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。

@@ -54,7 +54,7 @@ Get-ChildItem -LiteralPath (Join-Path $root "dist") -File -ErrorAction SilentlyC
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-foreach ($name in @("imee.exe", "imee-tray.exe", "imee-ui-host.exe", "imee-voice-worker.exe", "imee-cli.exe", "imee-engine.exe", "imee_tsf.dll")) {
+foreach ($name in @("imee.exe", "imee-tray.exe", "imee-ui-host.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-cli.exe", "imee-engine.exe", "imee_tsf.dll")) {
     Copy-Item -LiteralPath (Join-Path $target $name) -Destination $stage -Force
 }
 Copy-Item -LiteralPath $rimeDll -Destination (Join-Path $stage "rime.dll") -Force

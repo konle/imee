@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "2"
 members = [
     "crates/imee-core",
@@ -9,13 +9,14 @@ members = [
     "crates/imee-tray",
     "crates/imee-ui-host",
     "crates/imee-voice-worker",
+    "crates/imee-ai-host",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
-description = "Imee — a Rime-powered Windows input method built for Wanxiang"
+description = "Imee 鈥?a Rime-powered Windows input method built for Wanxiang"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +30,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_Security_Cryptography",
+    "Win32_UI_Accessibility",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

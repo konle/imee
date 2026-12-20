@@ -44,10 +44,12 @@ const LINE: Color32 = Color32::from_rgb(230, 221, 208);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    General,
     Library,
     Menus,
     Appearance,
     Voice,
+    Ai,
     Diagnostics,
 }
 
@@ -93,6 +95,10 @@ struct App {
     voice_model_dir_text: String,
     voice_test_result: Option<(String, bool)>,
     recording_hotkey: bool,
+    recording_ai_hotkey: u8,
+    ai_api_key_input: String,
+    ai_api_key_saved: bool,
+    ai_status: Option<(String, bool)>,
 }
 
 impl App {
@@ -112,9 +118,11 @@ impl App {
             .map(|w| w[1].as_str())
             .unwrap_or("library");
         let initial_page = match page {
+            "general" => Page::General,
             "menus" => Page::Menus,
             "appearance" => Page::Appearance,
             "voice" => Page::Voice,
+            "ai" => Page::Ai,
             "diagnostics" => Page::Diagnostics,
             _ => Page::Library,
         };
@@ -136,6 +144,7 @@ impl App {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let ai_api_key_saved = imee_core::ai::load_ai_api_key(&paths).is_some();
         let mut app = Self {
             paths,
             settings,
@@ -166,6 +175,10 @@ impl App {
             voice_model_dir_text,
             voice_test_result: None,
             recording_hotkey: false,
+            recording_ai_hotkey: 0,
+            ai_api_key_input: String::new(),
+            ai_api_key_saved,
+            ai_status: None,
         };
         app.refresh();
         app
@@ -185,6 +198,7 @@ impl App {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            self.ai_api_key_saved = imee_core::ai::load_ai_api_key(&self.paths).is_some();
         }
         self.inspection =
             inspect_source(&PathBuf::from(self.path_text.trim())).map_err(|e| e.to_string());
@@ -961,11 +975,13 @@ impl App {
                 );
                 ui.add_space(34.0);
                 let entries = [
-                    (Page::Library, "万象词库", "01"),
-                    (Page::Menus, "方案与菜单", "02"),
-                    (Page::Appearance, "外观与交互", "03"),
-                    (Page::Voice, "语音输入", "04"),
-                    (Page::Diagnostics, "运行诊断", "05"),
+                    (Page::General, "通用设置", "01"),
+                    (Page::Library, "万象词库", "02"),
+                    (Page::Menus, "方案与菜单", "03"),
+                    (Page::Appearance, "外观与交互", "04"),
+                    (Page::Voice, "语音输入", "05"),
+                    (Page::Ai, "AI 输入", "06"),
+                    (Page::Diagnostics, "运行诊断", "07"),
                 ];
                 for (page, title, num) in entries {
                     let active = self.page == page;
@@ -2299,6 +2315,407 @@ impl App {
         });
     }
 
+    fn general_page(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "通用设置",
+            "跨模块行为集中管理：每个设置项都有稳定标识、默认值与明确的生效方式。",
+        );
+        let mut changed = false;
+        let mut wake_voice = false;
+        let mut wake_ai = false;
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("输入行为").color(INK).size(15.0).strong());
+            ui.add_space(4.0);
+            changed |= ui
+                .checkbox(
+                    &mut self.settings.general.capslock_switches_ime,
+                    RichText::new("使用 CapsLock 切换中英文")
+                        .color(INK)
+                        .size(14.0),
+                )
+                .changed();
+            ui.label(
+                RichText::new("开启（推荐）：每次按 CapsLock 在中文和英文直输间切换，对应 Rime 的 good_old_caps_lock: false。关闭：CapsLock 只控制大写，Shift 负责中英文切换。修改后由 Imee 自己生成托管补丁并重新部署，已打开的应用由引擎热加载，无需重装或重开应用。")
+                    .color(MUTED)
+                    .size(11.5),
+            );
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(format!(
+                    "当前托管补丁：ascii_composer/good_old_caps_lock = {}",
+                    !self.settings.general.capslock_switches_ime
+                ))
+                .color(ACCENT)
+                .size(11.5)
+                .monospace(),
+            );
+        });
+        ui.add_space(12.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("后台助手与快捷键总览")
+                    .color(INK)
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.label(RichText::new(format!(
+                "语音听写：{}  ·  直接提交最终转写\n统一 AI 面板：{}  ·  文字和语音均可作为输入\n中英翻译：{}  ·  明确动作入口",
+                self.settings.voice.hotkey, self.settings.ai.hotkey, self.settings.ai.translate_hotkey
+            )).color(INK).size(12.5));
+            ui.label(
+                RichText::new(
+                    "各快捷键在所属的语音输入／AI 输入页修改；本页只做统一总览，避免重复保存。",
+                )
+                .color(MUTED)
+                .size(11.0),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("唤醒/预热语音服务").clicked() {
+                    wake_voice = true;
+                }
+                if ui.button("启动/显示 AI 面板").clicked() {
+                    wake_ai = true;
+                }
+            });
+        });
+        if changed {
+            let _ = self.paths.save_settings(&self.settings);
+            broadcast_settings_changed();
+            self.start_deploy();
+        }
+        if wake_voice {
+            self.start_voice_resident_service();
+        }
+        if wake_ai {
+            self.launch_ai_panel();
+        }
+        if let Some((msg, ok)) = &self.ai_status {
+            ui.add_space(10.0);
+            Self::banner(ui, msg, *ok, false);
+        }
+        if self.task_rx.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(&self.task_label).color(ACCENT).size(12.0));
+            });
+        }
+    }
+
+    fn launch_ai_panel(&mut self) {
+        unsafe {
+            if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                None,
+                windows::core::w!("Imee AI"),
+            ) {
+                if !hwnd.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                    );
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+                    self.ai_status = Some(("已显示常驻 AI 面板。".into(), true));
+                    return;
+                }
+            }
+        }
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("imee-ai-host.exe")));
+        let Some(exe) = exe.filter(|p| p.is_file()) else {
+            self.ai_status = Some((
+                "找不到 imee-ai-host.exe；请使用完整 0.6.0 安装包。".into(),
+                false,
+            ));
+            return;
+        };
+        match std::process::Command::new(&exe)
+            .arg("--show")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+        {
+            Ok(child) => {
+                self.ai_status = Some((
+                    format!(
+                        "已启动 AI 面板（pid {}）。按 Esc 隐藏，{} 可再次呼出。",
+                        child.id(),
+                        self.settings.ai.hotkey
+                    ),
+                    true,
+                ));
+            }
+            Err(e) => self.ai_status = Some((format!("无法启动 AI 面板：{e}"), false)),
+        }
+    }
+
+    fn ai_page(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "AI 写作助手",
+            "统一 AI 面板 · 供应商中立 · 默认本地 LM Studio，也可明确配置 DeepSeek 等官方 API。AI 与本地语音识别彼此独立。",
+        );
+        let mut changed = false;
+        let mut save_key = false;
+        let mut delete_key = false;
+        let mut launch = false;
+        let mut wake_service = false;
+        Self::card(ui, |ui| {
+            changed |= ui
+                .checkbox(
+                    &mut self.settings.ai.enabled,
+                    RichText::new("启用 AI 写作助手（独立于语音输入）")
+                        .color(INK)
+                        .size(14.0),
+                )
+                .changed();
+            ui.label(RichText::new("按 AI 主快捷键打开一个可聚焦的文字面板：可以直接打字、粘贴原文或让语音填入指令；也可以点明确动作。结果先流式预览，确认后才走稳定提交协议。没有配置或关闭 AI 不影响 Rime 正常打字和本地听写。").color(MUTED).size(11.5));
+            ui.add_space(8.0);
+            for (which, title, value) in [
+                (
+                    1u8,
+                    "AI 主快捷键（打开统一面板）",
+                    self.settings.ai.hotkey.clone(),
+                ),
+                (
+                    2u8,
+                    "明确翻译快捷键（中英互译）",
+                    self.settings.ai.translate_hotkey.clone(),
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).color(INK).size(13.5).strong());
+                    let label = if self.recording_ai_hotkey == which {
+                        "请按 Ctrl / Alt / Shift + 键…（Esc 放弃）"
+                    } else {
+                        value.as_str()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).color(ACCENT).strong())
+                                .fill(ACCENT_SOFT)
+                                .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        self.recording_ai_hotkey = which;
+                    }
+                    if self.recording_ai_hotkey == which {
+                        for event in ui.ctx().input(|i| i.events.clone()) {
+                            if let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } = event
+                            {
+                                if key == egui::Key::Escape {
+                                    self.recording_ai_hotkey = 0;
+                                    break;
+                                }
+                                if let Some(label) = hotkey_label(key, &modifiers) {
+                                    if which == 1 {
+                                        self.settings.ai.hotkey = label;
+                                    } else {
+                                        self.settings.ai.translate_hotkey = label;
+                                    }
+                                    self.recording_ai_hotkey = 0;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("启动/显示 AI 面板").clicked() {
+                    launch = true;
+                }
+                if ui.button("唤醒后台语音服务").clicked() {
+                    wake_service = true;
+                }
+            });
+        });
+        ui.add_space(12.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("模型供应商与路由")
+                    .color(INK)
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.label(RichText::new("默认本地 LM Studio（OpenAI 兼容本机接口）；只有你在这里选择远程官方 API 并配置凭据后，AI 结果请求才会发送到该远程地址。远程失败不会偷偷回退到另一个厂商。").color(MUTED).size(11.5));
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("当前供应商").color(INK).size(13.0));
+                egui::ComboBox::from_id_salt("imee_ai_provider")
+                    .selected_text(if self.settings.ai.provider == "lmstudio" {
+                        "LM Studio 本地（OpenAI 兼容 API）"
+                    } else {
+                        "OpenAI 兼容远程官方 API"
+                    })
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.settings.ai.provider,
+                                "lmstudio".into(),
+                                "LM Studio 本地（OpenAI 兼容 API）",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.settings.ai.provider,
+                                "openai".into(),
+                                "OpenAI 兼容远程官方 API（如 DeepSeek）",
+                            )
+                            .changed();
+                    });
+            });
+            if self.settings.ai.provider == "lmstudio" {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("LM Studio API 地址").color(INK));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.ai.local_url)
+                                .desired_width(360.0),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("本地模型 ID").color(INK));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.ai.local_model)
+                                .desired_width(360.0)
+                                .hint_text(
+                                    "例如 google/gemma-4-e4b；填写 LM Studio 已加载/可用的模型 ID",
+                                ),
+                        )
+                        .changed();
+                });
+                ui.label(RichText::new("默认 http://127.0.0.1:11434/v1（本机已确认可用的 LM Studio OpenAI 兼容服务），模型 ID 可在 LM Studio 的 Developer / Local Server 页面查看。Imee 只通过本机 HTTP 发送本次明确请求；LM Studio 不参与语音识别。").color(MUTED).size(11.0));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("API Base URL").color(INK));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.ai.remote_url)
+                                .desired_width(390.0),
+                        )
+                        .changed();
+                });
+                ui.label(RichText::new("DeepSeek 官方默认 https://api.deepseek.com（OpenAI 兼容 /chat/completions）。也可填写其他兼容官方服务地址。").color(MUTED).size(11.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("远程模型 ID").color(INK));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.ai.remote_model)
+                                .desired_width(390.0)
+                                .hint_text("例如 deepseek-chat"),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("API Key").color(INK));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ai_api_key_input)
+                            .password(true)
+                            .desired_width(300.0)
+                            .hint_text(if self.ai_api_key_saved {
+                                "已通过 Windows DPAPI 加密保存；留空保持不变"
+                            } else {
+                                "粘贴官方 API Key；不会写入 settings.json"
+                            }),
+                    );
+                    if ui.button("加密保存 Key").clicked() {
+                        save_key = true;
+                    }
+                    if self.ai_api_key_saved && ui.button("删除已保存 Key").clicked() {
+                        delete_key = true;
+                    }
+                });
+                ui.label(RichText::new(if self.ai_api_key_saved { "凭据状态：已加密保存（仅当前 Windows 用户可解密，不写日志、不显示明文）。" } else { "凭据状态：未保存。远程请求会在 AI 面板显示认证错误，不会自动改用其他供应商。" }).color(if self.ai_api_key_saved { GREEN } else { AMBER }).size(11.5));
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.ai.temperature, 0.0..=1.2)
+                        .text("生成温度（越低越稳定）"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.ai.max_tokens, 256..=8192)
+                        .step_by(256.0)
+                        .text("最大输出 Token"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.add_space(12.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("统一入口与明确动作")
+                    .color(INK)
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.label(RichText::new(format!("一个 AI 主入口 + 可选明确动作键：\n• {} 打开统一面板，可直接打字、粘贴、语音或选择动作。\n• {} 明确进入中英翻译：选中中文默认译为英文，选中英文默认译为中文；未选中时在面板输入原文。\n• 润色、精简、更正式、生成回复、解释／问答、整理结构、续写均在面板内一键选择，无需写提示词。\n• 改写类动作预览后替换原文；生成回复只插入草稿、绝不自动发送；解释默认作为信息卡复制，不改原文。", self.settings.ai.hotkey, self.settings.ai.translate_hotkey)).color(INK).size(12.0));
+            ui.label(RichText::new("AI 输出统一经稳定提交接口：新版 TSF 原生确认提交；旧输入桥或未加载新接收器的窗口走明确标注的兼容键入。模型适配器不能直接操作 TSF 或剪贴板提交。").color(MUTED).size(11.0));
+            if let Some((msg, ok)) = &self.ai_status {
+                ui.add_space(6.0);
+                Self::banner(ui, msg, *ok, false);
+            }
+        });
+        if save_key {
+            let key = self.ai_api_key_input.trim().to_string();
+            if key.is_empty() {
+                self.ai_status = Some(("请输入 API Key；如需保留现有凭据请留空。".into(), false));
+            } else {
+                match imee_core::ai::save_ai_api_key(&self.paths, &key) {
+                    Ok(()) => {
+                        self.ai_api_key_input.clear();
+                        self.ai_api_key_saved = true;
+                        self.ai_status =
+                            Some(("API Key 已通过 Windows DPAPI 加密保存。".into(), true));
+                    }
+                    Err(e) => self.ai_status = Some((format!("保存凭据失败：{e}"), false)),
+                }
+            }
+        }
+        if delete_key {
+            match imee_core::ai::save_ai_api_key(&self.paths, "") {
+                Ok(()) => {
+                    self.ai_api_key_input.clear();
+                    self.ai_api_key_saved = false;
+                    self.ai_status = Some(("已删除保存的 API Key。".into(), true));
+                }
+                Err(e) => self.ai_status = Some((format!("删除凭据失败：{e}"), false)),
+            }
+        }
+        if changed && self.paths.save_settings(&self.settings).is_ok() {
+            broadcast_settings_changed();
+        }
+        if launch {
+            self.launch_ai_panel();
+        }
+        if wake_service {
+            self.start_voice_resident_service();
+        }
+    }
+
     fn voice_page(&mut self, ui: &mut egui::Ui) {
         self.header(
             ui,
@@ -2926,10 +3343,12 @@ impl eframe::App for App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         match self.page {
+                            Page::General => self.general_page(ui),
                             Page::Library => self.library_page(ui),
                             Page::Menus => self.menus_page(ui),
                             Page::Appearance => self.appearance_page(ui),
                             Page::Voice => self.voice_page(ui),
+                            Page::Ai => self.ai_page(ui),
                             Page::Diagnostics => self.diagnostics_page(ui),
                         }
                         ui.add_space(24.0);

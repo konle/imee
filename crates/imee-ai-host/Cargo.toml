@@ -1,0 +1,18 @@
+[package]
+name = "imee-ai-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Imee AI command panel: provider-neutral local and remote chat"
+
+[[bin]]
+name = "imee-ai-host"
+path = "src/main.rs"
+
+[dependencies]
+imee-core = { path = "../imee-core" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }

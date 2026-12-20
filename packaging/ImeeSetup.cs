@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.5.0", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.6.0", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -323,7 +323,7 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_5_0.dll";
+        private const string VersionedTsfName = "imee_tsf_0_6_0.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -1031,6 +1031,7 @@ namespace ImeeSetup
             string dll = Path.Combine(cfg.InstallDir, VersionedTsfName);
             string gui = Path.Combine(cfg.InstallDir, "imee.exe");
             string voice = Path.Combine(cfg.InstallDir, "imee-voice-worker.exe");
+            string aiHost = Path.Combine(cfg.InstallDir, "imee-ai-host.exe");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
             // Stop our own previous GUI/engine in the chosen folder so their
             // executables can be replaced. Graceful engine shutdown first.
@@ -1065,7 +1066,7 @@ namespace ImeeSetup
                 catch (UnauthorizedAccessException) { }
             }
             catch { }
-            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
+            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice) || !File.Exists(aiHost)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
             LogLine("✓ 程序、librime 运行时和共享数据已释放。");
 
             Report("注册到 Windows 输入法列表", 28);
@@ -1085,12 +1086,14 @@ namespace ImeeSetup
                     run.SetValue("ImeeEngine", Quote(engine) + " --home " + Quote(home), RegistryValueKind.String);
                     if (File.Exists(tray)) run.SetValue("ImeeTray", Quote(tray) + " --home " + Quote(home), RegistryValueKind.String);
                     if (File.Exists(voice)) run.SetValue("ImeeVoice", Quote(voice) + " serve --home " + Quote(home), RegistryValueKind.String);
+                    if (File.Exists(aiHost)) run.SetValue("ImeeAi", Quote(aiHost), RegistryValueKind.String);
                 }
                 else
                 {
                     run.DeleteValue("ImeeEngine", false);
                     run.DeleteValue("ImeeTray", false);
                     run.DeleteValue("ImeeVoice", false);
+                    run.DeleteValue("ImeeAi", false);
                 }
             }
             if (cfg.Autostart) LogLine("✓ 已设置登录 Windows 后自动启动引擎。");
@@ -1121,6 +1124,11 @@ namespace ImeeSetup
                 StartTrayAsUser(voice, home);
                 LogLine("✓ 本地语音服务已启动：默认 Ctrl+Alt+V 可在任意输入框直接开始离线听写。");
             }
+            if (File.Exists(aiHost))
+            {
+                StartTrayAsUser(aiHost, home);
+                LogLine("✓ AI 助手常驻面板已启动：默认 Ctrl+Alt+Space 打开，Ctrl+Alt+I 中英翻译。");
+            }
             Report("安装完成", 100);
             LogLine("安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
             outcome.Success = true;
@@ -1131,7 +1139,7 @@ namespace ImeeSetup
         private void StopOldProcesses(string installDir)
         {
             string target = Path.GetFullPath(installDir).TrimEnd('\\');
-            foreach (string processName in new string[] { "imee", "imee-engine", "imee-tray", "imee-ui-host", "imee-voice-worker" })
+            foreach (string processName in new string[] { "imee", "imee-engine", "imee-tray", "imee-ui-host", "imee-voice-worker", "imee-ai-host" })
             {
                 foreach (Process p in Process.GetProcessesByName(processName))
                 {

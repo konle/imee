@@ -372,6 +372,7 @@ fn settings_round_trip_and_isolated_pipe_names() {
             use_itn: false,
             ..Default::default()
         },
+        ..Default::default()
     };
     paths.save_settings(&settings).unwrap();
     let bytes = fs::read(&paths.settings).unwrap();

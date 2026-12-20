@@ -1,6 +1,6 @@
 //! End-to-end deployment: inspect → mirror → generate menus → librime compile → verify.
 
-use crate::catalog::{Catalog, build_catalog, write_schema_patch};
+use crate::catalog::{Catalog, build_catalog};
 use crate::config::{AppPaths, Settings};
 use crate::engine::RimeEngine;
 use crate::error::{ImeeError, IoContext, Result};
@@ -247,7 +247,11 @@ pub fn deploy(
             "至少需要启用一个有效的 Rime 方案。".into(),
         ));
     }
-    let patch = write_schema_patch(&paths.workspace, &enabled)?;
+    let patch = crate::catalog::write_rime_patch(
+        &paths.workspace,
+        &enabled,
+        settings.general.capslock_switches_ime,
+    )?;
     let _ = patch;
     // Keep the real logs. If compilation fails, recent logs are attached to the report.
     let deploy_result = RimeEngine::deploy(&runtime, &paths.workspace, &paths.logs);

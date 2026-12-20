@@ -412,6 +412,17 @@ fn mapping_mut<'a>(parent: &'a mut Mapping, name: &str) -> &'a mut Mapping {
 /// Persist the enabled schema order as a Rime patch. We touch only
 /// `patch.schema_list`; every other user patch in the file is preserved.
 pub fn write_schema_patch(workspace: &Path, enabled: &[String]) -> Result<PatchReport> {
+    write_rime_patch(workspace, enabled, false)
+}
+
+/// Write both the enabled schema order and Imee-owned general input behavior.
+/// `capslock_switches_ime` maps to Rime's `good_old_caps_lock: false`; the
+/// opposite traditional uppercase-only behavior maps to `true`.
+pub fn write_rime_patch(
+    workspace: &Path,
+    enabled: &[String],
+    capslock_switches_ime: bool,
+) -> Result<PatchReport> {
     let path = workspace.join("default.custom.yaml");
     let mut root: Value = if path.is_file() {
         let text = std::fs::read_to_string(&path).at(&path)?;
@@ -442,9 +453,13 @@ pub fn write_schema_patch(workspace: &Path, enabled: &[String]) -> Result<PatchR
         })
         .collect();
     patch.insert(Value::String("schema_list".into()), Value::Sequence(list));
+    patch.insert(
+        Value::String("ascii_composer/good_old_caps_lock".into()),
+        Value::Bool(!capslock_switches_ime),
+    );
     let body = serde_yaml_ng::to_string(&root)
         .map_err(|e| ImeeError::Config(format!("无法序列化 {}: {e}", path.display())))?;
-    let header = "# Managed by Imee: only patch.schema_list is generated; other patch entries are preserved.\n";
+    let header = "# Managed by Imee: patch.schema_list and ascii_composer/good_old_caps_lock are generated; other entries are preserved.\n";
     std::fs::write(&path, format!("{header}{body}")).at(&path)?;
     Ok(PatchReport {
         path,

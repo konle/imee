@@ -166,6 +166,125 @@ pub fn broadcast_voice_text(_text: &str) -> usize {
     0
 }
 
+/// Outcome of submitting final plain text. The native path uses the frozen
+/// v1 TSF receiver. Compatibility typing is an explicit fallback for already
+/// loaded legacy bridges or applications without the native receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Native(usize),
+    CompatibilityTyped,
+    NoTarget,
+}
+
+impl CommitOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native(_) => "已提交到当前输入框（原生 TSF）",
+            Self::CompatibilityTyped => "已通过兼容键入送入当前应用",
+            Self::NoTarget => "没有可接收文字的前台输入目标",
+        }
+    }
+    pub fn success(self) -> bool {
+        !matches!(self, Self::NoTarget)
+    }
+}
+
+/// Single submission entry for every text producer (voice, AI actions, future
+/// input sources). Never send model output straight to TSF or synthetic input.
+#[cfg(windows)]
+pub fn commit_final_text(text: &str) -> CommitOutcome {
+    if text.is_empty() {
+        return CommitOutcome::NoTarget;
+    }
+    let native = broadcast_voice_text(text);
+    if native > 0 {
+        return CommitOutcome::Native(native);
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return CommitOutcome::NoTarget;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+    }
+    if pid == std::process::id() || pid == 0 {
+        return CommitOutcome::NoTarget;
+    }
+    if send_unicode_units(text) > 0 {
+        CommitOutcome::CompatibilityTyped
+    } else {
+        CommitOutcome::NoTarget
+    }
+}
+
+#[cfg(not(windows))]
+pub fn commit_final_text(_text: &str) -> CommitOutcome {
+    CommitOutcome::NoTarget
+}
+
+#[cfg(windows)]
+fn send_unicode_units(text: &str) -> usize {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+        VIRTUAL_KEY,
+    };
+    let mut sent = 0usize;
+    for unit in text.encode_utf16() {
+        let make = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [
+            make(KEYEVENTF_UNICODE),
+            make(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+        ];
+        let n = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if n == 0 {
+            break;
+        }
+        sent += 1;
+    }
+    sent
+}
+
+/// Collapse a selection to its right edge before an insertion-only action
+/// (reply draft / information result). This is keyboard input, not text commit.
+#[cfg(windows)]
+pub fn collapse_selection_to_end() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_RIGHT,
+    };
+    let make = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_RIGHT,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [make(Default::default()), make(KEYEVENTF_KEYUP)];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn collapse_selection_to_end() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +299,30 @@ mod tests {
         assert!(parse_hotkey("V").is_none());
         assert_eq!(parse_hotkey("Ctrl+V+Alt").unwrap().display(), "Ctrl+Alt+V");
         assert!(parse_hotkey("Ctrl+NoSuchKey").is_none());
+    }
+    #[test]
+    fn general_capslock_switch_generates_rime_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::catalog::write_rime_patch(dir.path(), &["wanxiang_pro".into()], true).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("default.custom.yaml")).unwrap();
+        assert!(text.contains("good_old_caps_lock: false"));
+        crate::catalog::write_rime_patch(dir.path(), &["wanxiang_pro".into()], false).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("default.custom.yaml")).unwrap();
+        assert!(text.contains("good_old_caps_lock: true"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_roundtrips_remote_api_key_without_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::AppPaths::new(dir.path());
+        crate::ai::save_ai_api_key(&paths, "sk-qa-example-secret").unwrap();
+        let raw = std::fs::read(dir.path().join("secrets").join("ai_api_key.dpapi")).unwrap();
+        assert!(!raw.windows(10).any(|w| w == b"sk-qa-exam"));
+        assert_eq!(
+            crate::ai::load_ai_api_key(&paths).as_deref(),
+            Some("sk-qa-example-secret")
+        );
+        crate::ai::save_ai_api_key(&paths, "").unwrap();
+        assert!(crate::ai::load_ai_api_key(&paths).is_none());
     }
 }

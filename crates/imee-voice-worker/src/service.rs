@@ -4,9 +4,7 @@
 
 use super::{Engine, build_capture, choose_input_device, resample_linear};
 use imee_core::config::AppPaths;
-use imee_core::voice_service::{
-    MOD_NOREPEAT, broadcast_voice_text, parse_hotkey, service_mutex_name,
-};
+use imee_core::voice_service::{MOD_NOREPEAT, commit_final_text, parse_hotkey, service_mutex_name};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -562,15 +560,11 @@ fn listening_session(
             return false;
         }
     };
-    let delivered = broadcast_voice_text(&text);
+    let delivery = commit_final_text(&text);
     if let Ok(mut u) = ui.lock() {
         u.mode = Mode::ShowingFinal;
         u.partial = text.clone();
-        u.message = if delivered > 0 {
-            "已提交到当前输入框 · SenseVoice 本地识别".into()
-        } else {
-            "已识别，但当前前台应用没有活动的 Imee 输入会话，文字未提交".into()
-        };
+        u.message = format!("{} · SenseVoice 本地识别", delivery.label());
         u.show = true;
         u.changed_at = Some(Instant::now());
     }
