@@ -329,7 +329,9 @@ namespace ImeeSetup
         private readonly bool previewDone;
         private Panel pageSelect, pageProgress, pageDone;
         private TextBox txtInstall, txtWanxiang, txtLog;
-        private Label lblWanxiangHint, lblSelectError, lblProgressTitle, lblProgressSub, lblStage, lblPercent, lblDoneSummary, lblStatus1, lblStatus2, lblStatus3, lblDoneNote;
+        private Label lblWanxiangTitle, lblWanxiangHint, lblSelectError, lblProgressTitle, lblProgressSub, lblStage, lblPercent, lblDoneSummary, lblStatus1, lblStatus2, lblStatus3, lblDoneNote;
+        private string configuredWanxiang, legacyWanxiang;
+        private bool configuredWanxiangInvalid;
         private ImeeProgress progress;
         private RoundedButton btnInstall, btnExit, btnBack, btnRetry, btnLaunch, btnOpenDir, btnCloseDone;
         private volatile bool working;
@@ -416,6 +418,80 @@ namespace ImeeSetup
             return null;
         }
 
+        /// <summary>
+        /// Read the existing per-user Imee configuration before falling back to
+        /// legacy Rime defaults. This is deliberately a tiny JSON string-field
+        /// reader (System.Web.Extensions is not guaranteed in the installer
+        /// compiler), with full JSON escape decoding for Windows paths.
+        /// </summary>
+        private static string ReadExistingImeeWanxiang()
+        {
+            try
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (String.IsNullOrEmpty(home)) return null;
+                string settings = Path.Combine(Path.Combine(home, "Imee"), "settings.json");
+                if (!File.Exists(settings)) return null;
+                string value = ReadJsonStringField(File.ReadAllText(settings, Encoding.UTF8), "wanxiang_path");
+                if (String.IsNullOrWhiteSpace(value)) return null;
+                return Environment.ExpandEnvironmentVariables(value.Trim());
+            }
+            catch { return null; }
+        }
+
+        private static string ReadJsonStringField(string json, string key)
+        {
+            if (json == null) return null;
+            string token = "\"" + key + "\"";
+            int search = 0;
+            while (true)
+            {
+                int at = json.IndexOf(token, search, StringComparison.Ordinal);
+                if (at < 0) return null;
+                int i = at + token.Length;
+                while (i < json.Length && Char.IsWhiteSpace(json[i])) i++;
+                if (i >= json.Length || json[i] != ':') { search = i; continue; }
+                i++;
+                while (i < json.Length && Char.IsWhiteSpace(json[i])) i++;
+                if (i >= json.Length || json[i] == 'n') return null;
+                if (json[i] != '"') return null;
+                i++;
+                StringBuilder value = new StringBuilder();
+                while (i < json.Length)
+                {
+                    char c = json[i++];
+                    if (c == '"') return value.ToString();
+                    if (c != '\\') { value.Append(c); continue; }
+                    if (i >= json.Length) return null;
+                    char esc = json[i++];
+                    switch (esc)
+                    {
+                        case '"': value.Append('"'); break;
+                        case '\\': value.Append('\\'); break;
+                        case '/': value.Append('/'); break;
+                        case 'b': value.Append('\b'); break;
+                        case 'f': value.Append('\f'); break;
+                        case 'n': value.Append('\n'); break;
+                        case 'r': value.Append('\r'); break;
+                        case 't': value.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 > json.Length) return null;
+                            value.Append((char)Convert.ToInt32(json.Substring(i, 4), 16));
+                            i += 4;
+                            break;
+                        default: return null;
+                    }
+                }
+                return null;
+            }
+        }
+
+        private static bool SameDirectory(string a, string b)
+        {
+            if (String.IsNullOrWhiteSpace(a) || String.IsNullOrWhiteSpace(b)) return false;
+            return String.Equals(a.Trim().TrimEnd('\\', '/'), b.Trim().TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
+        }
+
         private Label MakeLabel(Control parent, string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
         {
             Label l = new Label();
@@ -483,7 +559,7 @@ namespace ImeeSetup
             card2.Bounds = new Rectangle(44, 238, 732, 112);
             card2.Radius = 15;
             pageSelect.Controls.Add(card2);
-            MakeLabel(card2, "万象词库目录  ·  手动指定", 9.3f, FontStyle.Bold, Theme.Ink, 20, 11, 500, 23);
+            lblWanxiangTitle = MakeLabel(card2, "万象词库目录  ·  手动指定", 9.3f, FontStyle.Bold, Theme.Ink, 20, 11, 600, 23);
             txtWanxiang = MakeTextBox(card2, 20, 40, 578, 34);
             txtWanxiang.TextChanged += delegate { UpdateWanxiangHint(); if (lblSelectError != null) lblSelectError.Text = ""; };
             RoundedButton b2 = MakeButton(card2, "浏览…", 612, 39, 100, 36, false);
@@ -491,8 +567,19 @@ namespace ImeeSetup
             b2.Radius = 10;
             b2.Click += delegate { BrowseFolder(txtWanxiang, "选择万象词库所在的 Rime 目录", txtWanxiang.Text); };
             lblWanxiangHint = MakeLabel(card2, "", 8.5f, FontStyle.Regular, Theme.Muted, 20, 82, 692, 22);
-            string detected = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Rime");
-            if (IsWanxiangDirectory(detected)) txtWanxiang.Text = detected;
+            // Upgrade precedence: existing Imee configuration (including a
+            // custom managed official-lexicon directory) beats legacy defaults.
+            configuredWanxiang = ReadExistingImeeWanxiang();
+            if (!String.IsNullOrEmpty(configuredWanxiang))
+            {
+                txtWanxiang.Text = configuredWanxiang;
+                configuredWanxiangInvalid = !IsWanxiangDirectory(configuredWanxiang);
+            }
+            else
+            {
+                legacyWanxiang = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Rime");
+                if (IsWanxiangDirectory(legacyWanxiang)) txtWanxiang.Text = legacyWanxiang;
+            }
             UpdateWanxiangHint();
 
             CheckBox chkAuto = new CheckBox();
@@ -679,14 +766,23 @@ namespace ImeeSetup
         {
             if (lblWanxiangHint == null) return;
             string value = txtWanxiang.Text.Trim();
+            bool fromConfigured = SameDirectory(value, configuredWanxiang);
+            bool fromLegacy = SameDirectory(value, legacyWanxiang);
+            if (lblWanxiangTitle != null)
+                lblWanxiangTitle.Text = fromConfigured ? "万象词库目录  ·  读取自现有 Imee 配置" : (fromLegacy ? "万象词库目录  ·  自动发现" : "万象词库目录  ·  手动指定");
             if (value.Length == 0)
             {
                 lblWanxiangHint.Text = "请选择解压后的万象 Rime 目录（直接包含 wanxiang_pro.schema.yaml 与 dicts）";
                 lblWanxiangHint.ForeColor = Theme.Muted;
             }
+            else if (fromConfigured && configuredWanxiangInvalid)
+            {
+                lblWanxiangHint.Text = "现有 Imee 配置指向的目录目前不可用；请恢复它，或浏览选择其他有效的万象目录。";
+                lblWanxiangHint.ForeColor = Theme.Danger;
+            }
             else if (IsWanxiangDirectory(value))
             {
-                lblWanxiangHint.Text = "✓ 已找到万象方案与 dicts，目录可手动更换；部署不会写入这里。";
+                lblWanxiangHint.Text = fromConfigured ? "✓ 已读取现有 Imee 配置，升级将保留你的词库位置；部署不会写入这里。" : "✓ 已找到万象方案与 dicts，目录可手动更换；部署不会写入这里。";
                 lblWanxiangHint.ForeColor = Theme.Success;
             }
             else
