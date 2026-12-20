@@ -83,4 +83,8 @@ Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、
 
 ## Rime 运行时分发
 
+### 0.5.0 常驻语音控制面
+
+语音服务与 Rime 引擎/TSF 渲染器继续进程隔离。`serve` 主线程拥有 native overlay 和热键注册；命令线程拥有热态 `Engine` 与 cpal 捕获流；GUI 设置页只负责持久化和唤醒。捕获 PCM 存内存，常驻 worker 累积解码仅更新独立悬浮窗，不写应用。最终文字经 `voice_service::broadcast_voice_text` 发往稳定 TSF 的 receiver，只有 active 实例返回已提交。未来替换真正流式草稿/最终模型、VAD、热词重打分均在 worker 内演进，不改 TSF 提交边界或外观宿主。
+
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。

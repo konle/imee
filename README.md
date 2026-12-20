@@ -40,11 +40,11 @@ Imee 的做法不同：
 
 ### 方式 A：双击图形安装程序（推荐）
 
-发布产物 **[Imee-Setup-0.4.0-win-x64.exe](dist/Imee-Setup-0.4.0-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+发布产物 **[Imee-Setup-0.5.0-win-x64.exe](dist/Imee-Setup-0.5.0-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
 
 ![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
 
-1. **双击 `Imee-Setup-0.4.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+1. **双击 `Imee-Setup-0.5.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
 2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
    - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
    - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
@@ -72,7 +72,7 @@ Imee 的做法不同：
 
 ### 从旧版原位升级
 
-直接双击新的 `Imee-Setup-0.4.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+直接双击新的 `Imee-Setup-0.5.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
 
 - 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
 - 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
@@ -160,6 +160,15 @@ Imee 的做法不同：
 - **官方模型按需获取**：点击后从 `k2-fsa/sherpa-onnx` 官方 `asr-models` 下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`，固定校验163002883字节与 SHA-256 `7d1efa…d347e`，临时目录解包验证后复制到用户模型目录，不打包权重进安装器。模型许可证为上游 FunAudioLLM/FunASR 条款，详见官方包 LICENSE 与第三方说明。
 - **边界**：每次右键候选菜单的语音动作启动独立子 worker，当前是单次识别（模型每次加载约1秒，尚非常驻预热服务）。已实测官方中文/英文WAV真实离线输出、官方模型完整下载/校验/解压及真实默认麦克风打开并采集2秒；未在真实麦克风前说中文并验证上屏准确率，需用户在设置页点「测试麦克风识别」或实际右键输入完成硬件/口音验收。
 
+### 0.5.0：常驻热态语音服务、全局快捷键、悬浮麦克风/实时草稿
+
+- **常驻服务**：`imee-voice-worker.exe serve`（无参数也进入 serve）作为单实例常驻语音服务：隐藏顶层窗负责全局热键与悬浮窗，独立工作线程预热 SenseVoice Small INT8 并持有常驻 Engine。设置文件变化时重新读取热键/启用状态，并为空闲服务重建模型配置。安装器写入当前用户 Run 项 `ImeeVoice`，部署后以普通用户立刻启动；卸载脚本移除该启动项，升级安装只清理所选安装目录的旧 worker。语音页提供「唤醒/预热后台语音服务」按钮。
+- **全局热键**：设置页「全局语音快捷键」可点击后直接按下组合键录制，支持 Ctrl/Alt/Shift + A–Z/0–9/部分功能键，或带修饰键的 F1–F12；持久化 `voice.hotkey`，默认 `Ctrl+Alt+V`，不强制组词、不要求候选窗可见。服务用 `RegisterHotKey(MOD_NOREPEAT)` 注册；聆听期间临时注册 Esc 取消，结束后立即释放，不长期抢占应用 Esc。第二下切换热键立即结束并生成最终文字；停顿达到静音阈值也会自动结束。注册失败只记录服务错误日志，当前未在 GUI 显示冲突详情。
+- **原生悬浮胶囊**：活动显示器工作区底部中央出现非激活、置顶、工具窗、透明度242的圆角深色 GDI 胶囊，不抢当前输入焦点。显示独立绘制的麦克风圆形徽章、由实际采集 RMS 驱动的动态波形、聆听计时、当前设备状态或错误，以及实时草稿文字。Esc 或点击右侧 × 取消不会提交；显示最终文字约1.3秒后隐藏。
+- **热态实时草稿**：常驻单模型，在录音过程中每约380ms把累计 PCM 重采样并离线解码一次，将最新局部文字更新到悬浮窗；最终结束时对完整缓冲再解码，提交最终文本。当前是单 SenseVoice 的累积重识别，不是独立流式 Zipformer 草稿 + 第二离线模型的严格两遍架构，也没有训练/热词自适应；准确率仍取决于 SenseVoice INT8、麦克风和环境。
+- **跨进程最终提交**：服务对发现的所有 `ImeeRenderReceiver.v1` 窗口发送 `WM_COPYDATA`（仅固定魔数、UTF-16、最大1MiB）。每个 TSF 接收窗只在自身 `active` 时通过原编辑会话插入文字并返回已提交；非前台实例忽略。修复 `UiHost::drop` 以前不销毁 receiver 导致重复窗可能重复提交的问题。右键候选菜单旧单次入口保留兼容；新快捷键完全不依赖它。
+- **实测边界**：隔离 QA 启动常驻 worker，预热后用真实系统 `keybd_event` 发送 Ctrl+Alt+V，在不组词、无候选窗的情况下底部胶囊立即出现并显示「正在聆听 1.4s」、真实麦克风波形和设备；Esc 后悬浮窗消失、服务继续存活。通过系统扬声器回放合成中文未在摄像头麦克风触发能量阈值，因此尚无用常驻服务和真实口述完成最终上屏的端到端验收；之前0.4.0的麦克风测试结果仍是独立的真实输入证据，不能冒充本版热键最终提交验收。
+
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
 - **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。
@@ -175,7 +184,7 @@ Imee 的做法不同：
 
 ### 方式 B：免安装便携运行（开发/调试）
 
-解压 `Imee-0.4.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+解压 `Imee-0.5.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
 
 ```powershell
 # 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
@@ -350,12 +359,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
 2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
 3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
-4. 用 `Compress-Archive` 生成 `dist\Imee-0.4.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.5.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
-   - **`dist\Imee-Setup-0.4.0-win-x64.exe`**：本次要的双击图形安装程序；
-   - `dist\Imee-Setup-0.4.0-win-x64.exe.sha256`；
-   - `dist\Imee-0.4.0-win-x64.zip` 及 `.sha256`；
+   - **`dist\Imee-Setup-0.5.0-win-x64.exe`**：本次要的双击图形安装程序；
+   - `dist\Imee-Setup-0.5.0-win-x64.exe.sha256`；
+   - `dist\Imee-0.5.0-win-x64.zip` 及 `.sha256`；
    - `dist\Imee\`：解压后的便携目录版本。
 
 构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。

@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.4.0", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.5.0", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -323,7 +323,7 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_4_0.dll";
+        private const string VersionedTsfName = "imee_tsf_0_5_0.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -1084,11 +1084,13 @@ namespace ImeeSetup
                 {
                     run.SetValue("ImeeEngine", Quote(engine) + " --home " + Quote(home), RegistryValueKind.String);
                     if (File.Exists(tray)) run.SetValue("ImeeTray", Quote(tray) + " --home " + Quote(home), RegistryValueKind.String);
+                    if (File.Exists(voice)) run.SetValue("ImeeVoice", Quote(voice) + " serve --home " + Quote(home), RegistryValueKind.String);
                 }
                 else
                 {
                     run.DeleteValue("ImeeEngine", false);
                     run.DeleteValue("ImeeTray", false);
+                    run.DeleteValue("ImeeVoice", false);
                 }
             }
             if (cfg.Autostart) LogLine("✓ 已设置登录 Windows 后自动启动引擎。");
@@ -1114,6 +1116,11 @@ namespace ImeeSetup
             if (outcome.EngineStarted) LogLine("✓ 后台引擎已就绪，可以立即输入。");
             else LogLine("提示：引擎将由登录启动项或第一次切换输入法时自动拉起。");
             if (File.Exists(tray)) StartTrayAsUser(tray, home);
+            if (File.Exists(voice))
+            {
+                StartTrayAsUser(voice, home);
+                LogLine("✓ 本地语音服务已启动：默认 Ctrl+Alt+V 可在任意输入框直接开始离线听写。");
+            }
             Report("安装完成", 100);
             LogLine("安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
             outcome.Success = true;
