@@ -179,6 +179,7 @@ pub enum MenuHit {
 struct Fonts {
     candidate: HFONT,
     symbol: HFONT,
+    emoji: HFONT,
     preedit: HFONT,
     label: HFONT,
     comment: HFONT,
@@ -195,6 +196,7 @@ impl Fonts {
         let yahei = w!("Microsoft YaHei UI");
         let seg = w!("Segoe UI");
         let symbol_face = w!("Segoe UI Symbol");
+        let emoji_face = w!("Segoe UI Emoji");
         let chosen_utf16: Vec<u16> = chosen_family
             .filter(|f| !f.trim().is_empty())
             .map(|f| f.encode_utf16().chain(std::iter::once(0)).collect())
@@ -210,6 +212,7 @@ impl Fonts {
         Self {
             candidate: make(px(22.0), 600, chosen),
             symbol: make(px(22.0), 600, symbol_face),
+            emoji: make(px(22.0), 500, emoji_face),
             preedit: make(px(16.0), 600, chosen),
             label: make(px(12.0), 700, seg),
             comment: make(px(12.5), 400, chosen),
@@ -225,6 +228,7 @@ impl Fonts {
         for f in [
             self.candidate,
             self.symbol,
+            self.emoji,
             self.preedit,
             self.label,
             self.comment,
@@ -340,6 +344,28 @@ fn is_symbol_text(text: &str) -> bool {
             || (0x25A0..=0x27BF).contains(&u)
             || (0x2B00..=0x2BFF).contains(&u)
     })
+}
+
+/// Segoe UI Symbol/YaHei/GDI fallback draw keycap sequences as `3□`; Segoe UI
+/// Emoji's GDI outlines shape digit + FE0F + U+20E3 correctly (monochrome).
+fn is_emoji_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        let u = c as u32;
+        u == 0x20E3
+            || u == 0xFE0F
+            || (0x1F000..=0x1FAFF).contains(&u)
+            || (0x2600..=0x27BF).contains(&u)
+    })
+}
+
+fn candidate_font(fonts: &Fonts, text: &str) -> HFONT {
+    if is_emoji_text(text) {
+        fonts.emoji
+    } else if is_symbol_text(text) {
+        fonts.symbol
+    } else {
+        fonts.candidate
+    }
 }
 
 const CAND_CLASS: PCWSTR = w!("ImeeCandidateWindow");
@@ -654,11 +680,7 @@ pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> Candi
                 if !comment.is_empty() && inner.show_comments {
                     any_comment = true;
                 }
-                let text_font = if is_symbol_text(&c.text) {
-                    fonts.symbol
-                } else {
-                    fonts.candidate
-                };
+                let text_font = candidate_font(&fonts, &c.text);
                 let label_w = measure(dc, fonts.label, &label);
                 // All text width left after the row padding, candidate label
                 // and the cell's own left/right padding.
@@ -891,11 +913,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                             rect.bottom
                         },
                     };
-                    let text_font = if is_symbol_text(&c.text) {
-                        fonts.symbol
-                    } else {
-                        fonts.candidate
-                    };
+                    let text_font = candidate_font(&fonts, &c.text);
                     draw_text(
                         dc,
                         text_font,
