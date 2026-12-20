@@ -1,6 +1,7 @@
 //! Shared building blocks for Imee: a native Windows front-end for the Rime engine,
 //! designed around the real layout and conventions of the Wanxiang (万象) lexicon.
 
+pub mod appearance;
 pub mod catalog;
 pub mod client;
 pub mod config;
