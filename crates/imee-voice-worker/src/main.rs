@@ -2,6 +2,10 @@
 //! and microphone capture; neither the Rime engine nor the stable TSF bridge
 //! links this native inference library.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod service;
+
 use imee_core::config::{AppPaths, VoiceSettings};
 use imee_core::voice_local::{VoiceWorkerReply, inspect_model, install_sensevoice_model};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineSenseVoiceModelConfig, Wave};
@@ -17,7 +21,7 @@ struct Cli {
 impl Cli {
     fn parse() -> Self {
         let mut it = std::env::args().skip(1);
-        let command = it.next().unwrap_or_else(|| "help".into());
+        let command = it.next().unwrap_or_else(|| "serve".into());
         let mut flags = Vec::new();
         while let Some(arg) = it.next() {
             if let Some(rest) = arg.strip_prefix("--") {
@@ -40,9 +44,6 @@ impl Cli {
             .iter()
             .find(|(k, _)| k == key)
             .and_then(|(_, v)| v.as_deref())
-    }
-    fn has(&self, key: &str) -> bool {
-        self.flags.iter().any(|(k, _)| k == key)
     }
     fn paths(&self) -> AppPaths {
         self.value("home")
@@ -379,6 +380,14 @@ fn main() {
     let result = match cli.command.as_str() {
         "transcribe-wav" => run_transcribe_wav(&cli),
         "listen" => run_listen(&cli),
+        "serve" => match service::run(&cli.paths()) {
+            Ok(()) => Ok(VoiceWorkerReply {
+                ok: true,
+                backend: Some("sherpa_onnx_sense_voice_resident".into()),
+                ..Default::default()
+            }),
+            Err(e) => Err(e),
+        },
         "info" => {
             let paths = cli.paths();
             let settings = paths.load_settings().unwrap_or_default();

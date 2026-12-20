@@ -49,6 +49,8 @@ pub struct VoiceSettings {
     pub speech_rms: f32,
     /// None uses the system default input device.
     pub input_device: Option<String>,
+    /// Global toggle hotkey owned by the resident voice service.
+    pub hotkey: String,
 }
 
 impl Default for VoiceSettings {
@@ -63,6 +65,7 @@ impl Default for VoiceSettings {
             silence_ms: 800,
             speech_rms: 0.012,
             input_device: None,
+            hotkey: "Ctrl+Alt+V".into(),
         }
     }
 }

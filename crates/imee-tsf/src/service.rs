@@ -343,13 +343,7 @@ impl Inner {
                 self.host_disabled = true;
             }
             HostEvent::VoiceText { text } => {
-                if self.active && !text.is_empty() {
-                    log_line(
-                        &self.paths,
-                        &format!("offline voice commit chars={}", text.chars().count()),
-                    );
-                    self.insert_text(&text);
-                }
+                let _ = self.on_voice_service_final(text);
             }
             HostEvent::VoiceError { message } => {
                 log_line(
@@ -357,6 +351,22 @@ impl Inner {
                     &format!("offline voice unavailable: {message}"),
                 );
             }
+        }
+    }
+
+    /// Final plain text from the resident voice service (via WM_COPYDATA) or
+    /// the legacy context-menu worker. Only the TSF instance active in the
+    /// foreground application commits; every other receiver ignores it.
+    pub(crate) fn on_voice_service_final(&mut self, text: String) -> bool {
+        if self.active && !text.is_empty() {
+            log_line(
+                &self.paths,
+                &format!("offline voice commit chars={}", text.chars().count()),
+            );
+            self.insert_text(&text);
+            true
+        } else {
+            false
         }
     }
 
