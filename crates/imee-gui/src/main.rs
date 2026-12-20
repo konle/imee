@@ -92,6 +92,7 @@ struct App {
     preview_font_ok: bool,
     voice_model_dir_text: String,
     voice_test_result: Option<(String, bool)>,
+    recording_hotkey: bool,
 }
 
 impl App {
@@ -164,6 +165,7 @@ impl App {
             preview_font_ok: true,
             voice_model_dir_text,
             voice_test_result: None,
+            recording_hotkey: false,
         };
         app.refresh();
         app
@@ -282,6 +284,47 @@ impl App {
                 install_sensevoice_model(&paths, target.as_deref()).map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::VoiceModelInstalled(result));
         });
+    }
+
+    fn start_voice_resident_service(&mut self) {
+        let exe = std::env::var_os("IMEE_VOICE_WORKER_EXE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("imee-voice-worker.exe")))
+                    .filter(|p| p.is_file())
+            });
+        let Some(exe) = exe else {
+            self.toast = Some(("找不到语音服务程序 imee-voice-worker.exe。".into(), false));
+            return;
+        };
+        match std::process::Command::new(&exe)
+            .arg("serve")
+            .arg("--home")
+            .arg(&self.paths.home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+        {
+            Ok(child) => {
+                let message = format!(
+                    "已唤醒后台语音服务（启动请求 pid {}）。若已有实例在运行，它会继续复用；首次预热模型约 1 秒。现在可直接按 {}，无需打开候选窗。",
+                    child.id(),
+                    self.settings.voice.hotkey
+                );
+                self.voice_test_result = Some((message.clone(), true));
+                self.toast = Some((message, true));
+            }
+            Err(e) => {
+                let message = format!("无法启动语音服务：{e}");
+                self.voice_test_result = Some((message.clone(), false));
+                self.toast = Some((message, false));
+            }
+        }
     }
 
     fn start_voice_microphone_test(&mut self) {
@@ -2266,6 +2309,7 @@ impl App {
         let mut changed = false;
         let mut install_clicked = false;
         let mut test_clicked = false;
+        let mut service_clicked = false;
         Self::card(ui, |ui| {
             if ui
                 .checkbox(
@@ -2278,8 +2322,66 @@ impl App {
             {
                 changed = true;
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("全局语音快捷键")
+                        .color(INK)
+                        .size(13.5)
+                        .strong(),
+                );
+                let label = if self.recording_hotkey {
+                    "请按下 Ctrl / Alt / Shift + 键…（Esc 放弃）"
+                } else {
+                    self.settings.voice.hotkey.as_str()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).color(ACCENT).strong())
+                            .fill(ACCENT_SOFT)
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    self.recording_hotkey = true;
+                }
+                if self.recording_hotkey {
+                    let events = ui.ctx().input(|i| i.events.clone());
+                    for event in events {
+                        if let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if key == egui::Key::Escape {
+                                self.recording_hotkey = false;
+                                break;
+                            }
+                            if let Some(label) = hotkey_label(key, &modifiers) {
+                                self.settings.voice.hotkey = label;
+                                self.recording_hotkey = false;
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("唤醒/预热后台语音服务").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    service_clicked = true;
+                }
+            });
             ui.label(
-                RichText::new("在任意应用组词时，右键 Imee 候选窗并选择「离线语音输入（本地识别）…」。菜单关闭后请说话；检测到人声并停顿达到静音阈值后，独立 imee-voice-worker.exe 在 CPU 上识别，最终文字由原应用的 TSF 编辑会话提交。每次调用是隔离的 worker 进程，模型启动约需 1 秒，实际耗时以避免手工测速为准。")
+                RichText::new("常驻服务由安装器设置为登录启动，拥有全局切换热键和独立的底部悬浮麦克风/实时文字窗：空闲时无需组词，直接按快捷键开始，正在说话时持续显示波形与 SenseVoice 实时草稿；再按一次提交，或停顿达到阈值后自动生成最终文字并提交；聆听期间 Esc 取消，也可点击悬浮窗右侧 × 取消。模型保持热态，首次启动预热约 1 秒。Ollama 与网络不在此语音链路。旧的右键菜单入口仍保留为单次兼容入口。")
                     .color(MUTED)
                     .size(11.5),
             );
@@ -2492,6 +2594,9 @@ impl App {
         });
         if changed && self.paths.save_settings(&self.settings).is_ok() {
             broadcast_settings_changed();
+        }
+        if service_clicked {
+            self.start_voice_resident_service();
         }
         ui.add_space(12.0);
         let status = inspect_model(&self.paths, &self.settings.voice);
@@ -2900,6 +3005,78 @@ fn install_fonts(ctx: &egui::Context) {
     style.visuals.hyperlink_color = ACCENT;
     style.visuals.override_text_color = Some(INK);
     ctx.set_style(style);
+}
+
+fn hotkey_label(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
+    use egui::Key;
+    let token = match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::Space => "Space",
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if modifiers.ctrl || modifiers.command {
+        parts.push("Ctrl");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    if parts.is_empty() && !token.starts_with('F') {
+        return None;
+    }
+    parts.push(token);
+    let text = parts.join("+");
+    imee_core::voice_service::parse_hotkey(&text).map(|s| s.display())
 }
 
 fn fetch_live_menu(paths: &AppPaths) -> Option<MenuModel> {
