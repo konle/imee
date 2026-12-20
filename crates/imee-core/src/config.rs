@@ -21,6 +21,10 @@ pub struct Settings {
     pub show_comments: bool,
     pub menu_hotkey: String,
     pub candidate_scale: f32,
+    /// Candidate-window face family. None means Imee's default Microsoft YaHei UI.
+    pub candidate_font: Option<String>,
+    /// Absolute path of a privately imported font copied into `<install>\fonts`.
+    pub candidate_font_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -35,6 +39,8 @@ impl Default for Settings {
             show_comments: true,
             menu_hotkey: "Control+grave".into(),
             candidate_scale: 1.0,
+            candidate_font: None,
+            candidate_font_path: None,
         }
     }
 }

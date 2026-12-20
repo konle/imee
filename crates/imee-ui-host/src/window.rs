@@ -190,24 +190,33 @@ struct Fonts {
 }
 
 impl Fonts {
-    unsafe fn new(_dc: HDC, s: f32) -> Self {
+    unsafe fn new(_dc: HDC, s: f32, chosen_family: Option<&str>) -> Self {
         let px = |v: f32| -((v * s).round().max(8.0) as i32);
         let yahei = w!("Microsoft YaHei UI");
         let seg = w!("Segoe UI");
         let symbol_face = w!("Segoe UI Symbol");
+        let chosen_utf16: Vec<u16> = chosen_family
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| f.encode_utf16().chain(std::iter::once(0)).collect())
+            .unwrap_or_default();
+        let chosen = if chosen_utf16.is_empty() {
+            yahei
+        } else {
+            PCWSTR(chosen_utf16.as_ptr())
+        };
         let make = |height: i32, weight: i32, face: PCWSTR| unsafe {
             CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face)
         };
         Self {
-            candidate: make(px(22.0), 600, yahei),
+            candidate: make(px(22.0), 600, chosen),
             symbol: make(px(22.0), 600, symbol_face),
-            preedit: make(px(16.0), 600, yahei),
+            preedit: make(px(16.0), 600, chosen),
             label: make(px(12.0), 700, seg),
-            comment: make(px(12.5), 400, yahei),
-            badge: make(px(11.5), 600, yahei),
-            title: make(px(20.0), 700, yahei),
-            strong: make(px(14.5), 700, yahei),
-            row: make(px(14.0), 500, yahei),
+            comment: make(px(12.5), 400, chosen),
+            badge: make(px(11.5), 600, chosen),
+            title: make(px(20.0), 700, chosen),
+            strong: make(px(14.5), 700, chosen),
+            row: make(px(14.0), 500, chosen),
             tiny: make(px(11.0), 500, seg),
         }
     }
@@ -596,7 +605,7 @@ pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> Candi
     let snap: &EngineSnapshot = &inner.snapshot;
     let s = inner.candidate_scale.clamp(0.8, 1.6);
     unsafe {
-        let fonts = Fonts::new(dc, s);
+        let fonts = Fonts::new(dc, s, inner.candidate_font.as_deref());
         let pad = (16.0 * s).round() as i32;
         let max_w = available_width.max((240.0 * s) as i32);
         let min_w = ((340.0 * s).round() as i32).min(max_w);
@@ -743,7 +752,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
         let (snap, pal, s, show_comments, fonts, layout) = {
             let inner = full.borrow();
             let s = inner.candidate_scale.clamp(0.8, 1.6);
-            let fonts = Fonts::new(dc, s);
+            let fonts = Fonts::new(dc, s, inner.candidate_font.as_deref());
             (
                 inner.snapshot.clone(),
                 inner.palette,
@@ -927,7 +936,7 @@ pub fn layout_menu(inner: &UiState, dc: HDC) -> MenuLayout {
     };
     let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05);
     unsafe {
-        let fonts = Fonts::new(dc, s * 1.06);
+        let fonts = Fonts::new(dc, s * 1.06, inner.candidate_font.as_deref());
         let width = (492.0 * s).round() as i32;
         let pad = (20.0 * s).round() as i32;
         let mut layout = MenuLayout {
@@ -1025,7 +1034,7 @@ unsafe fn paint_menu(full: &Rc<RefCell<UiState>>, dc: HDC, uiw: i32, _h: i32) {
                 inner.palette,
                 s,
                 inner.menu_selected,
-                Fonts::new(dc, s * 1.06),
+                Fonts::new(dc, s * 1.06, inner.candidate_font.as_deref()),
             )
         };
         let Some(model) = model else {

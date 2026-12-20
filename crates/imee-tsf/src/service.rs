@@ -262,6 +262,8 @@ impl Inner {
                 right: caret.right,
                 bottom: caret.bottom,
             }),
+            candidate_font: self.settings.candidate_font.clone(),
+            candidate_font_path: self.settings.candidate_font_path.clone(),
             protocol: RENDER_PROTOCOL,
         }
     }
@@ -525,6 +527,10 @@ impl Inner {
         if !self.active {
             return false;
         }
+        // The settings GUI writes settings.json directly (theme, comments,
+        // scale, font). Reload before routing every key so an already-active
+        // application picks up changes without switching IMEs or reopening.
+        self.refresh_settings();
         if self.context_active {
             return false;
         }

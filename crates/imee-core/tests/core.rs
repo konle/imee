@@ -363,6 +363,8 @@ fn settings_round_trip_and_isolated_pipe_names() {
         show_comments: false,
         menu_hotkey: "Control+grave".into(),
         candidate_scale: 1.15,
+        candidate_font: Some("KaiTi".into()),
+        candidate_font_path: Some("D:/Imee/fonts/kai.ttf".into()),
     };
     paths.save_settings(&settings).unwrap();
     let bytes = fs::read(&paths.settings).unwrap();
@@ -418,4 +420,21 @@ fn option_store_round_trips_groups_and_can_be_reset() {
     assert!(cleared.schemas.is_empty());
     fs::write(&path, "not json").unwrap();
     assert!(OptionStore::load(&path).is_err());
+}
+
+#[test]
+fn private_font_import_copies_font_into_install_fonts_directory() {
+    let source = std::path::Path::new(r"C:\Windows\Fonts\simkai.ttf");
+    if !source.is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (dest, family) = imee_core::fonts::import_private_font(source, dir.path()).unwrap();
+    assert_eq!(dest.parent().unwrap(), dir.path().join("fonts"));
+    assert_eq!(fs::read(&dest).unwrap(), fs::read(source).unwrap());
+    assert!(!family.is_empty());
+    assert!(
+        fs::metadata(source).unwrap().len() > 0,
+        "original font stays intact"
+    );
 }

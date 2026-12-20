@@ -53,6 +53,10 @@ Weasel 等成熟前端把常驻职责放在独立服务器进程：宿主内只�
 - **0.1.5 Windows 实验实现**：`imee-core::voice` 通过系统 `System.Speech` 的实机 `zh-CN` 离线听写引擎识别一段语音（Rust 进程不联网），候选右键选择本地识别后，后台线程把文本投递回 TSF 的接收窗口并由 `insert_text` 提交。`imee-cli voice-check` 已验证 `MS-2052-80-DESK`、离线中文模型和 DictationGrammar 可加载；没有采集真实说话音频，因此麦克风端到端准确率、降噪和超时体验尚未验收，也未集成任何 ONNX/Whisper 本地大模型。Android 语音仍未实现。
 - **0.1.6 离线文件转写验收**：新增 `transcribe_wave` 与 `imee-cli voice-transcribe --wav`，用 `SpeechRecognitionEngine.SetInputToWaveFile` 离线处理 PCM WAV。以本机 `Microsoft Huihui Desktop` 合成「今天天气很好」的104730字节 WAV，再由独立 Imee 进程识别，实际输出恰好「今天天气很好」（6字，exit0）。这验证了真实离线识别链路，不采集物理麦克风；真实说话仍待用户体验。
 
+## 0.1.7 外观设置分发与私有字体
+
+`settings.json` 是设置唯一真源；GUI 原子写入。已激活 TSF 宿主在每次按键前重新读取（复用现有 refresh_settings），下一次快照把 `palette/scale/show_comments/candidate_font/candidate_font_path` 发送给独立 UI 宿主，宿主对同一窗口调用重绘。对于已经映射旧版实验 DLL 的进程仍不能注入更新代码，这是二进制热替换边界，不是设置保存问题。第三方字体通过纯 Rust sfnt `name` 表读取族名、原子复制到 `<安装目录>/fonts`，宿主用 `AddFontResourceExW(FR_PRIVATE)` 进程内私有加载，不污染系统字体。
+
 ## Rime 运行时分发
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。

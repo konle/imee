@@ -23,6 +23,10 @@ pub struct RenderState {
     pub palette: String,
     /// Caret rectangle in physical screen coordinates, or None to use cursor.
     pub caret: Option<UiRect>,
+    #[serde(default)]
+    pub candidate_font: Option<String>,
+    #[serde(default)]
+    pub candidate_font_path: Option<String>,
     pub protocol: u32,
 }
 

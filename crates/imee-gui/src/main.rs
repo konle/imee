@@ -5,6 +5,7 @@ use imee_core::catalog::Catalog;
 use imee_core::client::{ensure_daemon, stop_daemon, try_ping};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::deploy::{DeployOptions, DeployReport, deploy, load_report};
+use imee_core::fonts as imee_fonts;
 use imee_core::ipc::connect_pipe;
 use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use imee_core::runtime::{RimeRuntime, detect_runtime};
@@ -62,6 +63,8 @@ struct App {
     toast: Option<(String, bool)>,
     need_inspect: bool,
     tsf_registered: bool,
+    font_choices: Vec<String>,
+    font_filter: String,
 }
 
 impl App {
@@ -103,6 +106,8 @@ impl App {
             toast: None,
             need_inspect: true,
             tsf_registered: tsf_install::is_registered(),
+            font_choices: imee_fonts::system_font_families(),
+            font_filter: String::new(),
         };
         app.refresh();
         app
@@ -1388,6 +1393,117 @@ impl App {
             if ui.input(|i| i.pointer.any_click()) {
                 changed = true;
             }
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+            ui.label(RichText::new("候选窗字体").color(INK).size(14.0).strong());
+            ui.label(
+                RichText::new("从系统已安装字体选择，或导入第三方字体。导入会把字体文件复制到 Imee 安装目录的 fonts\\，原文件不变；不会安装到系统字体目录。设置即时持久化，下一次按键生效。")
+                    .color(MUTED)
+                    .size(11.0),
+            );
+            ui.add_space(5.0);
+            let current_face = self
+                .settings
+                .candidate_font
+                .clone()
+                .unwrap_or_else(|| "Microsoft YaHei UI（默认）".into());
+            let choices = self.font_choices.clone();
+            let mut picked: Option<Option<(String, Option<String>)>> = None;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("candidate_font_picker")
+                    .selected_text(current_face)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                self.settings.candidate_font.is_none(),
+                                "Microsoft YaHei UI（默认）",
+                            )
+                            .clicked()
+                        {
+                            picked = Some(None);
+                        }
+                        let needle = self.font_filter.to_lowercase();
+                        for family in &choices {
+                            if !needle.is_empty() && !family.to_lowercase().contains(&needle) {
+                                continue;
+                            }
+                            let selected = self.settings.candidate_font.as_deref()
+                                == Some(family.as_str())
+                                && self.settings.candidate_font_path.is_none();
+                            if ui.selectable_label(selected, family).clicked() {
+                                picked = Some(Some((family.clone(), None)));
+                            }
+                        }
+                    });
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.font_filter)
+                            .hint_text("查找系统字体…")
+                            .desired_width(150.0),
+                    )
+                    .changed()
+                {}
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("从字体文件导入…").color(INK))
+                            .fill(Color32::from_rgb(239, 233, 224))
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("选择要复制到 Imee 的字体文件")
+                        .add_filter("OpenType / TrueType 字体", &["ttf", "otf", "ttc", "otc"])
+                        .pick_file()
+                    {
+                        let install_dir = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                            .unwrap_or_else(|| self.paths.home.clone());
+                        match imee_fonts::import_private_font(&path, &install_dir) {
+                            Ok((dest, family)) => {
+                                if !self.font_choices.iter().any(|f| f == &family) {
+                                    self.font_choices.push(family.clone());
+                                }
+                                self.toast = Some((
+                                    format!(
+                                        "已复制字体「{family}」到 {}，下一次按键生效。",
+                                        dest.display()
+                                    ),
+                                    true,
+                                ));
+                                picked = Some(Some((family, Some(dest.display().to_string()))));
+                            }
+                            Err(e) => self.toast = Some((format!("导入字体失败：{e}"), false)),
+                        }
+                    }
+                }
+            });
+            if let Some(choice) = picked {
+                match choice {
+                    None => {
+                        self.settings.candidate_font = None;
+                        self.settings.candidate_font_path = None;
+                    }
+                    Some((family, path)) => {
+                        self.settings.candidate_font = Some(family);
+                        self.settings.candidate_font_path = path;
+                    }
+                }
+                changed = true;
+            }
+            if let (Some(family), Some(path)) = (
+                &self.settings.candidate_font,
+                &self.settings.candidate_font_path,
+            ) {
+                ui.label(
+                    RichText::new(format!("当前第三方字体：{family}  ·  {path}"))
+                        .color(ACCENT)
+                        .size(11.0),
+                );
+            }
             ui.add_space(10.0);
             ui.label(RichText::new("菜单快捷键").color(INK).size(13.5).strong());
             ui.horizontal(|ui| {
@@ -1515,7 +1631,7 @@ impl App {
                     });
                 });
             ui.add_space(7.0);
-            ui.label(RichText::new("提示：配色和字号会在下次激活 Imee 输入法时生效（切换一次输入法即可）。菜单由 TSF 服务实时绘制，与这里的预览同源。").color(MUTED).size(11.5));
+            ui.label(RichText::new("提示：配色、字号缩放、注释与字体保存在当前用户 Imee 配置中；0.1.7 起在已激活窗口的下一次按键就会重新读取，无需重开应用或切换输入法。预览为界面配色示意，真实候选由独立宿主绘制。").color(MUTED).size(11.5));
         });
     }
 

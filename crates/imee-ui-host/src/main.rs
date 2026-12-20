@@ -37,6 +37,8 @@ pub struct UiState {
     pub menu_layout: window::MenuLayout,
     pub candidate_scale: f32,
     pub show_comments: bool,
+    pub candidate_font: Option<String>,
+    pub candidate_font_path: Option<String>,
     pub caret: Option<RECT>,
 }
 
@@ -90,6 +92,24 @@ fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
     inner.menu_selected = render.menu_selected;
     inner.candidate_scale = render.scale.clamp(0.72, 1.6);
     inner.show_comments = render.show_comments;
+    inner.candidate_font = render.candidate_font;
+    let font_path = render.candidate_font_path;
+    inner.candidate_font_path = font_path.clone();
+    if let Some(path) = font_path {
+        if std::path::Path::new(&path).is_file() {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                // Private process-scoped registration: third-party fonts are
+                // loaded from Imee's own installed fonts/ copy, never installed
+                // system-wide and never require modifying HKLM.
+                let _ = windows::Win32::Graphics::Gdi::AddFontResourceExW(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    windows::Win32::Graphics::Gdi::FR_PRIVATE,
+                    None,
+                );
+            }
+        }
+    }
     inner.caret = render.caret.map(to_rect);
     if inner.menu.is_some() {
         window::hide_window(inner.candidate_hwnd);
@@ -221,6 +241,8 @@ fn main() {
             menu_layout: Default::default(),
             candidate_scale: 1.0,
             show_comments: true,
+            candidate_font: None,
+            candidate_font_path: None,
             caret: None,
         })
     });
