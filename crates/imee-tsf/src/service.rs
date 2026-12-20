@@ -7,6 +7,9 @@ use imee_core::config::{AppPaths, Settings};
 use imee_core::context_menu::ContextAction;
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
+use imee_core::render_protocol::{
+    HostCommand, HostEvent, MenuHitMsg, RENDER_PROTOCOL, RenderState, UiRect,
+};
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsString, c_void};
 use std::fs::OpenOptions;
@@ -97,6 +100,10 @@ pub struct Inner {
     pub menu_layout: window::MenuLayout,
     pub candidate_scale: f32,
     pub show_comments: bool,
+    /// Disposable out-of-process renderer. Its exe can be replaced while this
+    /// stable shim remains loaded in Explorer/QQ/terminals.
+    host: Option<crate::render_client::UiHost>,
+    host_disabled: bool,
     /// TrackPopupMenuEx runs a nested Win32 message loop; don't route those
     /// keyboard events through Rime while our native context menu is open.
     context_active: bool,
@@ -141,6 +148,8 @@ impl Inner {
                 menu_layout: Default::default(),
                 candidate_scale,
                 show_comments,
+                host: None,
+                host_disabled: false,
                 context_active: false,
                 pending_down: false,
                 pending_up: false,
@@ -213,6 +222,118 @@ impl Inner {
             self.candidate_scale = settings.candidate_scale.clamp(0.8, 1.6);
             self.show_comments = settings.show_comments;
             self.settings = settings;
+        }
+    }
+
+    fn external_ui(&self) -> bool {
+        !self.host_disabled && std::env::var_os("IMEE_LEGACY_GDI").is_none()
+    }
+
+    fn send_host(&mut self, command: &HostCommand) -> bool {
+        if self.host.is_none() {
+            self.host = crate::render_client::UiHost::spawn(self.weak_self.clone(), &self.paths);
+            if self.host.is_none() {
+                self.host_disabled = true;
+                return false;
+            }
+        }
+        let ok = self.host.as_mut().map(|h| h.send(command)).unwrap_or(false);
+        if !ok {
+            // The helper may have been stopped by an upgrader. Drop the broken
+            // pipe and allow the next frame to launch the replacement binary
+            // from disk; keep the stable shim resident in all host processes.
+            self.host = None;
+        }
+        ok
+    }
+
+    fn render_state(&mut self) -> RenderState {
+        let caret = self.caret_rect();
+        RenderState {
+            snapshot: self.snapshot.clone(),
+            menu: self.menu.clone(),
+            menu_selected: self.menu_selected,
+            scale: self.candidate_scale,
+            show_comments: self.show_comments,
+            palette: self.settings.palette.clone(),
+            caret: Some(UiRect {
+                left: caret.left,
+                top: caret.top,
+                right: caret.right,
+                bottom: caret.bottom,
+            }),
+            protocol: RENDER_PROTOCOL,
+        }
+    }
+
+    /// Returns false if the helper is unavailable, so the caller can paint
+    /// in-process on this frame instead of leaving the user with no UI.
+    fn render_host(&mut self) -> bool {
+        let state = self.render_state();
+        if self.send_host(&HostCommand::Render(state)) {
+            true
+        } else {
+            self.host_disabled = true;
+            false
+        }
+    }
+
+    fn hide_menu(&mut self) {
+        if self.external_ui() {
+            if self.host.is_some() {
+                let _ = self.send_host(&HostCommand::HideMenu);
+            }
+        } else {
+            window::hide_window(self.menu_hwnd);
+        }
+    }
+
+    fn hide_candidates(&mut self) {
+        if self.external_ui() {
+            if self.host.is_some() {
+                let _ = self.send_host(&HostCommand::HideCandidate);
+            }
+        } else {
+            window::hide_window(self.candidate_hwnd);
+        }
+    }
+
+    pub(crate) fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::CandidateClick { index } => {
+                if self.menu.is_none() {
+                    self.select_candidate_index(index);
+                }
+            }
+            HostEvent::CandidateContext => {
+                if let Some(model) = self.prepare_context_model() {
+                    let sent = self.send_host(&HostCommand::ContextMenu { model });
+                    log_line(
+                        &self.paths,
+                        &format!("ui host context menu requested sent={sent}"),
+                    );
+                }
+            }
+            HostEvent::MenuClick { hit } => {
+                let hit = match hit {
+                    MenuHitMsg::Schema { index } => MenuHit::Schema { index },
+                    MenuHitMsg::SwitchRow { index } => MenuHit::SwitchRow { index },
+                    MenuHitMsg::ActiveSwitch { index } => MenuHit::ActiveSwitch { index },
+                    MenuHitMsg::SetSwitch { index, state } => MenuHit::SetSwitch { index, state },
+                };
+                self.dispatch_menu_hit(hit);
+            }
+            HostEvent::MenuClose => self.close_menu(),
+            HostEvent::ContextCommand { command } => {
+                log_line(&self.paths, &format!("ui host context command={command}"));
+                let action = imee_core::context_menu::decode_context_command(command);
+                self.finish_context_menu(action);
+            }
+            HostEvent::HostUnavailable { reason } => {
+                log_line(&self.paths, &format!("ui host unavailable: {reason}"));
+                self.host = None;
+                self.host_disabled = true;
+            }
         }
     }
 
@@ -293,7 +414,7 @@ impl Inner {
             return Ok(());
         }
         self.close_menu_silent();
-        window::hide_window(self.candidate_hwnd);
+        self.hide_candidates();
         if let Some(tm) = self.thread_mgr.take() {
             if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
                 let _ = unsafe { km.UnadviseKeyEventSink(self.client_id) };
@@ -320,7 +441,7 @@ impl Inner {
     }
 
     fn close_menu_silent(&mut self) {
-        window::hide_window(self.menu_hwnd);
+        self.hide_menu();
         self.menu = None;
         self.menu_layout = Default::default();
     }
@@ -331,7 +452,7 @@ impl Inner {
                 self.snapshot = snapshot;
             }
         }
-        window::hide_window(self.candidate_hwnd);
+        self.hide_candidates();
     }
 
     pub fn on_thread_focus_changed(&mut self, focus: Option<&ITfContext>) {
@@ -442,13 +563,13 @@ impl Inner {
         if had_commit || self.snapshot.status.composing || self.snapshot.menu.is_some() {
             self.update_candidates();
         } else {
-            window::hide_window(self.candidate_hwnd);
+            self.hide_candidates();
         }
     }
 
     fn update_candidates(&mut self) {
         if self.menu.is_some() {
-            window::hide_window(self.candidate_hwnd);
+            self.hide_candidates();
             return;
         }
         let snap = &self.snapshot;
@@ -464,9 +585,11 @@ impl Inner {
             .unwrap_or(false);
         let show = snap.engine_ready && (has_candidates || (snap.status.composing && has_preedit));
         if show {
-            window::show_candidate_window(self);
+            if !self.external_ui() || !self.render_host() {
+                window::show_candidate_window(self);
+            }
         } else {
-            window::hide_window(self.candidate_hwnd);
+            self.hide_candidates();
         }
     }
 
@@ -538,6 +661,10 @@ impl Inner {
         let Some(index) = self.candidate_layout.hit(x, y) else {
             return;
         };
+        self.select_candidate_index(index);
+    }
+
+    fn select_candidate_index(&mut self, index: usize) {
         match self.rpc(&Request::SelectCandidate { on_page: index }) {
             Some(Response::Key(outcome)) => self.apply_outcome(outcome),
             _ => {}
@@ -551,11 +678,16 @@ impl Inner {
         let Some(hwnd) = self.candidate_hwnd else {
             return None;
         };
+        let model = self.prepare_context_model()?;
+        Some((hwnd, model))
+    }
+
+    fn prepare_context_model(&mut self) -> Option<MenuModel> {
         let Some(Response::Menu(model)) = self.rpc(&Request::GetMenu) else {
             return None;
         };
         self.context_active = true;
-        Some((hwnd, model))
+        Some(model)
     }
 
     /// Second phase, after the native menu returned. Reacquire the state only
@@ -644,7 +776,7 @@ impl Inner {
 
     fn reload_frontend(&mut self) {
         self.close_menu_silent();
-        window::hide_window(self.candidate_hwnd);
+        self.hide_candidates();
         self.refresh_settings();
         // Drop the current engine session; the next key reconnects to the
         // engine with a fresh Rime session and replays persisted switches.
@@ -665,7 +797,7 @@ impl Inner {
             self.close_menu();
             return;
         }
-        window::hide_window(self.candidate_hwnd);
+        self.hide_candidates();
         let response = self.rpc(&Request::GetMenu);
         if let Some(Response::Menu(model)) = response {
             let switch_count = model.switches.len();
@@ -675,12 +807,14 @@ impl Inner {
                 0
             };
             self.menu = Some(model);
-            window::show_menu_window(self);
+            if !self.external_ui() || !self.render_host() {
+                window::show_menu_window(self);
+            }
         }
     }
 
     pub fn close_menu(&mut self) {
-        window::hide_window(self.menu_hwnd);
+        self.hide_menu();
         self.menu = None;
         self.menu_layout = Default::default();
         self.update_candidates();
@@ -745,7 +879,9 @@ impl Inner {
     }
 
     fn redraw_menu(&mut self) {
-        window::invalidate_menu(self.menu_hwnd);
+        if !self.external_ui() || !self.render_host() {
+            window::invalidate_menu(self.menu_hwnd);
+        }
     }
 
     fn activate_menu_selection(&mut self, switch_step: Option<(usize, isize)>) {
@@ -784,7 +920,9 @@ impl Inner {
         if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
             self.snapshot = snapshot;
         }
-        window::show_menu_window(self);
+        if !self.external_ui() || !self.render_host() {
+            window::show_menu_window(self);
+        }
     }
 
     fn menu_select_schema(&mut self, id: String) {
@@ -814,10 +952,14 @@ impl Inner {
     }
 
     pub fn on_menu_click(&mut self, x: i32, y: i32) {
-        let schemas = self.menu.as_ref().map(|m| m.schemas.len()).unwrap_or(0);
         let Some(hit) = self.menu_layout.hit(x, y) else {
             return;
         };
+        self.dispatch_menu_hit(hit);
+    }
+
+    fn dispatch_menu_hit(&mut self, hit: MenuHit) {
+        let schemas = self.menu.as_ref().map(|m| m.schemas.len()).unwrap_or(0);
         match hit {
             MenuHit::Schema { index } => {
                 self.menu_selected = index.min(self.menu_item_count().saturating_sub(1));
@@ -1128,7 +1270,7 @@ fn locate_engine_exe() -> Option<PathBuf> {
     None
 }
 
-fn module_dir() -> Option<PathBuf> {
+pub(crate) fn module_dir() -> Option<PathBuf> {
     let mut module = HMODULE(ptr::null_mut());
     let addr = module_dir as *const () as *const u16;
     unsafe {

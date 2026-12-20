@@ -5,6 +5,7 @@
 //! and YAML-derived menus itself.
 
 mod keys;
+mod render_client;
 mod service;
 mod window;
 

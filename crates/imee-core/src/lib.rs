@@ -12,6 +12,8 @@ pub mod error;
 pub mod ipc;
 pub mod options;
 pub mod protocol;
+#[cfg(windows)]
+pub mod render_protocol;
 pub mod rime;
 pub mod runtime;
 pub mod tsf_install;

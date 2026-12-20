@@ -45,6 +45,16 @@ if (Test-Path -LiteralPath (Join-Path $target "imee-tray.exe")) {
         } catch { }
     }
 }
+if (Test-Path -LiteralPath (Join-Path $target "imee-ui-host.exe")) {
+    # Candidate-window helpers are disposable child processes of TSF hosts.
+    Get-Process imee-ui-host -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ([String]::Equals([IO.Path]::GetFullPath($_.Path), [IO.Path]::GetFullPath((Join-Path $target "imee-ui-host.exe")), [StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch { }
+    }
+}
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ImeeEngine" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ImeeTray" -ErrorAction SilentlyContinue
 
