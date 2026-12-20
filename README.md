@@ -40,11 +40,11 @@ Imee 的做法不同：
 
 ### 方式 A：双击图形安装程序（推荐）
 
-发布产物 **[Imee-Setup-0.3.0-win-x64.exe](dist/Imee-Setup-0.3.0-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+发布产物 **[Imee-Setup-0.4.0-win-x64.exe](dist/Imee-Setup-0.4.0-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
 
 ![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
 
-1. **双击 `Imee-Setup-0.3.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+1. **双击 `Imee-Setup-0.4.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
 2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
    - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
    - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
@@ -72,7 +72,7 @@ Imee 的做法不同：
 
 ### 从旧版原位升级
 
-直接双击新的 `Imee-Setup-0.3.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+直接双击新的 `Imee-Setup-0.4.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
 
 - 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
 - 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
@@ -151,6 +151,15 @@ Imee 的做法不同：
 - **私有字体实机验证并修正**：实际用未安装到系统的开源字体 ZCOOL XiaoWei（6,313,808 字节）验证。过程中发现导入曾优先保存中文本地化 name ID 16，GDI `CreateFontW` 无法按该名匹配而静默回退；已改为优先保存 Windows 英文 legacy name ID 1，并验证系统楷体 simkai 解析为 `KaiTi`、私有字体解析为 `ZCOOL XiaoWei`。独立宿主用 `AddFontResourceExW(FR_PRIVATE)` 加载自身设置的字体文件，系统字体目录未新增该字体。当前可见候选窗经广播后实际改用该字体，和真实 fallback 截图比较有 23,826 个不同像素；没有安装系统字体、没有粘贴/伪造输出。
 - **兼容与迁移边界**：当前 DSH 的 `imee_tsf_0_1_7.dll` 已是外部宿主桥，安装 0.3.0 后可继续通过该旧桥启动真正的 0.3.0 新宿主，由新宿主自读全部外观并响应通知；旧桥不知道未来字段也没关系。仍映射 `imee_tsf_0_1_1.dll` 的 Firefox 与 `imee_tsf_0_1_2.dll` 的 QQ 把旧绘制代码装在自己进程里，需要各正常退出重开一次完成一次性迁移；无需注销 Windows。迁移后的普通外观变化热生效；若将来修改的恰是必需的进程内 TSF 桥逻辑本身，相关应用仍须重启，这是不可消除的系统边界。
 
+### 0.4.0：升级配置、真实预览字体与 Rust/sherpa-onnx 本地语音输入
+
+- **安装器升级读取现有配置**：Setup 先读取当前用户的 `%LOCALAPPDATA%\Imee\settings.json` 中 `wanxiang_path`，验证目录有效后显示为「读取自现有 Imee 配置」；优先于旧 `%APPDATA%\Rime` 自动探测。已有配置指向不存在/损坏目录时保留路径并红色告警，不静默改回旧小狼毫目录；手动更换才改源。
+- **输入体验预览使用真实字体**：GUI 将用户选择的字体文件单独装入 egui 的 `imee-preview-user` 家族，只用于预览的候选正文、注释和预编辑文字，导航/控件保持固定 UI 字体。系统字体通过 HKCU/HKLM 的 Windows Fonts 注册表映射到文件，私有字体直接读取持久化副本；不能加载时明确显示回退原因。真实 144 DPI 桌面下已验证当前「霞鹜文楷等宽」从用户字体目录解析并显示为楷体风格预览。
+- **本地离线语音**：新增独立 Rust `imee-voice-worker.exe`，官方 `sherpa-onnx` 2.0.4 crate 静态链接原生推理库，首版支持 SenseVoice Small INT8 CPU。`cpal`/WASAPI 采集单声道、重采样16 kHz、能量阈值/尾静音自动分段，离线解码后以语义事件交回稳定 TSF 桥的最终文字提交；不驻留 TSF DLL、不经过 Rime 引擎，也完全不调用 Ollama 或网络。
+- **语音配置页**：侧栏新增「04 语音输入」。可设置启用、模型目录（默认 `%LOCALAPPDATA%\Imee\models\sense-voice-int8`）、语言（auto/zh/en/ja/ko/yue）、ITN 标点数字规整、CPU线程、最长聆听、静音结束时间、人声能量阈值和可选输入设备名；全部保存在 `settings.json` 的 `voice` 中，旧配置自动默认。页面提供官方模型下载按钮与本机麦克风测试，状态显示模型路径、识别文字和加载/采集/推理/总耗时。
+- **官方模型按需获取**：点击后从 `k2-fsa/sherpa-onnx` 官方 `asr-models` 下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`，固定校验163002883字节与 SHA-256 `7d1efa…d347e`，临时目录解包验证后复制到用户模型目录，不打包权重进安装器。模型许可证为上游 FunAudioLLM/FunASR 条款，详见官方包 LICENSE 与第三方说明。
+- **边界**：每次右键候选菜单的语音动作启动独立子 worker，当前是单次识别（模型每次加载约1秒，尚非常驻预热服务）。已实测官方中文/英文WAV真实离线输出、官方模型完整下载/校验/解压及真实默认麦克风打开并采集2秒；未在真实麦克风前说中文并验证上屏准确率，需用户在设置页点「测试麦克风识别」或实际右键输入完成硬件/口音验收。
+
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
 - **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。
@@ -166,7 +175,7 @@ Imee 的做法不同：
 
 ### 方式 B：免安装便携运行（开发/调试）
 
-解压 `Imee-0.3.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+解压 `Imee-0.4.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
 
 ```powershell
 # 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
@@ -341,12 +350,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
 2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
 3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
-4. 用 `Compress-Archive` 生成 `dist\Imee-0.3.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.4.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
-   - **`dist\Imee-Setup-0.3.0-win-x64.exe`**：本次要的双击图形安装程序；
-   - `dist\Imee-Setup-0.3.0-win-x64.exe.sha256`；
-   - `dist\Imee-0.3.0-win-x64.zip` 及 `.sha256`；
+   - **`dist\Imee-Setup-0.4.0-win-x64.exe`**：本次要的双击图形安装程序；
+   - `dist\Imee-Setup-0.4.0-win-x64.exe.sha256`；
+   - `dist\Imee-0.4.0-win-x64.zip` 及 `.sha256`；
    - `dist\Imee\`：解压后的便携目录版本。
 
 构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。

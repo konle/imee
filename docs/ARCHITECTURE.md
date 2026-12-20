@@ -77,6 +77,10 @@ Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、
 
 依赖方向固定为：GUI 原子持久化统一设置 → 发出固定注册消息 `Imee.SettingsChanged.v1` → 各独立宿主自行读盘并比较 `RuntimeAppearance` → 仅在归一化外观变化时重载字体、重算布局、重绘可见的候选/菜单。消息只是无数据的唤醒；不需要发件人枚举进程，也不存在某应用专属设置副本。TSF 保留通用按键、候选快照、光标、提交和语义事件；`RenderState` 的旧 palette/scale/comments/font 字段供尚未升级的 helper 回退，`appearance_owner=2` 明示新宿主所有。旧 TSF 启动新宿主时，新宿主仍优先以磁盘为准，所以不需要同步升级所有进程。新增外观字段的变更面只有 core Settings/RuntimeAppearance、GUI、helper，TSF 保持冻结。只有必须进入进程内完成的新 TSF 能力才要求相关应用重启；不通过注入/远程卸载规避 Windows 边界。私有外部字体由 helper 自己以 `AddFontResourceExW(FR_PRIVATE)` 加载；公开 GDI 族名取英文 legacy 名称。
 
+### 0.4.0 配置预览与语音工作进程
+
+安装器优先解析现有 `settings.json` 的 `wanxiang_path`，仅在无配置时回退旧 Rime 默认。GUI 预览用 HKCU 后 HKLM 的字体注册值定位字体文件，将选中字体装入独立 egui 家族；私有字体读持久化副本。语音配置 `Settings.voice` 持久化在统一设置文件。`imee-voice-worker.exe` 是独立进程并用官方 `sherpa-onnx` Rust crate 静态链接推理内核；模型仅由用户按钮按需下载到 `<Imee home>/models/sense-voice-int8`，不走安装器或网络推理。TSF 的 `VoiceInput` 动作在工作线程调用 worker `listen --home <home>`，worker 自读 `voice` 配置，`cpal` WASAPI 采集→混单声道→线性重采样16k→SenseVoice CPU离线解码，stdout 最后一行 JSON 回传纯文本，TSF 通过现有 `VoiceText` 语义事件在活动编辑会话提交。错误通过 `VoiceError` 记录日志。当前每次动作一个短命进程，模型启动约1秒；未来常驻/流式后端可替换 worker 而不改薄桥语义。Ollama 与任何网络服务都不在此语音调用链。
+
 ## Rime 运行时分发
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据。现已把该运行时原样固定在仓库 `vendor/rime/win-x64`：98 个文件、17.85 MiB，`runtime.json` 记录版本、来源、文件大小和逐文件 SHA-256，`rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`。默认 `build.cmd` 只使用 vendored 目录，源码构建发布包不再要求本机另装 Weasel；显式 `-RimeRuntimeDir` 仅作为实验覆盖。最终用户安装包也自带该运行库。它仍是上游预编译二进制，并非从本仓库重编 librime，更没有 Android 二进制；面向未来的正式跨平台发行应固定 `librime` 或与万象官方对齐的 `librime-evo` 源码 commit，在构建流水线各平台编译/校验并附许可证。Android 与 Windows 的二进制不同、共享同一核心语义。

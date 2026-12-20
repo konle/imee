@@ -55,6 +55,15 @@ if (Test-Path -LiteralPath (Join-Path $target "imee-ui-host.exe")) {
         } catch { }
     }
 }
+if (Test-Path -LiteralPath (Join-Path $target "imee-voice-worker.exe")) {
+    Get-Process imee-voice-worker -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ([String]::Equals([IO.Path]::GetFullPath($_.Path), [IO.Path]::GetFullPath((Join-Path $target "imee-voice-worker.exe")), [StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+}
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ImeeEngine" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ImeeTray" -ErrorAction SilentlyContinue
 

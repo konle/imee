@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.3.0", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.4.0", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -323,7 +323,7 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_3_0.dll";
+        private const string VersionedTsfName = "imee_tsf_0_4_0.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -1030,6 +1030,7 @@ namespace ImeeSetup
             string tray = Path.Combine(cfg.InstallDir, "imee-tray.exe");
             string dll = Path.Combine(cfg.InstallDir, VersionedTsfName);
             string gui = Path.Combine(cfg.InstallDir, "imee.exe");
+            string voice = Path.Combine(cfg.InstallDir, "imee-voice-worker.exe");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
             // Stop our own previous GUI/engine in the chosen folder so their
             // executables can be replaced. Graceful engine shutdown first.
@@ -1064,7 +1065,7 @@ namespace ImeeSetup
                 catch (UnauthorizedAccessException) { }
             }
             catch { }
-            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
+            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
             LogLine("✓ 程序、librime 运行时和共享数据已释放。");
 
             Report("注册到 Windows 输入法列表", 28);
@@ -1123,7 +1124,7 @@ namespace ImeeSetup
         private void StopOldProcesses(string installDir)
         {
             string target = Path.GetFullPath(installDir).TrimEnd('\\');
-            foreach (string processName in new string[] { "imee", "imee-engine", "imee-tray", "imee-ui-host" })
+            foreach (string processName in new string[] { "imee", "imee-engine", "imee-tray", "imee-ui-host", "imee-voice-worker" })
             {
                 foreach (Process p in Process.GetProcessesByName(processName))
                 {
