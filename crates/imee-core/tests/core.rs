@@ -365,6 +365,13 @@ fn settings_round_trip_and_isolated_pipe_names() {
         candidate_scale: 1.15,
         candidate_font: Some("KaiTi".into()),
         candidate_font_path: Some("D:/Imee/fonts/kai.ttf".into()),
+        voice: imee_core::config::VoiceSettings {
+            model_dir: Some("D:/Imee/models/sense-voice-int8".into()),
+            language: "zh".into(),
+            num_threads: 6,
+            use_itn: false,
+            ..Default::default()
+        },
     };
     paths.save_settings(&settings).unwrap();
     let bytes = fs::read(&paths.settings).unwrap();

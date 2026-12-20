@@ -25,6 +25,46 @@ pub struct Settings {
     pub candidate_font: Option<String>,
     /// Absolute path of a privately imported font copied into `<install>\fonts`.
     pub candidate_font_path: Option<String>,
+    /// Local, offline speech recognition. Independent of any text LLM.
+    pub voice: VoiceSettings,
+}
+
+/// Persisted settings for Imee's built-in sherpa-onnx worker. Ollama or other
+/// text-generation services are intentionally not part of this voice path.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    /// Directory containing SenseVoice model.int8.onnx and tokens.txt.
+    /// None selects `<Imee home>/models/sense-voice-int8`.
+    pub model_dir: Option<PathBuf>,
+    /// auto, zh, en, ja, ko or yue (SenseVoice language hints).
+    pub language: String,
+    /// Punctuation / inverse text normalization supplied by the ASR model.
+    pub use_itn: bool,
+    pub num_threads: i32,
+    pub max_seconds: f32,
+    pub silence_ms: u32,
+    /// Normalized mono RMS above which a frame is treated as speech.
+    pub speech_rms: f32,
+    /// None uses the system default input device.
+    pub input_device: Option<String>,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_dir: None,
+            language: "auto".into(),
+            use_itn: true,
+            num_threads: 4,
+            max_seconds: 20.0,
+            silence_ms: 800,
+            speech_rms: 0.012,
+            input_device: None,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -41,6 +81,7 @@ impl Default for Settings {
             candidate_scale: 1.0,
             candidate_font: None,
             candidate_font_path: None,
+            voice: VoiceSettings::default(),
         }
     }
 }

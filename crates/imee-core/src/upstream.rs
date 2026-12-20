@@ -499,7 +499,7 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).at(path)?;
     let mut sha = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -520,7 +520,7 @@ impl Drop for TempDir {
     }
 }
 
-fn run_download(curl: &str, url: &str, dest: &Path, max_time: &str) -> Result<()> {
+pub(crate) fn run_download(curl: &str, url: &str, dest: &Path, max_time: &str) -> Result<()> {
     let part = dest.with_extension("part");
     let _ = std::fs::remove_file(&part);
     let status = Command::new(curl)

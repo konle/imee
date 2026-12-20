@@ -16,6 +16,7 @@ use std::ffi::{OsString, c_void};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
@@ -768,10 +769,77 @@ impl Inner {
                 let paths = self.paths.clone();
                 log_line(&paths, "offline voice capture started");
                 std::thread::spawn(move || {
-                    let event = match imee_core::voice::recognize_once(12) {
-                        Ok(text) => HostEvent::VoiceText { text },
+                    let exe = std::env::var_os("IMEE_VOICE_WORKER_EXE")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            module_dir().and_then(|dir| {
+                                [
+                                    dir.join("imee-voice-worker.exe"),
+                                    dir.join("imee-voice-worker"),
+                                ]
+                                .into_iter()
+                                .find(|p| p.is_file())
+                            })
+                        });
+                    let Some(exe) = exe else {
+                        let message =
+                            "找不到 imee-voice-worker.exe，请重新安装或修复 Imee。".to_string();
+                        log_line(&paths, &format!("offline voice unavailable: {message}"));
+                        unsafe {
+                            let raw = Box::into_raw(Box::new(HostEvent::VoiceError { message }));
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                HWND(receiver as *mut _),
+                                0x8000 + 310,
+                                WPARAM(0),
+                                LPARAM(raw as isize),
+                            );
+                        }
+                        return;
+                    };
+                    let event = match std::process::Command::new(&exe)
+                        .arg("listen")
+                        .arg("--home")
+                        .arg(&paths.home)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .creation_flags(0x08000000)
+                        .output()
+                    {
+                        Ok(output) => {
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            match imee_core::voice_local::parse_worker_reply(&stdout) {
+                                Ok(reply) if !reply.text.trim().is_empty() => {
+                                    log_line(
+                                        &paths,
+                                        &format!(
+                                            "local sherpa voice ok load={:.0}ms capture={:.0}ms infer={:.0}ms total={:.0}ms chars={}",
+                                            reply.model_load_ms.unwrap_or_default(),
+                                            reply.capture_ms.unwrap_or_default(),
+                                            reply.inference_ms.unwrap_or_default(),
+                                            reply.total_ms.unwrap_or_default(),
+                                            reply.text.chars().count()
+                                        ),
+                                    );
+                                    HostEvent::VoiceText { text: reply.text }
+                                }
+                                Ok(_) => HostEvent::VoiceError {
+                                    message: "SenseVoice 没有返回可提交的文字。".into(),
+                                },
+                                Err(message) => {
+                                    let stderr = String::from_utf8_lossy(&output.stderr);
+                                    let detail = if message.trim().is_empty() {
+                                        stderr.trim().chars().take(300).collect()
+                                    } else {
+                                        message
+                                    };
+                                    HostEvent::VoiceError { message: detail }
+                                }
+                            }
+                        }
                         Err(e) => HostEvent::VoiceError {
-                            message: e.to_string(),
+                            message: format!("无法启动本地语音 worker：{e}"),
                         },
                     };
                     unsafe {

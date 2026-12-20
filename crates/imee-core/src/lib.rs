@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod tsf_install;
 pub mod upstream;
 pub mod voice;
+pub mod voice_local;
 pub mod workspace;
 
 pub use error::{ImeeError, Result};

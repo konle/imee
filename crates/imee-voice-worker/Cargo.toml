@@ -1,0 +1,17 @@
+[package]
+name = "imee-voice-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline local speech worker for Imee using sherpa-onnx"
+
+[[bin]]
+name = "imee-voice-worker"
+path = "src/main.rs"
+
+[dependencies]
+imee-core = { path = "../imee-core" }
+serde.workspace = true
+serde_json.workspace = true
+sherpa-onnx = { version = "2.0.4", default-features = false, features = ["static"] }
+cpal = "0.16"
