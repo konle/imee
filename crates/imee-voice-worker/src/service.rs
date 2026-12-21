@@ -68,6 +68,7 @@ struct UiModel {
     device: String,
     level: f32,
     elapsed_ms: u64,
+    pending_end: bool,
     changed_at: Option<Instant>,
 }
 
@@ -81,6 +82,7 @@ impl UiModel {
             device: String::new(),
             level: 0.0,
             elapsed_ms: 0,
+            pending_end: false,
             changed_at: None,
         }
     }
@@ -195,11 +197,15 @@ fn paint_overlay(hwnd: HWND) {
         let old_font = SelectObject(mem, HGDIOBJ(font.0));
         let title = match ui.mode {
             Mode::Loading => "正在加载本地语音模型…".to_string(),
-            Mode::Listening => format!(
-                "正在聆听 {:.1}s  ·  再按热键提交，Esc 取消",
+            Mode::Listening if ui.pending_end => format!(
+                "即将提交 {:.1}s  ·  继续说话可接着输入，Esc 取消",
                 ui.elapsed_ms as f32 / 1000.0,
             ),
-            Mode::Finalizing => "正在生成最终文字（SenseVoice 本地 CPU）…".into(),
+            Mode::Listening => format!(
+                "正在聆听 {:.1}s  ·  再按热键立即提交，Esc 取消",
+                ui.elapsed_ms as f32 / 1000.0,
+            ),
+            Mode::Finalizing => "正在生成最终文字（本地 CPU）…".into(),
             Mode::ShowingFinal => format!("✓ {}", ui.message),
             Mode::Error => format!("语音输入不可用：{}", ui.message),
             Mode::Ready => String::new(),
@@ -450,16 +456,20 @@ fn listening_session(
         u.partial.clear();
         u.level = 0.0;
         u.elapsed_ms = 0;
+        u.pending_end = false;
         u.changed_at = Some(Instant::now());
     }
     let started = Instant::now();
+    let online = engine.new_stream();
     let mut checked = 0usize;
     let mut speech_started = false;
     let mut last_voice = Instant::now();
     let mut last_partial_len = 0usize;
     let mut last_partial_at = Instant::now() - Duration::from_secs(2);
     let threshold = engine.voice.speech_rms;
-    let silence = Duration::from_millis(engine.voice.silence_ms as u64);
+    let soft_silence = Duration::from_millis(engine.voice.soft_endpoint_ms as u64);
+    let hard_silence = Duration::from_millis(engine.voice.endpoint_silence_ms as u64);
+    let max_utterance = Duration::from_secs_f32(engine.voice.max_utterance_seconds);
     let mut outcome = "commit";
     loop {
         match cancel_rx.recv_timeout(Duration::from_millis(35)) {
@@ -484,11 +494,18 @@ fn listening_session(
         }
         let now = Instant::now();
         let elapsed = now.duration_since(started);
-        let (rms, len, snapshot) = {
+        let (rms, len, new_native, snapshot) = {
             let Ok(buf) = mono.lock() else { break };
-            let rms = audio_rms(&buf, checked.min(buf.len()));
+            let start = checked.min(buf.len());
+            let rms = audio_rms(&buf, start);
             let len = buf.len();
-            let snapshot = if speech_started
+            let new_native = if online.is_some() {
+                buf[start..len].to_vec()
+            } else {
+                Vec::new()
+            };
+            let snapshot = if online.is_none()
+                && speech_started
                 && len.saturating_sub(last_partial_len) > native_rate as usize / 4
                 && now.duration_since(last_partial_at) >= Duration::from_millis(380)
             {
@@ -496,16 +513,40 @@ fn listening_session(
             } else {
                 None
             };
-            (rms, len, snapshot)
+            (rms, len, new_native, snapshot)
         };
         checked = len;
-        if rms >= threshold {
+        // Hysteresis: starting speech needs the configured threshold, but a
+        // quieter continuation syllable only needs 55% and keeps the same turn.
+        let active_threshold = if speech_started {
+            threshold * 0.55
+        } else {
+            threshold
+        };
+        if rms >= active_threshold {
             speech_started = true;
             last_voice = now;
+            if let Ok(mut u) = ui.lock() {
+                u.pending_end = false;
+            }
+        }
+        if let Some(stream) = online.as_ref() {
+            if !new_native.is_empty() {
+                let pcm = resample_linear(&new_native, native_rate, 16000);
+                let text = engine.feed_stream(stream, &pcm);
+                if !text.is_empty() {
+                    if let Ok(mut u) = ui.lock() {
+                        u.partial = text;
+                    }
+                }
+            }
         }
         if let Ok(mut u) = ui.lock() {
             u.level = u.level * 0.55 + rms * 0.45;
             u.elapsed_ms = elapsed.as_millis() as u64;
+            if speech_started && now.duration_since(last_voice) >= soft_silence {
+                u.pending_end = true;
+            }
         }
         if let Some(samples) = snapshot {
             last_partial_len = len;
@@ -517,13 +558,15 @@ fn listening_session(
                 }
             }
         }
-        if speech_started && now.duration_since(last_voice) >= silence {
+        if speech_started && now.duration_since(last_voice) >= hard_silence {
             break;
         }
-        if elapsed >= Duration::from_secs_f32(engine.voice.max_seconds) {
-            if !speech_started {
-                outcome = "nospeech";
-            }
+        if !speech_started && elapsed >= Duration::from_secs_f32(engine.voice.max_seconds) {
+            outcome = "nospeech";
+            break;
+        }
+        if speech_started && elapsed >= max_utterance {
+            outcome = "max";
             break;
         }
     }
@@ -536,6 +579,7 @@ fn listening_session(
             u.show = false;
             u.partial.clear();
             u.level = 0.0;
+            u.pending_end = false;
         }
         return false;
     }
@@ -549,22 +593,42 @@ fn listening_session(
     if let Ok(mut u) = ui.lock() {
         u.mode = Mode::Finalizing;
         u.level = 0.0;
+        u.pending_end = false;
         u.message = "正在生成最终文字…".into();
     }
-    let native = mono.lock().map(|b| b.clone()).unwrap_or_default();
-    let pcm = resample_linear(&native, native_rate, 16000);
-    let text = match engine.decode(16000, &pcm) {
-        Ok((t, _)) => t,
-        Err(e) => {
-            set_error(ui, e);
-            return false;
+    let text = match online.as_ref() {
+        Some(stream) => match engine.finish_stream(stream) {
+            Ok(t) => t,
+            Err(e) => {
+                set_error(ui, e);
+                return false;
+            }
+        },
+        None => {
+            let native = mono.lock().map(|b| b.clone()).unwrap_or_default();
+            let pcm = resample_linear(&native, native_rate, 16000);
+            match engine.decode(16000, &pcm) {
+                Ok((t, _)) => t,
+                Err(e) => {
+                    set_error(ui, e);
+                    return false;
+                }
+            }
         }
     };
     let delivery = commit_final_text(&text);
     if let Ok(mut u) = ui.lock() {
         u.mode = Mode::ShowingFinal;
         u.partial = text.clone();
-        u.message = format!("{} · SenseVoice 本地识别", delivery.label());
+        u.message = format!(
+            "{} · {}",
+            delivery.label(),
+            if engine.engine_name == "streaming" {
+                "X-ASR 流式 Zipformer 本地识别"
+            } else {
+                "SenseVoice 本地识别"
+            }
+        );
         u.show = true;
         u.changed_at = Some(Instant::now());
     }

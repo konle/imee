@@ -20,7 +20,8 @@ use imee_core::upstream::{
     install_or_update_with_scheme_and_token, load_managed, suggested_scheme, update_status,
 };
 use imee_core::voice_local::{
-    ModelInstallReport, VoiceWorkerReply, inspect_model, install_sensevoice_model,
+    ModelInstallReport, VoiceWorkerReply, effective_engine, inspect_model,
+    install_sensevoice_model, install_streaming_model, model_dir as selected_voice_model_dir,
     parse_worker_reply,
 };
 use imee_core::workspace::{SourceInspection, inspect_source};
@@ -163,12 +164,9 @@ impl App {
             .as_ref()
             .and_then(|m| m.scheme.clone())
             .unwrap_or_else(|| suggested_scheme(&initial_edition).to_string());
-        let voice_model_dir_text = settings
-            .voice
-            .model_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let voice_model_dir_text = selected_voice_model_dir(&paths, &settings.voice)
+            .display()
+            .to_string();
         let ai_api_key_saved = imee_core::ai::load_ai_api_key(&paths).is_some();
         let github_token_saved = has_saved_token(&paths);
         let github_token_status = match load_saved_token(&paths) {
@@ -224,13 +222,9 @@ impl App {
             if let Some(p) = &self.settings.wanxiang_path {
                 self.path_text = p.display().to_string();
             }
-            self.voice_model_dir_text = self
-                .settings
-                .voice
-                .model_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            self.voice_model_dir_text = selected_voice_model_dir(&self.paths, &self.settings.voice)
+                .display()
+                .to_string();
             self.ai_api_key_saved = imee_core::ai::load_ai_api_key(&self.paths).is_some();
         }
         self.inspection =
@@ -387,15 +381,31 @@ impl App {
 
     fn start_voice_model_install(&mut self) {
         let paths = self.paths.clone();
-        let target = self.settings.voice.model_dir.clone();
+        // Auto is the recommended path: clicking download acquires the
+        // streaming model even when an older SenseVoice installation is
+        // currently serving as the compatibility fallback.
+        let streaming = self.settings.voice.engine != "sensevoice";
+        let target = if streaming {
+            self.settings.voice.streaming_model_dir.clone()
+        } else {
+            self.settings.voice.model_dir.clone()
+        };
         let (tx, rx) = channel();
         self.start_task(
-            "正在下载官方 SenseVoice Small INT8 模型（约 155 MiB），校验 SHA-256、解包并安装…",
+            if streaming {
+                "正在下载推荐的 X-ASR 流式 Zipformer INT8 模型（约 128 MiB），校验 SHA-256、解包并安装…"
+            } else {
+                "正在下载 SenseVoice Small INT8 模型（约 155 MiB），校验 SHA-256、解包并安装…"
+            },
             rx,
         );
         std::thread::spawn(move || {
-            let result =
-                install_sensevoice_model(&paths, target.as_deref()).map_err(|e| e.to_string());
+            let result = if streaming {
+                install_streaming_model(&paths, target.as_deref())
+            } else {
+                install_sensevoice_model(&paths, target.as_deref())
+            }
+            .map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::VoiceModelInstalled(result));
         });
     }
@@ -692,12 +702,25 @@ impl App {
                     },
                     TaskOutcome::VoiceModelInstalled(result) => match result {
                         Ok(report) => {
-                            self.settings.voice.model_dir = Some(report.directory.clone());
+                            if report.engine == "streaming" {
+                                self.settings.voice.streaming_model_dir =
+                                    Some(report.directory.clone());
+                                if self.settings.voice.engine == "sensevoice" {
+                                    self.settings.voice.engine = "streaming".into();
+                                }
+                            } else {
+                                self.settings.voice.model_dir = Some(report.directory.clone());
+                            }
                             self.voice_model_dir_text = report.directory.display().to_string();
                             let _ = self.paths.save_settings(&self.settings);
                             let message = if report.installed {
                                 format!(
-                                    "SenseVoice Small INT8 官方模型已下载并通过 SHA-256 校验，安装到 {}",
+                                    "{} 模型已下载并通过 SHA-256 校验，安装到 {}",
+                                    if report.engine == "streaming" {
+                                        "X-ASR 流式 Zipformer INT8"
+                                    } else {
+                                        "SenseVoice Small INT8"
+                                    },
                                     report.directory.display()
                                 )
                             } else {
@@ -3036,7 +3059,7 @@ impl App {
         self.header(
             ui,
             "本地离线语音输入",
-            "独立 Rust worker · sherpa-onnx SenseVoice CPU 本地识别 · 不调用 Ollama 或云端。",
+            "常驻 Rust worker · X-ASR 流式 Zipformer（推荐）与 SenseVoice 双引擎 · 本地离线识别。",
         );
         let busy = self.task_rx.is_some();
         let mut changed = false;
@@ -3114,14 +3137,56 @@ impl App {
                 }
             });
             ui.label(
-                RichText::new("常驻服务由安装器设置为登录启动，拥有全局切换热键和独立的底部悬浮麦克风/实时文字窗：空闲时无需组词，直接按快捷键开始，正在说话时持续显示波形与 SenseVoice 实时草稿；再按一次提交，或停顿达到阈值后自动生成最终文字并提交；聆听期间 Esc 取消，也可点击悬浮窗右侧 × 取消。模型保持热态，首次启动预热约 1 秒。Ollama 与网络不在此语音链路。旧的右键菜单入口仍保留为单次兼容入口。")
+                RichText::new("常驻服务拥有全局热键和底部悬浮麦克风窗：按快捷键开始，直接说话即可流式显示草稿。默认采用软／硬两级停顿：短暂换气只显示“即将提交”，继续说话会接着识别；持续静音达到硬阈值才最终提交。再按一次热键可立即提交，Esc 或悬浮窗 × 取消。语音完全本地离线，不调用云端或 Ollama。")
                     .color(MUTED)
                     .size(11.5),
             );
             ui.add_space(12.0);
+            ui.label(RichText::new("语音识别引擎").color(INK).size(14.0).strong());
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("imee_voice_engine")
+                    .selected_text(match self.settings.voice.engine.as_str() {
+                        "streaming" => "X-ASR 流式 Zipformer INT8（推荐）",
+                        "sensevoice" => "SenseVoice Small INT8（兼容回退）",
+                        _ => "自动（优先流式，已有 SenseVoice 时兼容）",
+                    })
+                    .width(380.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in [
+                            ("auto", "自动（推荐流式；已有 SenseVoice 自动兼容）"),
+                            ("streaming", "X-ASR 流式 Zipformer INT8（推荐）"),
+                            ("sensevoice", "SenseVoice Small INT8（兼容回退）"),
+                        ] {
+                            if ui
+                                .selectable_label(self.settings.voice.engine == id, label)
+                                .clicked()
+                                && self.settings.voice.engine != id
+                            {
+                                self.settings.voice.engine = id.into();
+                                self.voice_model_dir_text =
+                                    selected_voice_model_dir(&self.paths, &self.settings.voice)
+                                        .display()
+                                        .to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(format!(
+                        "当前实际使用：{}",
+                        if effective_engine(&self.paths, &self.settings.voice) == "streaming" {
+                            "X-ASR 流式 Zipformer"
+                        } else {
+                            "SenseVoice 离线整段"
+                        }
+                    ))
+                    .color(ACCENT)
+                    .size(12.0),
+                );
+            });
             ui.label(RichText::new("本地模型目录").color(INK).size(14.0).strong());
             ui.label(
-                RichText::new("留空使用当前用户的默认目录 Imee\\models\\sense-voice-int8；需要该目录直接包含官方包内的 model.int8.onnx 与 tokens.txt。不会读取或调用 Ollama、云端接口。")
+                RichText::new("流式模型需要 encoder.int8.onnx、decoder.onnx、joiner.int8.onnx 与 tokens.txt；SenseVoice 需要 model.int8.onnx 与 tokens.txt。留空使用 Imee\\models 下的对应默认目录；模型不随安装包分发，仅点击下方按钮后从官方地址按固定大小和 SHA-256 下载。")
                     .color(MUTED)
                     .size(11.0),
             );
@@ -3132,12 +3197,17 @@ impl App {
                             .font(FontId::monospace(13.0))
                             .text_color(INK)
                             .desired_width(ui.available_width() - 330.0)
-                            .hint_text("留空 = %LOCALAPPDATA%\\Imee\\models\\sense-voice-int8"),
+                            .hint_text("留空 = Imee\\models 下的默认目录"),
                     )
                     .changed()
                 {
                     let raw = self.voice_model_dir_text.trim().trim_matches('"');
-                    self.settings.voice.model_dir = (!raw.is_empty()).then(|| PathBuf::from(raw));
+                    let value = (!raw.is_empty()).then(|| PathBuf::from(raw));
+                    if effective_engine(&self.paths, &self.settings.voice) == "streaming" {
+                        self.settings.voice.streaming_model_dir = value;
+                    } else {
+                        self.settings.voice.model_dir = value;
+                    }
                     changed = true;
                 }
                 if ui
@@ -3158,12 +3228,16 @@ impl App {
                         }
                     };
                     if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("选择包含 model.int8.onnx 与 tokens.txt 的模型目录")
+                        .set_title("选择包含所选语音引擎模型文件的目录")
                         .set_directory(start)
                         .pick_folder()
                     {
                         self.voice_model_dir_text = dir.display().to_string();
-                        self.settings.voice.model_dir = Some(dir);
+                        if effective_engine(&self.paths, &self.settings.voice) == "streaming" {
+                            self.settings.voice.streaming_model_dir = Some(dir);
+                        } else {
+                            self.settings.voice.model_dir = Some(dir);
+                        }
                         changed = true;
                     }
                 }
@@ -3175,8 +3249,15 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.voice_model_dir_text.clear();
-                    self.settings.voice.model_dir = None;
+                    if effective_engine(&self.paths, &self.settings.voice) == "streaming" {
+                        self.settings.voice.streaming_model_dir = None;
+                    } else {
+                        self.settings.voice.model_dir = None;
+                    }
+                    self.voice_model_dir_text =
+                        selected_voice_model_dir(&self.paths, &self.settings.voice)
+                            .display()
+                            .to_string();
                     changed = true;
                 }
             });
@@ -3188,7 +3269,11 @@ impl App {
                     .strong(),
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("语言").color(INK).size(13.0));
+                ui.label(
+                    RichText::new("语言提示（仅 SenseVoice）")
+                        .color(INK)
+                        .size(13.0),
+                );
                 let current = match self.settings.voice.language.as_str() {
                     "zh" => "中文（普通话）",
                     "en" => "英语",
@@ -3222,7 +3307,7 @@ impl App {
                 if ui
                     .checkbox(
                         &mut self.settings.voice.use_itn,
-                        RichText::new("模型标点与数字规整（ITN）")
+                        RichText::new("SenseVoice 标点与数字规整（ITN）")
                             .color(INK)
                             .size(12.5),
                     )
@@ -3246,7 +3331,7 @@ impl App {
                         .step_by(1.0)
                         .integer()
                         .custom_formatter(|v, _| format!("{:.0} 秒", v))
-                        .text("最长聆听时间 / 等待人声"),
+                        .text("等待开口时间上限（无人声则结束）"),
                 )
                 .changed()
             {
@@ -3254,10 +3339,38 @@ impl App {
             }
             if ui
                 .add(
-                    egui::Slider::new(&mut self.settings.voice.silence_ms, 200..=3000)
+                    egui::Slider::new(&mut self.settings.voice.soft_endpoint_ms, 200..=3000)
                         .step_by(50.0)
                         .custom_formatter(|v, _| format!("{:.0} ms", v))
-                        .text("说话后静音多久自动结束"),
+                        .text("软停顿：进入“即将提交”，继续说话可接着输入"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if self.settings.voice.endpoint_silence_ms <= self.settings.voice.soft_endpoint_ms + 200
+            {
+                self.settings.voice.endpoint_silence_ms =
+                    self.settings.voice.soft_endpoint_ms + 250;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.voice.endpoint_silence_ms, 500..=5000)
+                        .step_by(50.0)
+                        .custom_formatter(|v, _| format!("{:.0} ms", v))
+                        .text("硬停顿：持续静音多久才自动提交"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.voice.max_utterance_seconds, 20.0..=300.0)
+                        .step_by(5.0)
+                        .integer()
+                        .custom_formatter(|v, _| format!("{:.0} 秒", v))
+                        .text("单段最长时长安全上限（建议保持 ≥120 秒）"),
                 )
                 .changed()
             {
@@ -3299,9 +3412,13 @@ impl App {
                     .add_enabled(
                         !busy,
                         egui::Button::new(
-                            RichText::new("从官方下载并安装 SenseVoice Small INT8 模型")
-                                .color(Color32::from_rgb(255, 250, 244))
-                                .strong(),
+                            RichText::new(if self.settings.voice.engine != "sensevoice" {
+                                "下载并安装推荐的 X-ASR 流式 Zipformer INT8 模型（约 128 MiB）"
+                            } else {
+                                "下载并安装 SenseVoice Small INT8 模型（约 155 MiB）"
+                            })
+                            .color(Color32::from_rgb(255, 250, 244))
+                            .strong(),
                         )
                         .fill(ACCENT)
                         .stroke(Stroke::NONE),
@@ -3358,12 +3475,21 @@ impl App {
                     );
                 }
             }
-            ui.label(
-                RichText::new("官方模型包固定为 sherpa-onnx 的 SenseVoice Small INT8（tar.bz2 155.5 MiB，校验大小与 SHA-256 后由系统 tar 解包；提取后 model.int8.onnx 约 228 MiB）。模型权重许可证见官方包内 LICENSE / FunASR 链接，需遵循上游条款；Imee 安装器不内置权重，仅在用户点击后从官方 GitHub Releases 下载。").color(MUTED).size(11.0),
-            );
-            ui.label(
-                RichText::new("推理运行在独立 Rust imee-voice-worker.exe：cpal→WASAPI 采集，混为单声道并按模型要求重采样到 16 kHz，SenseVoice 离线解码；最终只把纯文本交回稳定 TSF 桥。不发送音频到 Ollama、云端或任何网络地址。").color(MUTED).size(11.0),
-            );
+            if status.engine == "streaming" {
+                ui.label(
+                    RichText::new("推荐流式引擎：Wanxiang／X-ASR 480 ms streaming Zipformer transducer（zh-en-punct INT8，2026-06-05）。官方归档 133,895,136 字节，固定 SHA-256；解包约 169 MiB。上游 X-ASR 采用 Apache-2.0，归档 README 将文件归属于 Gilgamesh-J/X-ASR；模型不随 Imee 安装包分发，仅在用户点击后从万象官方 CNB Release 下载。").color(MUTED).size(11.0),
+                );
+                ui.label(
+                    RichText::new("流式推理在常驻 Rust imee-voice-worker.exe 的 CPU 线程增量解码：cpal→WASAPI 采集、单声道重采样到 16 kHz，边说边更新悬浮窗草稿。软停顿只提示即将提交，继续说话不会断开；硬停顿或再次按热键才最终提交一次。音频不上传云端。").color(MUTED).size(11.0),
+                );
+            } else {
+                ui.label(
+                    RichText::new("兼容引擎：官方 SenseVoice Small INT8（tar.bz2 155.5 MiB，固定 SHA-256；解包 model.int8.onnx 约 228 MiB）。权重许可见官方包内 LICENSE／FunASR 链接；Imee 不内置权重。已有 SenseVoice 模型会继续可用，也可切换到推荐流式引擎下载新模型。").color(MUTED).size(11.0),
+                );
+                ui.label(
+                    RichText::new("离线整段推理：录音时累计重识别作为草稿，最终再解码完整缓冲。默认的软／硬两级停顿与继续说话保护同样适用于此引擎；音频不上传云端。").color(MUTED).size(11.0),
+                );
+            }
             if busy {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {

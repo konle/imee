@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.6.4", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.7.0", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -292,6 +292,7 @@ namespace ImeeSetup
         public string WanxiangDir;
         public bool Autostart;
         public bool DesktopShortcut;
+        public bool WanxiangNeedsInstall;
     }
 
     internal class InstallOutcome
@@ -305,6 +306,7 @@ namespace ImeeSetup
         public bool AddedToList;
         public bool EngineStarted;
         public bool Preview;
+        public bool WanxiangNeedsInstall;
     }
 
     internal class CliResult
@@ -323,8 +325,8 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_6_4.dll";
-        private const string VersionedX86TsfName = "imee_tsf_0_6_4_x86.dll";
+        private const string VersionedTsfName = "imee_tsf_0_7_0.dll";
+        private const string VersionedX86TsfName = "imee_tsf_0_7_0_x86.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -540,7 +542,7 @@ namespace ImeeSetup
 
             MakeLabel(pageSelect, "01  /  安装位置", 9.4f, FontStyle.Bold, Theme.Accent, 44, 18, 500, 23);
             MakeLabel(pageSelect, "选择位置，然后交给 Imee。", 22f, FontStyle.Bold, Theme.Ink, 42, 40, 730, 46);
-            MakeLabel(pageSelect, "安装程序会复制所需组件，并由 librime 编译你的万象词库。源词库目录始终只读。", 10f, FontStyle.Regular, Theme.Muted, 44, 91, 732, 28);
+            MakeLabel(pageSelect, "全新安装无需预先准备词库：这里只保存推荐的词库安装位置，完成安装后在 Imee 设置中下载官方最新版。", 9.2f, FontStyle.Regular, Theme.Muted, 44, 91, 732, 28);
 
             RoundedPanel card1 = new RoundedPanel();
             card1.Bounds = new Rectangle(44, 132, 732, 94);
@@ -580,6 +582,13 @@ namespace ImeeSetup
             {
                 legacyWanxiang = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Rime");
                 if (IsWanxiangDirectory(legacyWanxiang)) txtWanxiang.Text = legacyWanxiang;
+                else
+                {
+                    // Fresh machine: recommend a writable managed location.
+                    // Nothing needs to exist there yet; downloading happens
+                    // later from the existing Wanxiang library page.
+                    txtWanxiang.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee", "wanxiang");
+                }
             }
             UpdateWanxiangHint();
 
@@ -770,11 +779,11 @@ namespace ImeeSetup
             bool fromConfigured = SameDirectory(value, configuredWanxiang);
             bool fromLegacy = SameDirectory(value, legacyWanxiang);
             if (lblWanxiangTitle != null)
-                lblWanxiangTitle.Text = fromConfigured ? "万象词库目录  ·  读取自现有 Imee 配置" : (fromLegacy ? "万象词库目录  ·  自动发现" : "万象词库目录  ·  手动指定");
+                lblWanxiangTitle.Text = fromConfigured ? "万象词库目录  ·  读取自现有 Imee 配置" : (IsWanxiangDirectory(value) ? "万象词库目录  ·  使用已有词库（只读）" : "万象词库安装位置  ·  推荐默认值（可修改）");
             if (value.Length == 0)
             {
-                lblWanxiangHint.Text = "请选择解压后的万象 Rime 目录（直接包含 wanxiang_pro.schema.yaml 与 dicts）";
-                lblWanxiangHint.ForeColor = Theme.Muted;
+                lblWanxiangHint.Text = "请输入一个可写的词库安装位置；全新安装无需该目录已存在。";
+                lblWanxiangHint.ForeColor = Theme.Danger;
             }
             else if (fromConfigured && configuredWanxiangInvalid)
             {
@@ -783,12 +792,22 @@ namespace ImeeSetup
             }
             else if (IsWanxiangDirectory(value))
             {
-                lblWanxiangHint.Text = fromConfigured ? "✓ 已读取现有 Imee 配置，升级将保留你的词库位置；部署不会写入这里。" : "✓ 已找到万象方案与 dicts，目录可手动更换；部署不会写入这里。";
+                lblWanxiangHint.Text = fromConfigured ? "✓ 已读取现有 Imee 配置，升级将保留你的词库位置；部署不会写入这里。" : "✓ 已找到万象方案与 dicts，部署只读使用，不会写入这里。";
                 lblWanxiangHint.ForeColor = Theme.Success;
+            }
+            else if (!Directory.Exists(value))
+            {
+                lblWanxiangHint.Text = "✓ 推荐保存此位置；现在无需已有词库。安装完成后在「Imee → 万象词库」下载官方最新版。";
+                lblWanxiangHint.ForeColor = Theme.Accent;
+            }
+            else if (Directory.Exists(value) && Directory.GetFileSystemEntries(value).Length == 0)
+            {
+                lblWanxiangHint.Text = "✓ 空目录可作为托管安装位置；安装完成后在「Imee → 万象词库」下载官方最新版。";
+                lblWanxiangHint.ForeColor = Theme.Accent;
             }
             else
             {
-                lblWanxiangHint.Text = "这里还不是万象词库根目录，请选择直接包含 *.schema.yaml、default.yaml、dicts 的那一层。";
+                lblWanxiangHint.Text = "此目录非空且不是可识别的万象词库；为避免覆盖文件，请改选不存在/空目录，或已有万象根目录。";
                 lblWanxiangHint.ForeColor = Theme.Danger;
             }
         }
@@ -831,12 +850,32 @@ namespace ImeeSetup
             if (install.Length > 205) { error = "安装目录路径过长，请选择较短的路径（建议 205 个字符以内）。"; focus = txtInstall; return false; }
             try { wanxiang = NormalizeDir(txtWanxiang.Text); }
             catch (Exception e) { error = "万象目录不是有效的 Windows 路径：" + e.Message; focus = txtWanxiang; return false; }
-            if (wanxiang.Length == 0) { error = "请指定万象词库目录；双击“浏览…”可选择你的 Rime 文件夹。"; focus = txtWanxiang; return false; }
-            if (!Directory.Exists(wanxiang)) { error = "找不到万象词库目录：" + wanxiang; focus = txtWanxiang; return false; }
-            if (!IsWanxiangDirectory(wanxiang))
+            if (wanxiang.Length == 0) { error = "请填写推荐的万象词库安装位置，或选择已有的万象词库目录。"; focus = txtWanxiang; return false; }
+            if (String.Equals(wanxiang, Path.GetPathRoot(wanxiang).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { error = "词库不能直接安装到磁盘根目录，请选择或输入一个子目录。"; focus = txtWanxiang; return false; }
+            bool configuredInvalid = SameDirectory(wanxiang, configuredWanxiang) && configuredWanxiangInvalid;
+            bool existingWanxiang = IsWanxiangDirectory(wanxiang);
+            bool needsInstall = false;
+            if (!existingWanxiang)
             {
-                error = "该目录不像万象词库根目录：需要 wanxiang*.schema.yaml、default.yaml 和 dicts。若外面包了一层文件夹，请选择里面实际那一层。";
-                focus = txtWanxiang; return false;
+                if (configuredInvalid)
+                {
+                    error = "现有 Imee 配置指向的万象目录不可用。请恢复原目录，或改选有效的万象目录／新的托管安装位置。";
+                    focus = txtWanxiang; return false;
+                }
+                if (!Directory.Exists(wanxiang)) needsInstall = true;
+                else
+                {
+                    try
+                    {
+                        if (Directory.GetFileSystemEntries(wanxiang).Length == 0) needsInstall = true;
+                    }
+                    catch (Exception e) { error = "无法检查词库安装位置：" + e.Message; focus = txtWanxiang; return false; }
+                }
+                if (!needsInstall)
+                {
+                    error = "该目录非空且不像万象词库根目录。为避免覆盖文件，请选择不存在的路径、空目录或有效的万象目录。";
+                    focus = txtWanxiang; return false;
+                }
             }
             if (IsUnder(install, wanxiang) || IsUnder(wanxiang, install))
             {
@@ -846,6 +885,7 @@ namespace ImeeSetup
             cfg = new InstallConfig();
             cfg.InstallDir = install;
             cfg.WanxiangDir = wanxiang;
+            cfg.WanxiangNeedsInstall = needsInstall;
             cfg.Autostart = FindCheck(pageSelect, "chkAuto").Checked;
             cfg.DesktopShortcut = FindCheck(pageSelect, "chkLink").Checked;
             return true;
@@ -1021,10 +1061,11 @@ namespace ImeeSetup
             outcome.WanxiangDir = cfg.WanxiangDir;
             outcome.Autostart = cfg.Autostart;
             outcome.Preview = false;
+            outcome.WanxiangNeedsInstall = cfg.WanxiangNeedsInstall;
             Report("检查安装环境", 2);
             LogLine("Imee 安装程序 · Windows x64");
             LogLine("安装目录：" + cfg.InstallDir);
-            LogLine("万象词库：" + cfg.WanxiangDir + "（只读）");
+            LogLine(cfg.WanxiangNeedsInstall ? "万象词库安装位置（等待下载）：" + cfg.WanxiangDir : "万象词库：" + cfg.WanxiangDir + "（只读）");
             if (!isAdmin) throw new InvalidOperationException("需要管理员权限才能写入安装目录并注册输入法。");
             string cli = Path.Combine(cfg.InstallDir, "imee-cli.exe");
             string engine = Path.Combine(cfg.InstallDir, "imee-engine.exe");
@@ -1110,11 +1151,22 @@ namespace ImeeSetup
                 catch (Exception ex) { LogLine("提示：桌面快捷方式未创建（" + ex.Message + "），不影响输入法。"); }
             }
 
-            Report("部署万象词库 · 首次编译由 librime 完成", 43);
-            LogLine("开始部署万象。首次编译可能需要约 30–60 秒，请不要关闭窗口…");
-            CliResult dep = RunCli(cli, "deploy --wanxiang " + Quote(cfg.WanxiangDir) + " --no-start", delegate(string s) { LogBoth(s, ""); }, 600000);
-            if (dep.ExitCode != 0) throw new InvalidOperationException("万象词库部署失败。" + Tail(dep.All, 1200));
-            LogLine("✓ 万象词库已由 librime 部署，源目录保持不变。");
+            if (cfg.WanxiangNeedsInstall)
+            {
+                Report("保存推荐词库位置 · 安装后下载官方最新版", 43);
+                CliResult savePath = RunCli(cli, "configure-wanxiang --dir " + Quote(cfg.WanxiangDir), delegate(string s) { LogBoth(s, ""); }, 30000);
+                if (savePath.ExitCode != 0) throw new InvalidOperationException("保存词库安装位置失败。" + Tail(savePath.All, 700));
+                LogLine("✓ 已保存词库安装位置：" + cfg.WanxiangDir);
+                LogLine("程序安装已完成；词库尚未下载。打开 Imee 设置 → 万象词库，点击下载官方最新万象即可完成初始化。");
+            }
+            else
+            {
+                Report("部署万象词库 · 首次编译由 librime 完成", 43);
+                LogLine("开始部署万象。首次编译可能需要约 30–60 秒，请不要关闭窗口…");
+                CliResult dep = RunCli(cli, "deploy --wanxiang " + Quote(cfg.WanxiangDir) + " --no-start", delegate(string s) { LogBoth(s, ""); }, 600000);
+                if (dep.ExitCode != 0) throw new InvalidOperationException("万象词库部署失败。" + Tail(dep.All, 1200));
+                LogLine("✓ 万象词库已由 librime 部署，源目录保持不变。");
+            }
 
             Report("启动后台引擎", 92);
             outcome.EngineStarted = StartEngineAsUser(engine);
@@ -1132,7 +1184,9 @@ namespace ImeeSetup
                 LogLine("✓ AI 助手常驻面板已启动：默认 Ctrl+Alt+Space 打开，Ctrl+Alt+I 中英翻译。");
             }
             Report("安装完成", 100);
-            LogLine("安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
+                LogLine(cfg.WanxiangNeedsInstall
+                    ? "安装完成。请打开 Imee 设置 → 万象词库下载官方最新词库；完成前可继续使用原输入法。"
+                    : "安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
             outcome.Success = true;
             return outcome;
         }
@@ -1354,13 +1408,20 @@ namespace ImeeSetup
                 lblStatus1.Text = "✓  程序已安装到  " + result.InstallDir;
                 lblStatus2.Text = result.AddedToList ? "✓  Windows TSF 已注册，并加入当前用户输入法列表" : "✓  Windows TSF 语言配置已登记（列表需确认）";
                 lblStatus2.ForeColor = result.AddedToList ? Theme.Success : Theme.Accent;
-                if (result.EngineStarted) lblStatus3.Text = "✓  万象词库已部署，后台引擎正在运行";
+                if (result.WanxiangNeedsInstall)
+                {
+                    lblStatus3.Text = "✓  已保存推荐词库位置；打开设置后下载官方最新版即可启用中文";
+                    lblStatus3.ForeColor = Theme.Accent;
+                }
+                else if (result.EngineStarted) lblStatus3.Text = "✓  万象词库已部署，后台引擎正在运行";
                 else lblStatus3.Text = "✓  万象词库已部署；引擎将在登录或首次切换时自动启动";
                 lblStatus3.ForeColor = result.EngineStarted ? Theme.Success : Theme.Ink;
                 lblStatus1.ForeColor = Theme.Ink;
-                lblDoneNote.Text = result.Autostart
-                    ? "已启用登录自启动。原始万象词库保持不变；设置与学习记录保存在当前用户的 Imee 数据目录。"
-                    : "原始万象词库保持不变；设置与学习记录保存在当前用户的 Imee 数据目录。";
+                lblDoneNote.Text = result.WanxiangNeedsInstall
+                    ? "Imee 程序已安装。词库尚未下载，请在「万象词库」页完成初始化；完成前可继续使用原有输入法。"
+                    : (result.Autostart
+                        ? "已启用自启动。原始万象词库保持不变；设置与学习记录保存在当前用户的 Imee 数据目录。"
+                        : "原始万象词库保持不变；设置与学习记录保存在当前用户的 Imee 数据目录。");
                 ShowPage(pageDone);
             }
             else

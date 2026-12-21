@@ -476,7 +476,7 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 
 ## 已知边界
 
-- 目前是 **Windows x64**、每组 TSF 线程一个服务实例的原生 TIP；不提供 ARM64、x86 或 Linux/macOS 前端。
+- 目前是 **Windows x64** 主程序加原生 x86 TSF 兼容桥、每组 TSF 线程一个服务实例的原生 TIP；不提供 ARM64 或 Linux/macOS 前端。
 - 应用内不显示带下划线的内联预编辑（composition）；预编辑与候选显示在 Imee 的独立自绘候选窗中，最终中文通过 TSF 编辑会话插入。对绝大多数输入框可用，但需要 IME 内联组合的个别游戏/远程桌面场景可能体验不同。
 - 菜单位置以 TSF 光标矩形为锚点，取不到时回退到鼠标位置；多显示器边缘做了工作区夹取。极多开关的自定义方案会按可用高度缩小菜单，但未实现滚轮长列表。
 - 菜单总开关目前固定识别 `Control+grave`，设置界面只展示不提供修改。各方案开关的动态快捷键来自万象 effective `key_binder.bindings`（当前为上面的 Ctrl+E/T/A/S/G 等），受 Rime 的 `when` 条件约束；Imee 没有另外占用全局热键。未声明 `toggle` 的开关目前只能通过面板切换，但面板切换后的值同样会固化。
@@ -484,6 +484,14 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - `Win+Space`、`Ctrl+Shift`、`Alt+Shift` 是 Windows 自己的输入法/键盘切换机制，Imee 只负责正确注册并被系统列出；不同 Windows 版本或用户自定义按键可能导致列表顺序/循环行为不同。安装器不会强制把 Imee 设为默认输入法。
 - 发布包未签名，SmartScreen 可能在首次运行时提示；这不影响本地构建与使用。发布前如需分发请自行签名。
 - Imee 是独立项目，与 Rime/Weasel/万象官方无隶属关系；商标和第三方许可归各自所有者。
+
+### 0.7.0：全新安装推荐词库位置、X-ASR 流式语音与更自然的断句
+
+- **全新安装不再强制已有词库**：没有现有 Imee 配置或旧 Rime 词库时，安装器推荐可写的托管位置 `%LOCALAPPDATA%\Imee\wanxiang`，可修改到其他不存在或空的目录。点击开始安装只保存计划位置，不访问网络、不要求目录已存在。程序与 TSF 正常安装后，打开 Imee 的「万象词库」页使用已有官方下载／更新功能完成词库初始化；完成前可继续用原输入法。已有有效配置仍优先保留 `<rime-user-dir>` 并只读部署；非空非万象目录继续拒绝以免覆盖。
+- **推荐流式语音引擎**：新增 Wanxiang 官方 CNB Release 的 X-ASR 480 ms streaming Zipformer transducer（zh-en-punct INT8，2026-06-05）。下载前固定校验 133,895,136 字节与 SHA-256 `fa5f63…60bf74`，解压得到 encoder.int8.onnx、decoder.onnx、joiner.int8.onnx、tokens.txt、bpe.model 及官方测试 WAV，安装到 `Imee\models\x-asr-streaming-int8`。模型不随安装包分发，仅在用户点击时下载；上游 X-ASR 为 Apache-2.0，见第三方说明。
+- **真增量草稿**：常驻 worker 使用 sherpa-onnx `OnlineRecognizer` 的 CPU 流式解码，cpal 新采样直接增量送入 16 kHz 识别流，悬浮窗即时更新草稿；最终按热键或端点后只取完整最终结果提交一次。`engine=auto` 在流式模型就绪时优先它；已安装 SenseVoice 的旧用户不会在下载新模型前失效，可继续使用离线兼容引擎，GUI 可显式选择 auto／streaming／sensevoice。
+- **断句保护**：不再用旧的单个 800 ms 尾静音和 20 秒聆听上限直接提交。新默认软停顿 650 ms、硬停顿 1600 ms：软停顿仅在悬浮窗提示“即将提交，继续说话可接着输入”；达到硬停顿才自动提交，期间说话会继续同一段。已开始说话后使用 55% 阈值滞回，轻声尾音不易被切断；再按热键仍立即提交，Esc 取消。等待开口上限仍为 20 秒，单段安全上限独立为 120 秒（可调）；旧设置中的 `silence_ms`／`max_seconds` 保留兼容，新字段自动采用更安全默认值。
+- **验证边界**：Rust worker 已用新模型真实识别归档全部 4 个官方测试 WAV（中英混合、标点输出），并核对安装包哈希；自动端点逻辑通过编译和默认值迁移测试，真实麦克风长时间口述仍建议用户用设置页测试或实际使用验收。流式模型原始输出可能在英文词与中文之间保留空格，最终准确率／延迟以本机实测为准。
 
 ## License
 

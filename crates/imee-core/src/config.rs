@@ -91,6 +91,11 @@ impl Default for AiSettings {
 #[serde(default)]
 pub struct VoiceSettings {
     pub enabled: bool,
+    /// "auto" prefers the streaming model when installed, otherwise uses an
+    /// existing SenseVoice installation. "streaming" and "sensevoice" pin one.
+    pub engine: String,
+    /// Directory for the Wanxiang/X-ASR streaming Zipformer package.
+    pub streaming_model_dir: Option<PathBuf>,
     /// Directory containing SenseVoice model.int8.onnx and tokens.txt.
     /// None selects `<Imee home>/models/sense-voice-int8`.
     pub model_dir: Option<PathBuf>,
@@ -100,7 +105,14 @@ pub struct VoiceSettings {
     pub use_itn: bool,
     pub num_threads: i32,
     pub max_seconds: f32,
+    /// Legacy single trailing-silence value kept for settings compatibility.
     pub silence_ms: u32,
+    /// Enter a visible "about to submit" grace period after this much silence.
+    pub soft_endpoint_ms: u32,
+    /// Commit only after this much continuous trailing silence (or hotkey).
+    pub endpoint_silence_ms: u32,
+    /// Safety limit for one utterance after speech has started.
+    pub max_utterance_seconds: f32,
     /// Normalized mono RMS above which a frame is treated as speech.
     pub speech_rms: f32,
     /// None uses the system default input device.
@@ -113,12 +125,17 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            engine: "auto".into(),
+            streaming_model_dir: None,
             model_dir: None,
             language: "auto".into(),
             use_itn: true,
             num_threads: 4,
             max_seconds: 20.0,
             silence_ms: 800,
+            soft_endpoint_ms: 650,
+            endpoint_silence_ms: 1600,
+            max_utterance_seconds: 120.0,
             speech_rms: 0.012,
             input_device: None,
             hotkey: "Ctrl+Alt+V".into(),

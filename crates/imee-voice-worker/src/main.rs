@@ -7,8 +7,13 @@
 mod service;
 
 use imee_core::config::{AppPaths, VoiceSettings};
-use imee_core::voice_local::{VoiceWorkerReply, inspect_model, install_sensevoice_model};
-use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineSenseVoiceModelConfig, Wave};
+use imee_core::voice_local::{
+    VoiceWorkerReply, inspect_model, install_sensevoice_model, install_streaming_model,
+};
+use sherpa_onnx::{
+    OfflineRecognizer, OfflineRecognizerConfig, OfflineSenseVoiceModelConfig, OnlineRecognizer,
+    OnlineRecognizerConfig, OnlineStream, OnlineTransducerModelConfig, Wave,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,7 +34,7 @@ impl Cli {
                     flags.push((k.to_string(), Some(v.to_string())));
                 } else if matches!(
                     rest,
-                    "home" | "dir" | "wav" | "max-seconds" | "listen-timeout"
+                    "home" | "dir" | "wav" | "max-seconds" | "listen-timeout" | "engine"
                 ) {
                     flags.push((rest.to_string(), it.next()));
                 } else {
@@ -64,6 +69,9 @@ fn emit(reply: &VoiceWorkerReply) {
 }
 
 fn normalized_voice(mut voice: VoiceSettings) -> VoiceSettings {
+    if !matches!(voice.engine.as_str(), "auto" | "streaming" | "sensevoice") {
+        voice.engine = "auto".into();
+    }
     voice.num_threads = voice.num_threads.clamp(1, 32);
     voice.max_seconds = if voice.max_seconds.is_finite() {
         voice.max_seconds.clamp(2.0, 120.0)
@@ -71,6 +79,24 @@ fn normalized_voice(mut voice: VoiceSettings) -> VoiceSettings {
         20.0
     };
     voice.silence_ms = voice.silence_ms.clamp(200, 5000);
+    voice.soft_endpoint_ms = if voice.soft_endpoint_ms == 0 {
+        650
+    } else {
+        voice.soft_endpoint_ms.clamp(200, 3500)
+    };
+    voice.endpoint_silence_ms = if voice.endpoint_silence_ms == 0 {
+        1600
+    } else {
+        voice
+            .endpoint_silence_ms
+            .clamp(voice.soft_endpoint_ms + 200, 6000)
+    };
+    voice.max_utterance_seconds =
+        if voice.max_utterance_seconds.is_finite() && voice.max_utterance_seconds > 0.0 {
+            voice.max_utterance_seconds.clamp(10.0, 600.0)
+        } else {
+            120.0
+        };
     voice.speech_rms = if voice.speech_rms.is_finite() {
         voice.speech_rms.clamp(0.0005, 0.5)
     } else {
@@ -85,8 +111,14 @@ fn normalized_voice(mut voice: VoiceSettings) -> VoiceSettings {
     voice
 }
 
+enum Backend {
+    Offline(OfflineRecognizer),
+    Streaming(OnlineRecognizer),
+}
+
 struct Engine {
-    recognizer: OfflineRecognizer,
+    backend: Backend,
+    engine_name: &'static str,
     voice: VoiceSettings,
 }
 
@@ -102,8 +134,40 @@ impl Engine {
         if !status.ready {
             return Err(status.message);
         }
-        let model = status.model.ok_or("缺少模型文件")?;
         let tokens = status.tokens.ok_or("缺少 tokens.txt")?;
+        if status.engine == "streaming" {
+            let dir = &status.directory;
+            let encoder = dir.join("encoder.int8.onnx");
+            let decoder = dir.join("decoder.onnx");
+            let joiner = dir.join("joiner.int8.onnx");
+            let mut config = OnlineRecognizerConfig::default();
+            config.model_config.transducer = OnlineTransducerModelConfig {
+                encoder: Some(path_string(&encoder)),
+                decoder: Some(path_string(&decoder)),
+                joiner: Some(path_string(&joiner)),
+            };
+            config.model_config.tokens = Some(path_string(&tokens));
+            config.model_config.num_threads = voice.num_threads;
+            config.model_config.provider = Some("cpu".into());
+            config.model_config.debug = false;
+            config.decoding_method = Some("greedy_search".into());
+            config.max_active_paths = 4;
+            // Imee owns the soft/hard endpoint policy from microphone energy
+            // and silence timing; disable a second hidden model endpoint.
+            config.enable_endpoint = false;
+            let recognizer = OnlineRecognizer::create(&config).ok_or_else(|| {
+                format!("sherpa-onnx 无法加载 X-ASR 流式模型：{}", encoder.display())
+            })?;
+            return Ok((
+                Self {
+                    backend: Backend::Streaming(recognizer),
+                    engine_name: "streaming",
+                    voice,
+                },
+                millis(started.elapsed()),
+            ));
+        }
+        let model = status.model.ok_or("缺少模型文件")?;
         let mut config = OfflineRecognizerConfig::default();
         config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
             model: Some(path_string(&model)),
@@ -116,18 +180,79 @@ impl Engine {
         config.model_config.debug = false;
         let recognizer = OfflineRecognizer::create(&config)
             .ok_or_else(|| format!("sherpa-onnx 无法加载 SenseVoice 模型：{}", model.display()))?;
-        Ok((Self { recognizer, voice }, millis(started.elapsed())))
+        Ok((
+            Self {
+                backend: Backend::Offline(recognizer),
+                engine_name: "sensevoice",
+                voice,
+            },
+            millis(started.elapsed()),
+        ))
+    }
+
+    fn new_stream(&self) -> Option<OnlineStream> {
+        match &self.backend {
+            Backend::Streaming(recognizer) => Some(recognizer.create_stream()),
+            Backend::Offline(_) => None,
+        }
+    }
+
+    fn feed_stream(&self, stream: &OnlineStream, samples_16k: &[f32]) -> String {
+        let Backend::Streaming(recognizer) = &self.backend else {
+            return String::new();
+        };
+        stream.accept_waveform(16000, samples_16k);
+        while recognizer.is_ready(stream) {
+            recognizer.decode(stream);
+        }
+        recognizer
+            .get_result(stream)
+            .map(|r| r.text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn finish_stream(&self, stream: &OnlineStream) -> Result<String, String> {
+        let Backend::Streaming(recognizer) = &self.backend else {
+            return Err("当前不是流式模型".into());
+        };
+        stream.input_finished();
+        while recognizer.is_ready(stream) {
+            recognizer.decode(stream);
+        }
+        let text = recognizer
+            .get_result(stream)
+            .map(|r| r.text.trim().to_string())
+            .unwrap_or_default();
+        if text.is_empty() {
+            Err("没有识别到可提交的文字，请靠近麦克风重试。".into())
+        } else {
+            Ok(text)
+        }
     }
 
     fn decode(&self, sample_rate: i32, samples: &[f32]) -> Result<(String, f64), String> {
         let started = Instant::now();
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(sample_rate, samples);
-        self.recognizer.decode(&stream);
-        let result = stream
-            .get_result()
-            .ok_or_else(|| "SenseVoice 推理没有返回结果".to_string())?;
-        let text = result.text.trim().to_string();
+        let text = match &self.backend {
+            Backend::Offline(recognizer) => {
+                let stream = recognizer.create_stream();
+                stream.accept_waveform(sample_rate, samples);
+                recognizer.decode(&stream);
+                let result = stream
+                    .get_result()
+                    .ok_or_else(|| "SenseVoice 推理没有返回结果".to_string())?;
+                result.text.trim().to_string()
+            }
+            Backend::Streaming(_) => {
+                let stream = self.new_stream().ok_or("流式模型未加载")?;
+                let pcm = if sample_rate == 16000 {
+                    samples.to_vec()
+                } else {
+                    resample_linear(samples, sample_rate as u32, 16000)
+                };
+                self.feed_stream(&stream, &pcm);
+                self.finish_stream(&stream)?
+            }
+        };
         if text.is_empty() {
             return Err("没有识别到可提交的文字，请靠近麦克风重试。".into());
         }
@@ -137,6 +262,14 @@ impl Engine {
 
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn backend_name(engine: &str) -> String {
+    if engine == "streaming" {
+        "sherpa_onnx_x_asr_streaming_zipformer_int8_cpu".into()
+    } else {
+        "sherpa_onnx_sense_voice_cpu".into()
+    }
 }
 
 fn run_transcribe_wav(cli: &Cli) -> Result<VoiceWorkerReply, String> {
@@ -150,7 +283,11 @@ fn run_transcribe_wav(cli: &Cli) -> Result<VoiceWorkerReply, String> {
     Ok(VoiceWorkerReply {
         ok: true,
         text,
-        backend: Some("sherpa_onnx_sense_voice_cpu".into()),
+        backend: Some(if engine.engine_name == "streaming" {
+            "sherpa_onnx_x_asr_streaming_zipformer_int8_cpu".into()
+        } else {
+            "sherpa_onnx_sense_voice_cpu".into()
+        }),
         model_load_ms: Some(load_ms),
         inference_ms: Some(inference_ms),
         audio_ms: Some(audio_ms),
@@ -358,7 +495,7 @@ fn run_listen(cli: &Cli) -> Result<VoiceWorkerReply, String> {
     Ok(VoiceWorkerReply {
         ok: true,
         text,
-        backend: Some("sherpa_onnx_sense_voice_cpu".into()),
+        backend: Some(backend_name(engine.engine_name)),
         model_load_ms: Some(load_ms),
         capture_ms: Some(capture_ms),
         inference_ms: Some(inference_ms),
@@ -395,7 +532,7 @@ fn main() {
             if status.ready {
                 Ok(VoiceWorkerReply {
                     ok: true,
-                    backend: Some("sherpa_onnx_sense_voice_cpu".into()),
+                    backend: Some(backend_name(&status.engine)),
                     ..Default::default()
                 })
             } else {
@@ -404,7 +541,17 @@ fn main() {
         }
         "download-model" => {
             let paths = cli.paths();
-            match install_sensevoice_model(&paths, cli.value("dir").map(PathBuf::from).as_deref()) {
+            let settings = paths.load_settings().unwrap_or_default();
+            let voice = normalized_voice(settings.voice);
+            let streaming = imee_core::voice_local::effective_engine(&paths, &voice) == "streaming"
+                || cli.value("engine") == Some("streaming");
+            let target = cli.value("dir").map(PathBuf::from);
+            let result = if streaming {
+                install_streaming_model(&paths, target.as_deref())
+            } else {
+                install_sensevoice_model(&paths, target.as_deref())
+            };
+            match result {
                 Ok(report) => {
                     println!(
                         "{}",

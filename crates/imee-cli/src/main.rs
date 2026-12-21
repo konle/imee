@@ -630,6 +630,32 @@ fn main() {
             true
         }
         "inspect" => cmd_inspect(&args),
+        "configure-wanxiang" => {
+            let Some(dir) = args.value("dir").map(PathBuf::from) else {
+                eprintln!("请使用 --dir <词库安装位置> 保存推荐目录。");
+                std::process::exit(1);
+            };
+            let paths = args.paths();
+            match paths.load_settings() {
+                Ok(mut settings) => {
+                    settings.wanxiang_path = Some(dir.clone());
+                    match paths.save_settings(&settings) {
+                        Ok(()) => {
+                            println!("已保存万象词库位置：{}（尚未下载词库）", dir.display());
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("保存万象词库位置失败：{e}");
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("读取现有设置失败，未覆盖配置：{e}");
+                    false
+                }
+            }
+        }
         "deploy" => cmd_deploy(&args),
         "doctor" => cmd_doctor(&args),
         "probe" => cmd_probe(&args),
