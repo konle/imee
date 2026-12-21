@@ -1,6 +1,7 @@
 //! Stable TSF-side client of the disposable `imee-ui-host.exe` renderer.
 
 use crate::service::{Inner, log_line};
+use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::render_protocol::{HostCommand, HostEvent};
 use imee_core::voice_service::{VOICE_FINAL_MAGIC, VOICE_RECEIVER_CLASS};
 use std::cell::RefCell;
@@ -10,6 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
 use std::rc::Weak;
+use std::time::Duration;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -23,9 +25,18 @@ use windows::core::w;
 const WM_HOST_EVENT: u32 = WM_APP + 310;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+enum HostLink {
+    /// Desktop fallback: one disposable child per TSF instance, connected over
+    /// inherited stdin/stdout pipes.
+    Child { child: Child, stdin: ChildStdin },
+    /// Normal path, including restricted AppContainer/modern hosts: a
+    /// desktop-owned broker already has desktop launch rights and multiplexes
+    /// isolated renderer children over a per-home named pipe.
+    Broker { endpoint: PipeEndpoint },
+}
+
 pub struct UiHost {
-    child: Child,
-    stdin: ChildStdin,
+    link: HostLink,
     receiver: HWND,
 }
 
@@ -100,6 +111,32 @@ fn host_executable() -> Option<std::path::PathBuf> {
     crate::service::locate_bundled_binary(&["imee-ui-host.exe", "imee-ui-host"])
 }
 
+/// Transfer ownership of one event to the receiver window. The window proc
+/// reclaims it on WM_HOST_EVENT; on a failed post this thread reclaims it.
+fn deliver_host_event(receiver_addr: usize, event: HostEvent) -> bool {
+    if receiver_addr == 0 {
+        // Display-only session: no event window could be created in this
+        // host. Keep draining the event pipe so the renderer never blocks.
+        drop(event);
+        return true;
+    }
+    let ptr = Box::into_raw(Box::new(event));
+    unsafe {
+        if PostMessageW(
+            HWND(receiver_addr as *mut _),
+            WM_HOST_EVENT,
+            WPARAM(0),
+            LPARAM(ptr as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(ptr));
+            return false;
+        }
+    }
+    true
+}
+
 impl UiHost {
     pub fn spawn(weak: Weak<RefCell<Inner>>, paths: &imee_core::config::AppPaths) -> Option<Self> {
         let exe = match host_executable() {
@@ -120,7 +157,7 @@ impl UiHost {
         unsafe {
             RegisterClassExW(&wc);
         }
-        let receiver = unsafe {
+        let receiver = match unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
@@ -135,10 +172,78 @@ impl UiHost {
                 hinst,
                 None,
             )
+        } {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                log_line(
+                    paths,
+                    &format!(
+                        "ui host event receiver unavailable: {error}; rendering display-only through the broker"
+                    ),
+                );
+                HWND(ptr::null_mut())
+            }
+        };
+        if !receiver.0.is_null() {
+            let raw = Box::into_raw(Box::new(weak));
+            set_receiver_user_data(receiver, raw as isize);
         }
-        .ok()?;
-        let raw = Box::into_raw(Box::new(weak));
-        set_receiver_user_data(receiver, raw as isize);
+
+        // Prefer the desktop broker. A modern packaged TSF host may be able to
+        // reach this named pipe while being unable to CreateProcess a desktop
+        // renderer itself. If no broker is running, ask the host executable to
+        // start one (works from ordinary desktop hosts), then retry.
+        let pipe_name = paths.render_pipe_name();
+        let mut broker = connect_pipe(&pipe_name, Duration::ZERO).ok();
+        if broker.is_none() {
+            let _ = Command::new(&exe)
+                .arg("--broker")
+                .arg("--home")
+                .arg(&paths.home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW | 0x00000008) // DETACHED_PROCESS
+                .spawn();
+            broker = connect_pipe(&pipe_name, Duration::from_millis(1800)).ok();
+        }
+        if let Some(mut commands) = broker {
+            let Ok(event_pipe) = commands.recv::<String>() else {
+                unsafe {
+                    let _ = DestroyWindow(receiver);
+                }
+                return None;
+            };
+            let Ok(mut events) = connect_pipe(&event_pipe, Duration::from_secs(2)) else {
+                unsafe {
+                    let _ = DestroyWindow(receiver);
+                }
+                return None;
+            };
+            let receiver_addr = receiver.0 as usize;
+            let log_paths = paths.clone();
+            std::thread::spawn(move || {
+                loop {
+                    match events.recv::<HostEvent>() {
+                        Ok(event) => {
+                            if !deliver_host_event(receiver_addr, event) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                log_line(&log_paths, "renderer broker session closed");
+            });
+            log_line(paths, "ui host connected via desktop renderer broker");
+            return Some(Self {
+                link: HostLink::Broker { endpoint: commands },
+                receiver,
+            });
+        }
+
+        // Compatibility fallback for development builds and desktops without
+        // the resident broker. Restricted hosts normally never reach here.
         let mut child = match Command::new(&exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -163,39 +268,33 @@ impl UiHost {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 match serde_json::from_str::<HostEvent>(&line) {
-                    Ok(event) => unsafe {
-                        let ptr = Box::into_raw(Box::new(event));
-                        if PostMessageW(
-                            HWND(receiver_addr as *mut _),
-                            WM_HOST_EVENT,
-                            WPARAM(0),
-                            LPARAM(ptr as isize),
-                        )
-                        .is_err()
-                        {
-                            drop(Box::from_raw(ptr));
+                    Ok(event) => {
+                        if !deliver_host_event(receiver_addr, event) {
                             break;
                         }
-                    },
+                    }
                     Err(e) => log_line(&log_paths, &format!("ui host event rejected: {e}")),
                 }
             }
         });
         log_line(paths, &format!("ui host started pid={}", child.id()));
         Some(Self {
-            child,
-            stdin,
+            link: HostLink::Child { child, stdin },
             receiver,
         })
     }
 
     pub fn send(&mut self, command: &HostCommand) -> bool {
-        let Ok(mut line) = serde_json::to_string(command) else {
-            return false;
-        };
-        line.push('\n');
-        let ok = self.stdin.write_all(line.as_bytes()).is_ok() && self.stdin.flush().is_ok();
-        ok
+        match &mut self.link {
+            HostLink::Child { stdin, .. } => {
+                let Ok(mut line) = serde_json::to_string(command) else {
+                    return false;
+                };
+                line.push('\n');
+                stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+            }
+            HostLink::Broker { endpoint } => endpoint.send(command).is_ok(),
+        }
     }
 
     pub fn receiver_addr(&self) -> usize {
@@ -216,8 +315,10 @@ fn set_receiver_user_data(hwnd: HWND, raw: isize) {
 impl Drop for UiHost {
     fn drop(&mut self) {
         let _ = self.send(&HostCommand::Shutdown);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let HostLink::Child { child, .. } = &mut self.link {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         // This receiver is a top-level window owned by the disposable host
         // generation. Earlier builds leaked it, which would let a broadcast
         // final voice text be delivered more than once in the same app.

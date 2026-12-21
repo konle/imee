@@ -13,6 +13,7 @@ pub mod engine;
 pub mod error;
 pub mod fonts;
 pub mod github_auth;
+pub mod instance;
 pub mod ipc;
 pub mod options;
 pub mod protocol;

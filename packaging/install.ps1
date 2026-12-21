@@ -45,7 +45,7 @@ $resolvedSource = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\')
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $resolvedTarget = (Resolve-Path -LiteralPath $InstallDir).Path.TrimEnd('\')
 if ($resolvedSource -ne $resolvedTarget) {
-    $items = @("imee.exe", "imee-cli.exe", "imee-engine.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-tray.exe", "imee-ui-host.exe", "imee_tsf.dll", "imee_tsf_0_7_0_x86.dll", "rime.dll", "data", "packaging", "uninstall.ps1", "install.ps1", "THIRD_PARTY_NOTICES.md", "README.md")
+    $items = @("imee.exe", "imee-cli.exe", "imee-engine.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-tray.exe", "imee-ui-host.exe", "imee_tsf.dll", "imee_tsf_0_8_0_x86.dll", "rime.dll", "data", "packaging", "uninstall.ps1", "install.ps1", "THIRD_PARTY_NOTICES.md", "README.md")
     foreach ($item in $items) {
         $from = Join-Path $SourceDir $item
         if (Test-Path -LiteralPath $from) {
@@ -73,6 +73,10 @@ $engine = Join-Path $InstallDir "imee-engine.exe"
 $homeDir = Join-Path $env:LOCALAPPDATA "Imee"
 Set-ItemProperty -Path $runKey -Name "ImeeEngine" -Value ('"' + $engine + '" --home "' + $homeDir + '"')
 $tray = Join-Path $InstallDir "imee-tray.exe"
+$uiHost = Join-Path $InstallDir "imee-ui-host.exe"
+if (Test-Path -LiteralPath $uiHost) {
+    Set-ItemProperty -Path $runKey -Name "ImeeUiHost" -Value ('"' + $uiHost + '" --broker --home "' + $homeDir + '"')
+}
 if (Test-Path -LiteralPath $tray) {
     Set-ItemProperty -Path $runKey -Name "ImeeTray" -Value ('"' + $tray + '" --home "' + $homeDir + '"')
     Start-Process -FilePath $tray -ArgumentList @("--home", $homeDir) -ErrorAction SilentlyContinue

@@ -12,7 +12,9 @@ use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -63,6 +65,42 @@ fn home_from_args() -> AppPaths {
         }
     }
     AppPaths::discover()
+}
+
+/// Keep the desktop renderer broker available before any TSF host activates.
+/// Restricted modern hosts can talk to its named pipe but cannot launch a
+/// desktop helper themselves. The broker owns a per-home mutex, so a duplicate
+/// launch from the Run key or a second tray is a harmless immediate no-op.
+fn ensure_render_broker(paths: &AppPaths) {
+    let exe = std::env::var_os("IMEE_UI_HOST_EXE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(|dir| dir.join("imee-ui-host.exe")))
+                .filter(|path| path.is_file())
+        });
+    let Some(exe) = exe else {
+        log(paths, "renderer broker skipped: imee-ui-host.exe not found");
+        return;
+    };
+    match Command::new(&exe)
+        .arg("--broker")
+        .arg("--home")
+        .arg(&paths.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000 | 0x00000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
+        .spawn()
+    {
+        Ok(_) => log(
+            paths,
+            &format!("renderer broker ensured: {}", exe.display()),
+        ),
+        Err(error) => log(paths, &format!("renderer broker launch failed: {error}")),
+    }
 }
 
 fn with_engine(
@@ -268,6 +306,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &paths,
         &format!("starting imee-tray home={}", paths.home.display()),
     );
+    ensure_render_broker(&paths);
     let hmodule = unsafe { GetModuleHandleW(None)? };
     let hinst = HINSTANCE(hmodule.0);
     let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };

@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.7.0", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.8.0", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -325,8 +325,8 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_7_0.dll";
-        private const string VersionedX86TsfName = "imee_tsf_0_7_0_x86.dll";
+        private const string VersionedTsfName = "imee_tsf_0_8_0.dll";
+        private const string VersionedX86TsfName = "imee_tsf_0_8_0_x86.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -1075,6 +1075,7 @@ namespace ImeeSetup
             string gui = Path.Combine(cfg.InstallDir, "imee.exe");
             string voice = Path.Combine(cfg.InstallDir, "imee-voice-worker.exe");
             string aiHost = Path.Combine(cfg.InstallDir, "imee-ai-host.exe");
+            string uiHost = Path.Combine(cfg.InstallDir, "imee-ui-host.exe");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
             // Stop our own previous GUI/engine in the chosen folder so their
             // executables can be replaced. Graceful engine shutdown first.
@@ -1130,6 +1131,7 @@ namespace ImeeSetup
                     if (File.Exists(tray)) run.SetValue("ImeeTray", Quote(tray) + " --home " + Quote(home), RegistryValueKind.String);
                     if (File.Exists(voice)) run.SetValue("ImeeVoice", Quote(voice) + " serve --home " + Quote(home), RegistryValueKind.String);
                     if (File.Exists(aiHost)) run.SetValue("ImeeAi", Quote(aiHost), RegistryValueKind.String);
+                    if (File.Exists(uiHost)) run.SetValue("ImeeUiHost", Quote(uiHost) + " --broker --home " + Quote(home), RegistryValueKind.String);
                 }
                 else
                 {
@@ -1137,6 +1139,7 @@ namespace ImeeSetup
                     run.DeleteValue("ImeeTray", false);
                     run.DeleteValue("ImeeVoice", false);
                     run.DeleteValue("ImeeAi", false);
+                    run.DeleteValue("ImeeUiHost", false);
                 }
             }
             if (cfg.Autostart) LogLine("✓ 已设置登录 Windows 后自动启动引擎。");

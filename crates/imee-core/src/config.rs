@@ -267,6 +267,17 @@ impl AppPaths {
         format!(r"\\.\pipe\imee-engine-{hash:016x}")
     }
 
+    /// Desktop renderer broker shared by every TSF host for this Imee home.
+    pub fn render_pipe_name(&self) -> String {
+        let normalized = self.home.to_string_lossy().to_lowercase();
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in normalized.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!(r"\\.\pipe\imee-render-{hash:016x}")
+    }
+
     pub fn pid(&self) -> Option<u32> {
         std::fs::read_to_string(&self.pid_file)
             .ok()?

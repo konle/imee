@@ -16,9 +16,13 @@ use imee_core::render_protocol::{HostCommand, HostEvent, RENDER_PROTOCOL, Render
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
+use std::time::Duration;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,6 +32,173 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::w;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn paths_from_args() -> AppPaths {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--home" {
+            if let Some(dir) = args.next() {
+                return AppPaths::new(PathBuf::from(dir));
+            }
+        }
+    }
+    AppPaths::discover()
+}
+
+fn broker_log(paths: &AppPaths, message: &str) {
+    let _ = std::fs::create_dir_all(&paths.logs);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.logs.join("ui-host.log"))
+    {
+        let _ = writeln!(file, "[ui-host:{secs}] {message}");
+    }
+}
+
+fn broker_trace(paths: &AppPaths, message: &str) {
+    if std::env::var_os("IMEE_RENDER_TRACE").is_some() {
+        broker_log(paths, message);
+    }
+}
+
+/// Desktop-side renderer broker. Restricted TSF hosts (for example packaged
+/// Windows shells) cannot reliably create a desktop child process. They can,
+/// however, connect to this already-running desktop pipe. Each connection gets
+/// an isolated renderer child, preserving the existing stdin/stdout JSON-line
+/// protocol and ensuring a crash in one host's renderer cannot affect another.
+fn run_broker() -> std::io::Result<()> {
+    let paths = paths_from_args();
+    let Some(_instance) = imee_core::instance::acquire_instance("RenderBroker", &paths.home)?
+    else {
+        return Ok(());
+    };
+    paths
+        .ensure_dirs()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let name = paths.render_pipe_name();
+    let mut listener = imee_core::ipc::PipeListener::bind(&name)?;
+    broker_log(
+        &paths,
+        &format!("listening on {name} pid={}", std::process::id()),
+    );
+    loop {
+        match listener.accept() {
+            Ok(endpoint) => {
+                let client_paths = paths.clone();
+                broker_trace(&paths, "renderer client accepted");
+                std::thread::spawn(move || {
+                    if let Err(error) = serve_broker_client(endpoint, &client_paths) {
+                        broker_log(&client_paths, &format!("renderer session ended: {error}"));
+                    }
+                });
+            }
+            Err(error) => {
+                broker_log(&paths, &format!("accept error: {error}"));
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+fn serve_broker_client(
+    endpoint: imee_core::ipc::PipeEndpoint,
+    paths: &AppPaths,
+) -> std::io::Result<()> {
+    use imee_core::render_protocol::{HostCommand, HostEvent};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SESSIONS: AtomicU64 = AtomicU64::new(1);
+    let mut commands = endpoint;
+    // Windows synchronous duplex pipes serialize concurrent read/write on
+    // duplicated handles. Use two one-way pipes instead: TSF writes commands
+    // here and reads renderer events from its own session pipe. This keeps
+    // both directions independent even while a large frame is being sent.
+    let session = SESSIONS.fetch_add(1, Ordering::Relaxed);
+    let event_pipe = format!(
+        r"\\.\pipe\imee-render-events-{}-{session}",
+        std::process::id()
+    );
+    let mut event_listener = imee_core::ipc::PipeListener::bind(&event_pipe)?;
+    commands
+        .send(&event_pipe)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    broker_trace(paths, &format!("offered event pipe {event_pipe}"));
+    let mut events = event_listener.accept()?;
+    broker_trace(paths, "renderer event channel connected");
+    let exe = std::env::current_exe()?;
+    let mut child = Command::new(exe)
+        .arg("--home")
+        .arg(&paths.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    broker_trace(paths, &format!("renderer child pid={}", child.id()));
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("renderer stdin unavailable"))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("renderer stdout unavailable"))?;
+    let event_paths = paths.clone();
+    let event_reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(child_stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<HostEvent>(&line) {
+                Ok(event) => {
+                    broker_trace(&event_paths, &format!("event from renderer: {line}"));
+                    if events.send(&event).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    broker_log(&event_paths, &format!("renderer event rejected: {error}"))
+                }
+            }
+        }
+    });
+    loop {
+        let Ok(command) = commands.recv::<HostCommand>() else {
+            broker_trace(paths, "command pipe closed");
+            break;
+        };
+        let shutdown = matches!(command, HostCommand::Shutdown);
+        broker_trace(
+            paths,
+            &format!(
+                "command from TSF: {}",
+                if shutdown { "shutdown" } else { "frame" }
+            ),
+        );
+        let Ok(mut line) = serde_json::to_string(&command) else {
+            continue;
+        };
+        line.push('\n');
+        if child_stdin.write_all(line.as_bytes()).is_err() || child_stdin.flush().is_err() {
+            break;
+        }
+        if shutdown {
+            break;
+        }
+    }
+    drop(child_stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = event_reader.join();
+    Ok(())
+}
 
 pub struct UiState {
     /// Global per-user configuration. This disposable process is the owner of
@@ -262,6 +433,12 @@ unsafe extern "system" fn pump_proc(
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|arg| arg == "--broker") {
+        if let Err(error) = run_broker() {
+            broker_log(&paths_from_args(), &format!("broker fatal: {error}"));
+        }
+        return;
+    }
     // TSF host applications (Chromium/Electron, Qt, WinUI) are per-monitor
     // DPI aware and report caret coordinates in physical pixels. This helper
     // must use the same coordinate space; otherwise Windows bitmap-scales our
@@ -332,7 +509,7 @@ fn main() {
     if hwnd.0.is_null() {
         return;
     }
-    let paths = AppPaths::discover();
+    let paths = paths_from_args();
     let initial = load_render_appearance(&paths)
         .ok()
         .flatten()

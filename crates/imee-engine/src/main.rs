@@ -2,6 +2,8 @@
 //! and grammar state) and serves any number of TSF client threads over a local
 //! named pipe. All menus are generated from the compiled YAML catalog.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use imee_core::VERSION;
 use imee_core::catalog::{Catalog, SwitchInfo};
 use imee_core::config::AppPaths;
@@ -561,6 +563,15 @@ impl Drop for PidGuard {
 
 fn run() -> Result<()> {
     let paths = parse_home();
+    // Login may start this daemon through Run while the tray/TSF notices the
+    // pipe is not ready and tries to spawn another. Own the per-home mutex
+    // before touching librime so only one process can open its LevelDB stores.
+    let _instance = match imee_core::instance::acquire_instance("Engine", &paths.home)
+        .map_err(|e| ImeeError::Other(format!("无法创建引擎单实例锁：{e}")))?
+    {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
     paths.ensure_dirs()?;
     let pid = std::process::id();
     std::fs::write(&paths.pid_file, pid.to_string())
