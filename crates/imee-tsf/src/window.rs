@@ -357,8 +357,19 @@ unsafe fn register(class_name: PCWSTR, proc_: WNDPROC) -> HINSTANCE {
 fn store_weak(hwnd: HWND, weak: &Weak<RefCell<Inner>>) -> *mut c_void {
     let boxed = Box::new(weak.clone());
     let raw = Box::into_raw(boxed) as isize;
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
+    set_user_data(hwnd, raw);
     raw as *mut c_void
+}
+
+#[cfg(target_pointer_width = "64")]
+fn set_user_data(hwnd: HWND, raw: isize) {
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
+}
+
+#[cfg(target_pointer_width = "32")]
+fn set_user_data(hwnd: HWND, raw: isize) {
+    // On x86 the exported helper is SetWindowLongW and stores a LONG.
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as i32) };
 }
 
 unsafe fn take_weak(hwnd: HWND) -> Option<Rc<RefCell<Inner>>> {

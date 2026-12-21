@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.6.0", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.6.1", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -323,7 +323,8 @@ namespace ImeeSetup
         // cannot be overwritten safely during an in-place upgrade. Each release
         // installs its TSF under a fresh versioned filename and registers that
         // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_6_0.dll";
+        private const string VersionedTsfName = "imee_tsf_0_6_1.dll";
+        private const string VersionedX86TsfName = "imee_tsf_0_6_1_x86.dll";
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -1029,6 +1030,7 @@ namespace ImeeSetup
             string engine = Path.Combine(cfg.InstallDir, "imee-engine.exe");
             string tray = Path.Combine(cfg.InstallDir, "imee-tray.exe");
             string dll = Path.Combine(cfg.InstallDir, VersionedTsfName);
+            string x86Dll = Path.Combine(cfg.InstallDir, VersionedX86TsfName);
             string gui = Path.Combine(cfg.InstallDir, "imee.exe");
             string voice = Path.Combine(cfg.InstallDir, "imee-voice-worker.exe");
             string aiHost = Path.Combine(cfg.InstallDir, "imee-ai-host.exe");
@@ -1066,7 +1068,7 @@ namespace ImeeSetup
                 catch (UnauthorizedAccessException) { }
             }
             catch { }
-            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice) || !File.Exists(aiHost)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
+            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(x86Dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice) || !File.Exists(aiHost)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
             LogLine("✓ 程序、librime 运行时和共享数据已释放。");
 
             Report("注册到 Windows 输入法列表", 28);

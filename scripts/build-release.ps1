@@ -36,6 +36,11 @@ if (-not $version) { $version = "0.1.0" }
 Write-Host "Building Imee $version (release) ..."
 cargo build --workspace --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+# WPS Office is a 32-bit host and cannot load the x64 TSF bridge. Build the
+# native WOW64 companion; registration deploys it to SysWOW64.
+rustup target add i686-pc-windows-msvc | Out-Null
+cargo build -p imee-tsf --target i686-pc-windows-msvc --release
+if ($LASTEXITCODE -ne 0) { throw "x86 TSF companion build failed" }
 if (-not $SkipTests) {
     cargo test -p imee-core --quiet
     if ($LASTEXITCODE -ne 0) { throw "core tests failed" }
@@ -57,6 +62,9 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 foreach ($name in @("imee.exe", "imee-tray.exe", "imee-ui-host.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-cli.exe", "imee-engine.exe", "imee_tsf.dll")) {
     Copy-Item -LiteralPath (Join-Path $target $name) -Destination $stage -Force
 }
+$tsfVersion = $version.Replace('.', '_')
+$x86TsfName = "imee_tsf_${tsfVersion}_x86.dll"
+Copy-Item -LiteralPath (Join-Path $root "target\i686-pc-windows-msvc\release\imee_tsf.dll") -Destination (Join-Path $stage $x86TsfName) -Force
 Copy-Item -LiteralPath $rimeDll -Destination (Join-Path $stage "rime.dll") -Force
 Copy-Item -LiteralPath $rimeData -Destination (Join-Path $stage "data") -Recurse -Force
 foreach ($name in @("install.ps1", "install.cmd", "uninstall.ps1", "uninstall.cmd")) {

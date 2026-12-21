@@ -162,7 +162,10 @@ fn prepare_dll(dll: &Path) -> Result<(PathBuf, String)> {
 }
 
 fn write_com_registration(root: HKEY, dll: &str) -> Result<()> {
-    let cls = clsid_key();
+    write_com_registration_at(root, &clsid_key(), dll)
+}
+
+fn write_com_registration_at(root: HKEY, cls: &str, dll: &str) -> Result<()> {
     reg_set_sz(root, &cls, "", "Imee Text Service")?;
     reg_set_sz(root, &format!("{cls}\\InprocServer32"), "", dll)?;
     reg_set_sz(
@@ -172,6 +175,36 @@ fn write_com_registration(root: HKEY, dll: &str) -> Result<()> {
         "Apartment",
     )?;
     Ok(())
+}
+
+/// Native TSF binaries are deployed beside Windows' own input services.
+/// Windows Search loads TIP servers from System32 rather than an arbitrary
+/// install folder, and 32-bit hosts (for example WPS Office x86) require the
+/// SysWOW64 build. Names are versioned so an in-use older generation is never
+/// overwritten.
+fn system_tsf_names() -> (String, String) {
+    let version = env!("CARGO_PKG_VERSION").replace('.', "_");
+    (
+        format!("imee_tsf_{version}.dll"),
+        format!("imee_tsf_{version}_x86.dll"),
+    )
+}
+
+fn deploy_system_binary(source: &Path, directory: &str, name: &str) -> Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let dest = PathBuf::from(root).join(directory).join(name);
+    let input = std::fs::read(source)
+        .map_err(|e| ImeeError::Other(format!("无法读取 TSF 组件 {}：{e}", source.display())))?;
+    if std::fs::read(&dest).ok().as_deref() == Some(input.as_slice()) {
+        return Ok(dest);
+    }
+    std::fs::copy(source, &dest).map_err(|e| {
+        ImeeError::Other(format!(
+            "无法部署 TSF 组件到 {}（需要管理员权限）：{e}",
+            dest.display()
+        ))
+    })?;
+    Ok(clean_path(dest))
 }
 
 /// Write the COM in-proc server registration for the current user (HKCU).
@@ -466,13 +499,31 @@ pub struct SystemRegistration {
 /// Writes the x64 COM server and keyboard TIP profile to HKLM through the
 /// official TSF managers, then enables the profile for the current user.
 pub fn register_system(dll: &Path) -> Result<SystemRegistration> {
-    let (dll, dll_s) = prepare_dll(dll)?;
+    let (source_dll, _) = prepare_dll(dll)?;
     if !is_elevated() {
         return Err(ImeeError::Other(
             "注册到系统输入法列表需要管理员权限，请从安装程序或“以管理员身份运行”执行".into(),
         ));
     }
+    let (x64_name, x86_name) = system_tsf_names();
+    let dll = deploy_system_binary(&source_dll, "System32", &x64_name)?;
+    let x86_source = source_dll
+        .parent()
+        .map(|dir| dir.join(&x86_name))
+        .filter(|p| p.is_file())
+        .or_else(|| source_dll.parent().map(|dir| dir.join("imee_tsf_x86.dll")))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            ImeeError::Other(format!(
+                "安装包缺少 32 位 TSF 组件 {}；无法支持 32 位 WPS Office。",
+                x86_name
+            ))
+        })?;
+    let x86_dll = deploy_system_binary(&x86_source, "SysWOW64", &x86_name)?;
+    let dll_s = dll.to_string_lossy().into_owned();
     write_com_registration(HKEY_LOCAL_MACHINE, &dll_s)?;
+    let wow_cls = format!("Software\\Classes\\WOW6432Node\\CLSID\\{TSF_CLSID}");
+    write_com_registration_at(HKEY_LOCAL_MACHINE, &wow_cls, &x86_dll.to_string_lossy())?;
     let _com = ComApartment::enter();
     let categories = match publish_profile(&dll) {
         Ok(n) => n,
@@ -513,6 +564,14 @@ pub fn unregister_system() -> Result<SystemRemoval> {
     let input_list_updated = install_layout_or_tip(&input_method_tip(), false);
     let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, &tip_key());
     reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_key())?;
+    let wow_cls = format!("Software\\Classes\\WOW6432Node\\CLSID\\{TSF_CLSID}");
+    reg_delete_tree(HKEY_LOCAL_MACHINE, &wow_cls)?;
+    let (x64_name, x86_name) = system_tsf_names();
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    // A loaded image can remain locked until its host exits; unregistration
+    // itself must still succeed. The next upgrade uses a new versioned name.
+    let _ = std::fs::remove_file(PathBuf::from(&root).join("System32").join(x64_name));
+    let _ = std::fs::remove_file(PathBuf::from(&root).join("SysWOW64").join(x86_name));
     Ok(SystemRemoval {
         profile_removed,
         machine_com_removed: !registry_key_exists(

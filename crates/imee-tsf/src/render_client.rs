@@ -145,9 +145,7 @@ impl UiHost {
         }
         .ok()?;
         let raw = Box::into_raw(Box::new(weak));
-        unsafe {
-            SetWindowLongPtrW(receiver, GWLP_USERDATA, raw as isize);
-        }
+        set_receiver_user_data(receiver, raw as isize);
         let mut child = match Command::new(&exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -210,6 +208,16 @@ impl UiHost {
     pub fn receiver_addr(&self) -> usize {
         self.receiver.0 as usize
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+fn set_receiver_user_data(hwnd: HWND, raw: isize) {
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
+}
+
+#[cfg(target_pointer_width = "32")]
+fn set_receiver_user_data(hwnd: HWND, raw: isize) {
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as i32) };
 }
 
 impl Drop for UiHost {

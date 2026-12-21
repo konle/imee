@@ -178,6 +178,12 @@ Imee 的做法不同：
 - **Emoji 字体修复**：候选的 keycap 如 `3️⃣` 由数字＋FE0F＋U+20E3 组成，GDI 用霞鹜/隶书/微软雅黑甚至 Segoe UI Symbol 会画成 `3□`。ui-host 现在识别 Emoji/keycap 簇并使用独立的 Segoe UI Emoji GDI 轮廓字体；实测探针能正确绘制 `3️⃣ 4️⃣ 1️⃣ 😀 🍎 ❤️`，不再依赖用户所选字体是否含组合标记。
 - **边界**：AI 面板目前通过 UI Automation 读取焦点选区；无法读取的控件仍可在面板粘贴。远程官方 API 路径只验证了配置/密钥/错误适配与编译，未用真实付费 Key 发请求；本地 LM Studio 已实测流式中文翻译与自定义回复。AI 动作的语音填面板入口、精确选区回滚及所有应用的替换需继续验收，不能把本地流式成功当作所有应用自动编辑成功。
 
+### 0.6.1：Windows Search 与 32 位 WPS Office 的 TSF 加载修复
+
+- **根因**：WPS Office 12.1 的 `wps.exe` 是 x86（PE machine 0x14c），此前只发布并注册 x64 TSF，32 位 WPS 无法加载它。Windows SearchHost 从 System32 加载原生输入服务，而旧注册指向 `D:\Program Files\Imee`，SearchHost 中没有加载 Imee TSF。不是按键阈值或 Rime 词库问题。
+- **修复**：新增 `i686-pc-windows-msvc` 原生 x86 TSF 桥，构建并打包为版本化 `imee_tsf_0_6_1_x86.dll`；安装注册时把 x64 桥部署到 `%SystemRoot%\System32\imee_tsf_0_6_1.dll`，把 x86 桥部署到 `%SystemRoot%\SysWOW64\imee_tsf_0_6_1_x86.dll`，分别写入原生与 `WOW6432Node` COM 注册。同一 CLSID/profile 按位宽选择正确桥，引擎仍是同一个 x64 服务。版本化系统文件避免覆盖正在被旧进程加载的上一代 DLL；卸载通过新版 CLI 注销并删除对应文件。
+- **验证范围**：x64 与 x86 DLL 均 release 构建成功；原生/32位注册路径由代码与产物核验。实际系统注册受 UAC 交互影响时须用户批准；部署后新启动的 WPS/Windows Search 才能加载修复，旧进程仍持有旧模块。未使用自动化向用户的 WPS 文档输入内容。
+
 - **`Win + Space`**：Windows 10/11 自带的「切换输入法/键盘」快捷键。安装器把 Imee 加入当前用户的输入法列表后，按住 Windows 徽标键再按空格，在屏幕右侧/浮层列表中选择 **Imee 万象输入法**；再次按 `Win + Space` 可在 Imee、微软拼音或其他已安装输入法之间循环。这个系统快捷键由 Windows 管理，不需要输入法进程常驻监听。
 - **`Ctrl + Shift` / `Left Alt + Shift`**：Windows 传统的键盘布局/输入语言切换键；是否可用取决于用户的 Windows 语言与键盘设置。安装器不修改这些系统设置，也不抢占已有快捷键。
 - **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。
