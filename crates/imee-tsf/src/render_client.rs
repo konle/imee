@@ -137,6 +137,12 @@ fn deliver_host_event(receiver_addr: usize, event: HostEvent) -> bool {
     true
 }
 
+/// Post an internally generated event to this TIP's receiver window. Used by
+/// the asynchronous caret probe so TSF callbacks never re-enter `Inner`.
+pub(crate) fn post_host_event(receiver_addr: usize, event: HostEvent) -> bool {
+    deliver_host_event(receiver_addr, event)
+}
+
 impl UiHost {
     pub fn spawn(weak: Weak<RefCell<Inner>>, paths: &imee_core::config::AppPaths) -> Option<Self> {
         let exe = match host_executable() {

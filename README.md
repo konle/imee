@@ -536,6 +536,14 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - **现在名实相符**：生产 TIP 注册增加 `GUID_TFCAT_TIPCAP_UIELEMENTENABLED`，因为0.11起确实通过 `ITfUIElementMgr` 提供 `ITfCandidateListUIElementBehavior` 与 `ITfIntegratableCandidateListUIElement`。能力声明不是伪装：仍需重装／重新注册0.12让Windows读取新的 `Category`，并重新启动 `SearchHost` 加载0.12版本化DLL。
 - **可归因日志**：原生候选诊断加入 `pid=…`，可把 `BeginUIElement` 精确对应到 SearchHost，避免多个应用共用日志时误判。
 
+### 0.12.2：读取真实文本光标，不再跟随鼠标或固定左下角
+
+- **纠正0.12.1验收版的方向**：鼠标指针不是输入光标。0.12.1候选跟随鼠标、遮挡文字的方案已被回滚，未提交。当前版本不使用鼠标作为正常定位锚点。
+- **标准异步 TSF extent**：此前只在按键回调里请求同步 `TF_ES_SYNC` 读会话，部分宿主拒绝或未及时返回；现改用 Weasel 等 TIP 使用的 `TF_ES_ASYNCDONTCARE | TF_ES_READ`。若宿主立即完成则当帧使用；若延后完成，结果经本 TIP 自己的接收窗口送回 UI 线程并重绘，绝不在 TSF 回调里重入借用 `Inner`，也不在等待期间闪现鼠标位置。
+- **零宽插入光标是合法矩形**：Chromium/Electron 等宿主实际返回 `(456,470)-(456,539)` 这类零宽、有高度的真实插入光标。旧策略要求 `right > left`，把真实光标误判为无效，这正是 DSH 等 Chromium 窗口退化的重要原因。现在允许零宽但拒绝倒置、零高度和越界；候选锚点取 `(left,bottom)`。读取时优先对折叠到末尾的 caret range 调用 `GetTextExt`，再尝试原始 range 与折叠到开头，以兼容不同宿主实现。
+- **保留物理定位与原生宿主路线**：PMv2、物理像素、工作区翻转/夹取以及0.11／0.12的 TSF 原生候选发布均不变；没有按应用名称特判。
+- **实测**：真实 Chromium Edge 的隔离本地文本框经最终 release TSF／渲染器实测返回零宽真实 extent，即使鼠标远在屏幕右下，候选窗仍紧贴左上方实际输入光标；真实 RichEdit TSF harness 也正常显示候选。用户实机验收反馈光标定位基本正常并同意提交。详见 [docs/TESTING.md](docs/TESTING.md) 第29节。
+
 ## License
 
 Imee 源码：MIT（[LICENSE](LICENSE)）。随包的 librime/Weasel 运行时与预设数据遵循其上游许可（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。万象词库不随包分发。

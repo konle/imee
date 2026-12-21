@@ -46,9 +46,10 @@ pub struct AnchorDecision {
 }
 
 fn plausible(rect: &UiRect) -> bool {
-    // A caret is a thin vertical rectangle. Reject zero-area/inverted attempts
-    // (including a successful COM call that only returned an empty RECT).
-    rect.right > rect.left
+    // A caret is a thin vertical rectangle. Some TSF hosts legitimately report
+    // a zero-width insertion extent, so only reject inverted/zero-height or
+    // empty rectangles.
+    rect.right >= rect.left
         && rect.bottom > rect.top
         && rect.left > -32_768
         && rect.top > -32_768
@@ -321,6 +322,21 @@ mod tests {
             );
             assert_eq!(decision.source, AnchorSource::ForegroundFallback);
         }
+    }
+
+    #[test]
+    fn zero_width_insertion_caret_is_valid_observed_evidence() {
+        let mut policy = AnchorPolicy::default();
+        let caret = rect(742, 180, 742, 212);
+        let decision = policy.choose(
+            Some(&evidence(Some(caret), 1)),
+            None,
+            Some(UiPoint { x: 100, y: 100 }),
+            Some(rect(0, 0, 3840, 2088)),
+        );
+        assert_eq!(decision.source, AnchorSource::Observed);
+        assert_eq!(decision.rect, caret);
+        assert_eq!((decision.rect.left, decision.rect.bottom), (742, 212));
     }
 
     #[test]

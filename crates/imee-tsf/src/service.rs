@@ -23,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::Once;
+use std::sync::{Once, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
@@ -35,11 +35,11 @@ use windows::Win32::UI::TextServices::{
     GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, INSERT_TEXT_AT_SELECTION_FLAGS, ITfContext,
     ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl,
+    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfRange, ITfSource, ITfTextInputProcessor_Impl,
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_FULLSHAPE,
-    TF_CONVERSIONMODE_NATIVE, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ,
-    TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
+    ITfThreadMgrEventSink_Impl, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONVERSIONMODE_ALPHANUMERIC,
+    TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE, TF_DEFAULT_SELECTION,
+    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_SELECTION,
 };
 use windows::core::{
     GUID, HRESULT, IUnknown, Interface, PCWSTR, Result as WinResult, VARIANT, implement,
@@ -58,6 +58,37 @@ pub(crate) fn log_line(paths: &AppPaths, message: &str) {
     {
         let _ = writeln!(f, "[tsf:{secs}] {message}");
     }
+}
+
+fn rect_to_ui_rect(rect: RECT) -> UiRect {
+    UiRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+fn ui_rect_to_rect(rect: UiRect) -> RECT {
+    RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+/// A TSF caret extent may legitimately have zero width (a thin insertion
+/// point) but must have positive height and sane bounds.
+fn usable_raw_caret(rect: &RECT) -> bool {
+    rect.right >= rect.left
+        && rect.bottom > rect.top
+        && rect.left > -32_768
+        && rect.top > -32_768
+        && rect.right < 65_536
+        && rect.bottom < 65_536
+        && rect.right - rect.left <= 16_384
+        && rect.bottom - rect.top <= 16_384
 }
 
 struct RimeClient {
@@ -130,6 +161,14 @@ pub struct Inner {
     /// New renderers ignore it and own validation/cache/fallback themselves.
     last_caret: Option<RECT>,
     caret_context: u64,
+    /// Asynchronous TSF extent probe state. Some hosts refuse synchronous
+    /// edit sessions but implement the standard async read path used by
+    /// Weasel and other TIPs. The result is delivered as a loopback event on
+    /// the TSF UI thread; callbacks never borrow `Inner` directly.
+    caret_probe_seq: u64,
+    caret_probe_pending: Option<u64>,
+    caret_probe_not_before: Option<Instant>,
+    async_caret: Option<(UiRect, Instant)>,
     active: bool,
 }
 
@@ -168,6 +207,10 @@ impl Inner {
                 pending_up: false,
                 last_caret: None,
                 caret_context: 1,
+                caret_probe_seq: 0,
+                caret_probe_pending: None,
+                caret_probe_not_before: None,
+                async_caret: None,
                 active: false,
             })
         })
@@ -332,18 +375,26 @@ impl Inner {
         self.update_candidates();
     }
 
-    fn send_host(&mut self, command: &HostCommand) -> bool {
+    fn ensure_host(&mut self) -> bool {
+        if self.host.is_some() {
+            return true;
+        }
+        if self.host_retry_at.is_some_and(|at| Instant::now() < at) {
+            return false;
+        }
+        self.host = crate::render_client::UiHost::spawn(self.weak_self.clone(), &self.paths);
         if self.host.is_none() {
-            if self.host_retry_at.is_some_and(|at| Instant::now() < at) {
-                return false;
-            }
-            self.host = crate::render_client::UiHost::spawn(self.weak_self.clone(), &self.paths);
-            if self.host.is_none() {
-                self.schedule_host_retry();
-                return false;
-            }
-            self.host_retry_at = None;
-            self.host_failures = 0;
+            self.schedule_host_retry();
+            return false;
+        }
+        self.host_retry_at = None;
+        self.host_failures = 0;
+        true
+    }
+
+    fn send_host(&mut self, command: &HostCommand) -> bool {
+        if !self.ensure_host() {
+            return false;
         }
         let ok = self.host.as_mut().map(|h| h.send(command)).unwrap_or(false);
         if !ok {
@@ -363,8 +414,7 @@ impl Inner {
         self.host_retry_at = Some(Instant::now() + delay);
     }
 
-    fn render_state(&mut self) -> RenderState {
-        let (evidence, caret) = self.observe_caret();
+    fn render_state(&mut self, evidence: CaretEvidence, caret: UiRect) -> RenderState {
         RenderState {
             snapshot: self.snapshot.clone(),
             menu: self.menu.clone(),
@@ -390,7 +440,17 @@ impl Inner {
     /// Returns false if the disposable helper is temporarily unavailable.
     /// There is no in-process painting fallback: rendering is always external.
     fn render_host(&mut self) -> bool {
-        let state = self.render_state();
+        if !self.ensure_host() {
+            return false;
+        }
+        let (evidence, caret, awaiting_caret) = self.observe_caret();
+        if awaiting_caret {
+            // Do not flash a guessed popup position while the host is still
+            // answering the standard asynchronous extent request. The result
+            // is posted back to our receiver window and renders this frame.
+            return true;
+        }
+        let state = self.render_state(evidence, caret);
         self.send_host(&HostCommand::Render(state))
     }
 
@@ -491,6 +551,52 @@ impl Inner {
                     &self.paths,
                     &format!("offline voice unavailable: {message}"),
                 );
+            }
+            HostEvent::CaretProbeResult {
+                request,
+                context,
+                observed,
+                clipped,
+                timed_out,
+            } => {
+                if context != self.caret_context || self.caret_probe_pending != Some(request) {
+                    log_line(
+                        &self.paths,
+                        &format!(
+                            "caret probe ignored stale request={request} context={context} current={}",
+                            self.caret_context
+                        ),
+                    );
+                    return;
+                }
+                self.caret_probe_pending = None;
+                let usable = observed.filter(|rect| usable_raw_caret(&ui_rect_to_rect(*rect)));
+                if let Some(rect) = usable {
+                    self.async_caret = Some((rect, Instant::now()));
+                    self.caret_probe_not_before = None;
+                } else {
+                    self.async_caret = None;
+                    self.caret_probe_not_before = Some(Instant::now() + Duration::from_millis(180));
+                }
+                log_line(
+                    &self.paths,
+                    &format!(
+                        "caret probe request={request} context={context} observed={} clipped={clipped} timed_out={timed_out}",
+                        match usable {
+                            Some(rect) => format!(
+                                "({}, {})-({}, {})",
+                                rect.left, rect.top, rect.right, rect.bottom
+                            ),
+                            None => "none".into(),
+                        }
+                    ),
+                );
+                if self.active
+                    && self.host.is_some()
+                    && (self.snapshot.status.composing || self.menu.is_some())
+                {
+                    let _ = self.render_host();
+                }
             }
         }
     }
@@ -680,6 +786,10 @@ impl Inner {
     /// being mistaken for another.
     fn advance_caret_context(&mut self) {
         self.caret_context = self.caret_context.wrapping_add(1);
+        self.caret_probe_seq = self.caret_probe_seq.wrapping_add(1);
+        self.caret_probe_pending = None;
+        self.caret_probe_not_before = None;
+        self.async_caret = None;
     }
 
     fn test_key(&mut self, wparam: usize, lparam: isize, is_up: bool) -> bool {
@@ -848,21 +958,118 @@ impl Inner {
     /// Observe raw TSF caret geometry. This shim does not choose a mouse
     /// fallback or a window-relative substitute; `imee-ui-host.exe` owns that
     /// policy so it can be updated independently of every loaded host process.
-    fn observe_caret(&mut self) -> (CaretEvidence, UiRect) {
-        let mut fresh = None;
-        if let Some(context) = self.context.clone() {
+    fn observe_caret(&mut self) -> (CaretEvidence, UiRect, bool) {
+        let now = Instant::now();
+        let mut fresh: Option<(RECT, bool)> = None;
+        let mut awaiting = false;
+        if let Some((rect, at)) = self.async_caret {
+            if now.saturating_duration_since(at) <= Duration::from_millis(40) {
+                fresh = Some((ui_rect_to_rect(rect), false));
+            }
+        }
+        let cooling_down = self
+            .caret_probe_not_before
+            .is_some_and(|not_before| now < not_before);
+        if fresh.is_none()
+            && !cooling_down
+            && self.caret_probe_pending.is_none()
+            && let Some(context) = self.context.clone()
+        {
             let out = Rc::new(Cell::new(None));
+            let done = Rc::new(Cell::new(false));
+            let (tx, rx) = mpsc::channel::<Option<(RECT, bool)>>();
             let reader = CaretEdit {
                 context: context.clone(),
                 out: Rc::clone(&out),
+                done: Rc::clone(&done),
+                async_tx: Some(tx),
             };
             let iface: ITfEditSession = reader.into();
-            if unsafe {
-                context.RequestEditSession(self.client_id, &iface, TF_ES_SYNC | TF_ES_READ)
+            let requested = unsafe {
+                // TF_ES_ASYNCDONTCARE is what Weasel and other TIPs use for
+                // composition positioning. Chromium/Electron, WinUI and
+                // custom text stores may decline synchronous read sessions
+                // while still servicing this standard asynchronous path.
+                context.RequestEditSession(self.client_id, &iface, TF_ES_ASYNCDONTCARE | TF_ES_READ)
             }
-            .is_ok()
-            {
+            .is_ok();
+            if requested && done.get() {
+                // Some hosts complete ASYNCDONTCARE inline.
                 fresh = out.get();
+                log_line(
+                    &self.paths,
+                    &format!(
+                        "caret probe inline context={} observed={}",
+                        self.caret_context,
+                        match fresh {
+                            Some((rect, _)) => format!(
+                                "({}, {})-({}, {})",
+                                rect.left, rect.top, rect.right, rect.bottom
+                            ),
+                            None => "none".into(),
+                        }
+                    ),
+                );
+                if let Some((rect, _)) = fresh.filter(|(rect, _)| usable_raw_caret(rect)) {
+                    let ui = rect_to_ui_rect(rect);
+                    self.async_caret = Some((ui, Instant::now()));
+                    self.caret_probe_not_before = None;
+                } else {
+                    self.async_caret = None;
+                    self.caret_probe_not_before = Some(Instant::now() + Duration::from_millis(180));
+                }
+            } else if requested {
+                self.caret_probe_seq = self.caret_probe_seq.wrapping_add(1);
+                let request = self.caret_probe_seq;
+                self.caret_probe_pending = Some(request);
+                let receiver = self
+                    .host
+                    .as_ref()
+                    .map(|host| host.receiver_addr())
+                    .unwrap_or(0);
+                let context_generation = self.caret_context;
+                let paths = self.paths.clone();
+                std::thread::spawn(move || {
+                    let reply = rx.recv_timeout(Duration::from_millis(140)).ok();
+                    let timed_out = reply.is_none();
+                    let raw = reply.flatten();
+                    let event = HostEvent::CaretProbeResult {
+                        request,
+                        context: context_generation,
+                        observed: raw.map(|(rect, _)| rect_to_ui_rect(rect)),
+                        clipped: raw.map(|(_, clipped)| clipped).unwrap_or(false),
+                        timed_out,
+                    };
+                    if receiver == 0 || !crate::render_client::post_host_event(receiver, event) {
+                        log_line(
+                            &paths,
+                            &format!(
+                                "caret probe request={request} result could not reach receiver"
+                            ),
+                        );
+                    }
+                });
+                // A previous real observation from this same focus generation
+                // is still useful while the next one is in flight. Never use
+                // a guessed pointer position for that interim frame.
+                if let Some((rect, at)) = self.async_caret
+                    && now.saturating_duration_since(at) <= Duration::from_millis(500)
+                {
+                    fresh = Some((ui_rect_to_rect(rect), false));
+                } else {
+                    awaiting = true;
+                }
+            } else {
+                self.caret_probe_not_before = Some(Instant::now() + Duration::from_millis(180));
+                log_line(&self.paths, "caret probe request rejected by TSF host");
+            }
+        } else if fresh.is_none() && self.caret_probe_pending.is_some() {
+            if let Some((rect, at)) = self.async_caret
+                && now.saturating_duration_since(at) <= Duration::from_millis(500)
+            {
+                fresh = Some((ui_rect_to_rect(rect), false));
+            } else {
+                awaiting = true;
             }
         }
         // Raw facts go to new renderers even when the COM call returned an
@@ -910,7 +1117,7 @@ impl Inner {
             clipped: raw.map(|(_, clipped)| clipped).unwrap_or(false),
             context: self.caret_context,
         };
-        (evidence, legacy)
+        (evidence, legacy, awaiting)
     }
 
     fn select_candidate_index(&mut self, index: usize) {
@@ -1495,6 +1702,10 @@ impl ITfEditSession_Impl for InsertTextEdit_Impl {
 struct CaretEdit {
     context: ITfContext,
     out: Rc<Cell<Option<(RECT, bool)>>>,
+    done: Rc<Cell<bool>>,
+    /// Present for asynchronous probes. The watcher thread forwards the
+    /// result to our UI-thread receiver without borrowing `Inner` here.
+    async_tx: Option<mpsc::Sender<Option<(RECT, bool)>>>,
 }
 
 impl ITfEditSession_Impl for CaretEdit_Impl {
@@ -1509,10 +1720,36 @@ impl ITfEditSession_Impl for CaretEdit_Impl {
         if got.is_ok() && fetched > 0 {
             if let Some(range) = selections[0].range.as_ref() {
                 if let Ok(view) = unsafe { self.context.GetActiveView() } {
-                    let mut rc = RECT::default();
-                    let mut clipped = BOOL(0);
-                    if unsafe { view.GetTextExt(ec, range, &mut rc, &mut clipped) }.is_ok() {
-                        rect = Some((rc, clipped.as_bool()));
+                    let query = |target: &ITfRange| -> Option<(RECT, bool)> {
+                        let mut rc = RECT::default();
+                        let mut clipped = BOOL(0);
+                        if unsafe { view.GetTextExt(ec, target, &mut rc, &mut clipped) }.is_ok()
+                            && usable_raw_caret(&rc)
+                        {
+                            Some((rc, clipped.as_bool()))
+                        } else {
+                            None
+                        }
+                    };
+                    // Prefer the collapsed insertion end. Some hosts return a
+                    // full selection box or fail for a non-empty range even
+                    // though the caret extent is available. Fall back to the
+                    // original range and then the collapsed start for hosts
+                    // that only implement one of these forms.
+                    if let Ok(caret) = unsafe { range.Clone() } {
+                        if unsafe { caret.Collapse(ec, TF_ANCHOR_END) }.is_ok() {
+                            rect = query(&caret);
+                        }
+                    }
+                    if rect.is_none() {
+                        rect = query(range);
+                    }
+                    if rect.is_none() {
+                        if let Ok(caret) = unsafe { range.Clone() } {
+                            if unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.is_ok() {
+                                rect = query(&caret);
+                            }
+                        }
                     }
                 }
             }
@@ -1520,6 +1757,10 @@ impl ITfEditSession_Impl for CaretEdit_Impl {
         // TF_SELECTION owns its range pointer in a ManuallyDrop; release it explicitly.
         unsafe { std::mem::ManuallyDrop::drop(&mut selections[0].range) };
         self.out.set(rect);
+        self.done.set(true);
+        if let Some(tx) = &self.async_tx {
+            let _ = tx.send(rect);
+        }
         Ok(())
     }
 }
@@ -1615,4 +1856,24 @@ pub(crate) fn module_dir() -> Option<PathBuf> {
     buf.truncate(len);
     let path = PathBuf::from(OsString::from_wide(&buf));
     path.parent().map(|p| p.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_caret_accepts_zero_width_and_rejects_inverted_or_empty() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(usable_raw_caret(&rect(742, 180, 742, 212)));
+        assert!(usable_raw_caret(&rect(742, 180, 745, 212)));
+        assert!(!usable_raw_caret(&rect(0, 0, 0, 0)));
+        assert!(!usable_raw_caret(&rect(742, 212, 742, 180)));
+        assert!(!usable_raw_caret(&rect(745, 180, 742, 212)));
+    }
 }

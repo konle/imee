@@ -103,6 +103,17 @@ pub enum HostEvent {
     VoiceError {
         message: String,
     },
+    /// Internal loopback event posted by the TSF shim to its own receiver
+    /// window after an asynchronous read-only caret edit session completes.
+    /// Renderers never emit this variant; unknown variants are ignored by
+    /// older helpers, so the additive wire format stays compatible.
+    CaretProbeResult {
+        request: u64,
+        context: u64,
+        observed: Option<UiRect>,
+        clipped: bool,
+        timed_out: bool,
+    },
 }
 
 /// Protocol envelope version is deliberately additive: both sides ignore
@@ -200,5 +211,37 @@ mod tests {
         let decoded: RenderState = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded.caret_evidence, Some(evidence));
         assert_eq!(decoded.caret.unwrap().bottom, 44);
+    }
+
+    #[test]
+    fn async_caret_probe_result_is_an_additive_internal_event() {
+        let event = HostEvent::CaretProbeResult {
+            request: 7,
+            context: 11,
+            observed: Some(UiRect {
+                left: 742,
+                top: 180,
+                right: 742,
+                bottom: 212,
+            }),
+            clipped: false,
+            timed_out: false,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"event\":\"caret_probe_result\""));
+        let decoded: HostEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            HostEvent::CaretProbeResult {
+                request: 7,
+                observed: Some(UiRect {
+                    left: 742,
+                    bottom: 212,
+                    ..
+                }),
+                timed_out: false,
+                ..
+            }
+        ));
     }
 }
