@@ -1,13 +1,14 @@
 //! Imee TSF text service (imee_tsf.dll).
 //!
-//! A native Windows Text Services Framework input processor which delegates
-//! all linguistic work to librime in `imee-engine.exe` and renders candidates
-//! and YAML-derived menus itself.
+//! A native Windows Text Services Framework input processor. The in-process
+//! shim keeps only TSF observations and event forwarding: linguistic work
+//! lives in `imee-engine.exe`, and every candidate/menu pixel is owned by the
+//! hot-swappable `imee-ui-host.exe` renderer.
 
 mod keys;
+mod langbar;
 mod render_client;
 mod service;
-mod window;
 
 use service::{Factory, TextService};
 use std::ffi::c_void;

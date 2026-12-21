@@ -7,12 +7,13 @@
 
 mod window;
 
+use imee_core::anchor::{AnchorPolicy, AnchorSource, UiPoint};
 use imee_core::appearance::{
     RuntimeAppearance, load_render_appearance, settings_changed_message_id,
 };
 use imee_core::config::AppPaths;
 use imee_core::protocol::{EngineSnapshot, MenuModel};
-use imee_core::render_protocol::{HostCommand, HostEvent, RENDER_PROTOCOL, RenderState};
+use imee_core::render_protocol::{HostCommand, HostEvent, RENDER_PROTOCOL, RenderState, UiRect};
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::mem::size_of;
@@ -27,9 +28,9 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM}
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
-    WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
+    TranslateMessage, WINDOW_EX_STYLE, WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::w;
 
@@ -219,7 +220,10 @@ pub struct UiState {
     pub show_comments: bool,
     pub candidate_font: Option<String>,
     pub candidate_font_path: Option<String>,
+    /// Effective anchor chosen out-of-process for the current frame.
     pub caret: Option<RECT>,
+    pub caret_source: AnchorSource,
+    pub anchor_policy: AnchorPolicy,
 }
 
 impl UiState {
@@ -249,9 +253,7 @@ impl UiState {
         if let Some(r) = self.caret {
             return (r.left, r.bottom);
         }
-        let mut p = windows::Win32::Foundation::POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        (p.x, p.y)
+        (0, 0)
     }
 }
 
@@ -262,6 +264,42 @@ fn to_rect(r: imee_core::render_protocol::UiRect) -> RECT {
         right: r.right,
         bottom: r.bottom,
     }
+}
+
+fn pointer_observation() -> Option<UiPoint> {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe { GetCursorPos(&mut p) }
+        .ok()
+        .map(|_| UiPoint { x: p.x, y: p.y })
+}
+
+fn foreground_window_rect() -> Option<UiRect> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok().map(|_| UiRect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
+}
+
+/// Anchor interpretation belongs to this disposable process, not the TSF DLL.
+/// Legacy frames keep their frozen `caret` behavior; v0.9 frames carry raw
+/// TSF evidence and are never allowed to jump to a mouse on another monitor.
+fn resolved_anchor(
+    render: &RenderState,
+    policy: &mut AnchorPolicy,
+) -> imee_core::anchor::AnchorDecision {
+    policy.choose(
+        render.caret_evidence.as_ref(),
+        render.caret,
+        pointer_observation(),
+        foreground_window_rect(),
+    )
 }
 
 fn register_private_font(path: &str) -> bool {
@@ -303,6 +341,7 @@ fn appearance_from_disk(inner: &UiState) -> Option<RuntimeAppearance> {
 
 fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
     let mut inner = state.borrow_mut();
+    let anchor = resolved_anchor(&render, &mut inner.anchor_policy);
     inner.snapshot = render.snapshot;
     inner.menu = render.menu;
     inner.menu_selected = render.menu_selected;
@@ -321,7 +360,21 @@ fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
         .normalized()
     });
     set_appearance(&mut inner, appearance);
-    inner.caret = render.caret.map(to_rect);
+    inner.caret = Some(to_rect(anchor.rect));
+    inner.caret_source = anchor.source;
+    if std::env::var_os("IMEE_ANCHOR_TRACE").is_some() {
+        broker_log(
+            &inner.paths,
+            &format!(
+                "anchor source={:?} rect=({}, {})-({}, {})",
+                anchor.source,
+                anchor.rect.left,
+                anchor.rect.top,
+                anchor.rect.right,
+                anchor.rect.bottom
+            ),
+        );
+    }
     if inner.menu.is_some() {
         window::hide_window(inner.candidate_hwnd);
         window::show_menu_window(&mut inner);
@@ -538,6 +591,8 @@ fn main() {
             candidate_layout: Default::default(),
             menu_layout: Default::default(),
             caret: None,
+            caret_source: AnchorSource::Origin,
+            anchor_policy: AnchorPolicy::default(),
         })
     });
     let raw = Box::into_raw(Box::new(Rc::downgrade(&state)));
@@ -554,7 +609,12 @@ fn main() {
         }
         match rx.recv_timeout(std::time::Duration::from_millis(4)) {
             Ok(HostCommand::Render(render)) => {
-                if render.protocol != RENDER_PROTOCOL {
+                // v1 is an additive envelope: future shims may send more
+                // optional fields without making this renderer reject frames.
+                // Only a genuinely incompatible major version is unavailable.
+                if !(imee_core::render_protocol::RENDER_PROTOCOL_MIN..=RENDER_PROTOCOL)
+                    .contains(&render.protocol)
+                {
                     state.borrow().emit(HostEvent::HostUnavailable {
                         reason: format!(
                             "renderer protocol {} != {}",

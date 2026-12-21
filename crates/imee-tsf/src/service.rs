@@ -1,15 +1,17 @@
-//! TSF text service: Rime RPC client, key routing, commit edit sessions and menu logic.
+//! TSF text service: thin in-process adapter for key routing, caret
+//! observation, commit edit sessions and forwarding renderer commands.
 
 use crate::keys::{self, ALT_MASK, CONTROL_MASK, GRAVE};
-use crate::window::{self, MenuHit};
+use crate::langbar::LangBarBinding;
 use imee_core::appearance::APPEARANCE_OWNER_RENDERER;
+use imee_core::brand_icon::BrandMode;
 use imee_core::client::{restart_daemon_with, spawn_daemon};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::context_menu::ContextAction;
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
 use imee_core::render_protocol::{
-    HostCommand, HostEvent, MenuHitMsg, RENDER_PROTOCOL, RenderState, UiRect,
+    CaretEvidence, HostCommand, HostEvent, MenuHitMsg, RENDER_PROTOCOL, RenderState, UiRect,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsString, c_void};
@@ -22,7 +24,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::Once;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{
@@ -30,14 +32,18 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows::Win32::UI::TextServices::{
-    INSERT_TEXT_AT_SELECTION_FLAGS, ITfContext, ITfDocumentMgr, ITfEditSession,
-    ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl,
-    ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
-    TF_SELECTION,
+    GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, INSERT_TEXT_AT_SELECTION_FLAGS, ITfContext,
+    ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink,
+    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
+    ITfThreadMgrEventSink_Impl, TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_FULLSHAPE,
+    TF_CONVERSIONMODE_NATIVE, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ,
+    TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
 };
-use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Result as WinResult, implement};
+use windows::core::{
+    GUID, HRESULT, IUnknown, Interface, PCWSTR, Result as WinResult, VARIANT, implement,
+};
 
 pub(crate) fn log_line(paths: &AppPaths, message: &str) {
     let _ = std::fs::create_dir_all(&paths.logs);
@@ -56,6 +62,14 @@ pub(crate) fn log_line(paths: &AppPaths, message: &str) {
 
 struct RimeClient {
     endpoint: PipeEndpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuHit {
+    Schema { index: usize },
+    SwitchRow { index: usize },
+    ActiveSwitch { index: usize },
+    SetSwitch { index: usize, state: usize },
 }
 
 impl RimeClient {
@@ -85,7 +99,6 @@ impl RimeClient {
 pub struct Inner {
     pub paths: AppPaths,
     pub settings: Settings,
-    pub palette: window::Palette,
     pub(crate) weak_self: Weak<RefCell<Inner>>,
     client: Option<RimeClient>,
     spawn_attempted: bool,
@@ -96,22 +109,23 @@ pub struct Inner {
     pub snapshot: EngineSnapshot,
     pub menu: Option<MenuModel>,
     pub menu_selected: usize,
-    pub menu_hwnd: Option<HWND>,
-    pub candidate_hwnd: Option<HWND>,
-    pub candidate_layout: window::CandidateLayout,
-    pub menu_layout: window::MenuLayout,
-    pub candidate_scale: f32,
-    pub show_comments: bool,
     /// Disposable out-of-process renderer. Its exe can be replaced while this
     /// stable shim remains loaded in Explorer/QQ/terminals.
     host: Option<crate::render_client::UiHost>,
-    host_disabled: bool,
+    host_retry_at: Option<Instant>,
+    host_failures: u32,
+    /// Native Windows input-indicator/language-bar item, owned for this TIP
+    /// activation only. Shell callbacks read shared state without re-entering.
+    langbar: Option<LangBarBinding>,
     /// TrackPopupMenuEx runs a nested Win32 message loop; don't route those
     /// keyboard events through Rime while our native context menu is open.
     context_active: bool,
     pending_down: bool,
     pending_up: bool,
+    /// Only retained to synthesize the frozen v0.8 wire field for old helpers.
+    /// New renderers ignore it and own validation/cache/fallback themselves.
     last_caret: Option<RECT>,
+    caret_context: u64,
     active: bool,
 }
 
@@ -126,14 +140,10 @@ impl Inner {
             }));
         });
         let settings = paths.load_settings().unwrap_or_default();
-        let palette = window::palette(&settings.palette);
-        let candidate_scale = settings.candidate_scale.clamp(0.8, 1.6);
-        let show_comments = settings.show_comments;
         Rc::new_cyclic(|weak: &Weak<RefCell<Inner>>| {
             RefCell::new(Self {
                 paths,
                 settings,
-                palette,
                 weak_self: weak.clone(),
                 client: None,
                 spawn_attempted: false,
@@ -144,18 +154,15 @@ impl Inner {
                 snapshot: EngineSnapshot::unavailable("Rime 引擎正在连接…"),
                 menu: None,
                 menu_selected: 0,
-                menu_hwnd: None,
-                candidate_hwnd: None,
-                candidate_layout: Default::default(),
-                menu_layout: Default::default(),
-                candidate_scale,
-                show_comments,
                 host: None,
-                host_disabled: false,
+                host_retry_at: None,
+                host_failures: 0,
+                langbar: None,
                 context_active: false,
                 pending_down: false,
                 pending_up: false,
                 last_caret: None,
+                caret_context: 1,
                 active: false,
             })
         })
@@ -203,6 +210,7 @@ impl Inner {
         if !self.ensure_client() {
             self.snapshot =
                 EngineSnapshot::unavailable("Rime 引擎未运行。请打开 Imee 设置完成部署。");
+            self.refresh_indicator();
             return None;
         }
         let result = self.client.as_mut().map(|c| c.call(request));
@@ -220,50 +228,150 @@ impl Inner {
 
     fn refresh_settings(&mut self) {
         if let Ok(settings) = self.paths.load_settings() {
-            self.palette = window::palette(&settings.palette);
-            self.candidate_scale = settings.candidate_scale.clamp(0.8, 1.6);
-            self.show_comments = settings.show_comments;
             self.settings = settings;
         }
     }
 
-    fn external_ui(&self) -> bool {
-        !self.host_disabled && std::env::var_os("IMEE_LEGACY_GDI").is_none()
+    /// Publish the engine's real mode to Windows input-mode compartments and
+    /// the native indicator item. Called only after `snapshot` changes.
+    fn refresh_indicator(&mut self) {
+        let ready = self.snapshot.engine_ready;
+        let status = &self.snapshot.status;
+        let ascii = status.ascii_mode;
+        let disabled = !ready || status.disabled;
+        if let Some(tm) = self.thread_mgr.clone() {
+            let tid = self.client_id;
+            if let Ok(global) = unsafe { tm.GetGlobalCompartment() } {
+                let open: VARIANT = VARIANT::from(if disabled { 0i32 } else { 1i32 });
+                if let Ok(compartment) =
+                    unsafe { global.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
+                {
+                    let _ = unsafe { compartment.SetValue(tid, &open) };
+                }
+                let closed: VARIANT = VARIANT::from(if disabled { 1i32 } else { 0i32 });
+                if let Ok(compartment) =
+                    unsafe { global.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_DISABLED) }
+                {
+                    let _ = unsafe { compartment.SetValue(tid, &closed) };
+                }
+                let mut conversion = if ascii {
+                    TF_CONVERSIONMODE_ALPHANUMERIC
+                } else {
+                    TF_CONVERSIONMODE_NATIVE
+                };
+                if status.full_shape {
+                    conversion |= TF_CONVERSIONMODE_FULLSHAPE;
+                }
+                let value: VARIANT = VARIANT::from(conversion as i32);
+                if let Ok(compartment) = unsafe {
+                    global.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+                } {
+                    let _ = unsafe { compartment.SetValue(tid, &value) };
+                }
+            }
+        }
+        if let Some(binding) = &self.langbar {
+            let mode = BrandMode::from_engine(ready, ascii);
+            binding
+                .shared
+                .update(mode, crate::langbar::tooltip(&self.snapshot));
+        }
+    }
+
+    pub(crate) fn langbar_toggle_ascii(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Some(Response::Menu(model)) = self.rpc(&Request::GetMenu) else {
+            return;
+        };
+        let Some((index, switch)) = model
+            .switches
+            .iter()
+            .enumerate()
+            .find(|(_, switch)| switch.id() == "ascii_mode")
+        else {
+            return;
+        };
+        if switch.labels.len() < 2 {
+            return;
+        }
+        let state = (switch.active + 1) % switch.labels.len();
+        if self
+            .rpc(&Request::MenuAction {
+                action: MenuAction::SetSwitch { index, state },
+            })
+            .is_some()
+        {
+            if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
+                self.snapshot = snapshot;
+            }
+            self.refresh_after_mode_change();
+            log_line(
+                &self.paths,
+                &format!("native indicator toggled ascii_mode state={state}"),
+            );
+        }
+    }
+
+    fn refresh_after_mode_change(&mut self) {
+        // The menu model holds the same global Rime options. If it is open,
+        // refresh it too; otherwise only publish state and update candidates.
+        if self.menu.is_some() {
+            if let Some(Response::Menu(model)) = self.rpc(&Request::GetMenu) {
+                self.menu = Some(model);
+            }
+        }
+        self.refresh_settings();
+        self.refresh_indicator();
+        self.update_candidates();
     }
 
     fn send_host(&mut self, command: &HostCommand) -> bool {
         if self.host.is_none() {
-            self.host = crate::render_client::UiHost::spawn(self.weak_self.clone(), &self.paths);
-            if self.host.is_none() {
-                self.host_disabled = true;
+            if self.host_retry_at.is_some_and(|at| Instant::now() < at) {
                 return false;
             }
+            self.host = crate::render_client::UiHost::spawn(self.weak_self.clone(), &self.paths);
+            if self.host.is_none() {
+                self.schedule_host_retry();
+                return false;
+            }
+            self.host_retry_at = None;
+            self.host_failures = 0;
         }
         let ok = self.host.as_mut().map(|h| h.send(command)).unwrap_or(false);
         if !ok {
             // The helper may have been stopped by an upgrader. Drop the broken
-            // pipe and allow the next frame to launch the replacement binary
-            // from disk; keep the stable shim resident in all host processes.
+            // pipe and retry with bounded backoff so one failed launch cannot
+            // permanently disable rendering for the rest of the host process.
             self.host = None;
+            self.schedule_host_retry();
         }
         ok
     }
 
+    fn schedule_host_retry(&mut self) {
+        let exponent = self.host_failures.min(5);
+        let delay = Duration::from_millis(200u64.saturating_mul(1u64 << exponent));
+        self.host_failures = self.host_failures.saturating_add(1);
+        self.host_retry_at = Some(Instant::now() + delay);
+    }
+
     fn render_state(&mut self) -> RenderState {
-        let caret = self.caret_rect();
+        let (evidence, caret) = self.observe_caret();
         RenderState {
             snapshot: self.snapshot.clone(),
             menu: self.menu.clone(),
             menu_selected: self.menu_selected,
-            scale: self.candidate_scale,
-            show_comments: self.show_comments,
+            scale: self.settings.candidate_scale.clamp(0.8, 1.6),
+            show_comments: self.settings.show_comments,
             palette: self.settings.palette.clone(),
-            caret: Some(UiRect {
-                left: caret.left,
-                top: caret.top,
-                right: caret.right,
-                bottom: caret.bottom,
-            }),
+            // Frozen v0.8 wire semantics, including its cursor fallback, for
+            // already-running older helpers. New helpers see caret_evidence
+            // and never consult this field for anchor selection.
+            caret: Some(caret),
+            caret_evidence: Some(evidence),
             candidate_font: self.settings.candidate_font.clone(),
             candidate_font_path: self.settings.candidate_font_path.clone(),
             // Compatibility envelope for older helpers. From 0.3.0 the real
@@ -274,35 +382,22 @@ impl Inner {
         }
     }
 
-    /// Returns false if the helper is unavailable, so the caller can paint
-    /// in-process on this frame instead of leaving the user with no UI.
+    /// Returns false if the disposable helper is temporarily unavailable.
+    /// There is no in-process painting fallback: rendering is always external.
     fn render_host(&mut self) -> bool {
         let state = self.render_state();
-        if self.send_host(&HostCommand::Render(state)) {
-            true
-        } else {
-            self.host_disabled = true;
-            false
-        }
+        self.send_host(&HostCommand::Render(state))
     }
 
     fn hide_menu(&mut self) {
-        if self.external_ui() {
-            if self.host.is_some() {
-                let _ = self.send_host(&HostCommand::HideMenu);
-            }
-        } else {
-            window::hide_window(self.menu_hwnd);
+        if self.host.is_some() {
+            let _ = self.send_host(&HostCommand::HideMenu);
         }
     }
 
     fn hide_candidates(&mut self) {
-        if self.external_ui() {
-            if self.host.is_some() {
-                let _ = self.send_host(&HostCommand::HideCandidate);
-            }
-        } else {
-            window::hide_window(self.candidate_hwnd);
+        if self.host.is_some() {
+            let _ = self.send_host(&HostCommand::HideCandidate);
         }
     }
 
@@ -340,7 +435,7 @@ impl Inner {
             HostEvent::HostUnavailable { reason } => {
                 log_line(&self.paths, &format!("ui host unavailable: {reason}"));
                 self.host = None;
-                self.host_disabled = true;
+                self.schedule_host_retry();
             }
             HostEvent::VoiceText { text } => {
                 let _ = self.on_voice_service_final(text);
@@ -379,6 +474,7 @@ impl Inner {
             self.deactivate()?;
         }
         self.refresh_settings();
+        self.advance_caret_context();
         self.thread_mgr = Some(tm.clone());
         self.client_id = tid;
         self.active = true;
@@ -421,7 +517,10 @@ impl Inner {
                 return Err(e);
             }
         };
-        let key_sink: ITfKeyEventSink = KeySink { inner: rc }.into();
+        let key_sink: ITfKeyEventSink = KeySink {
+            inner: Rc::clone(&rc),
+        }
+        .into();
         let advise = unsafe { keystrokes.AdviseKeyEventSink(tid, &key_sink, BOOL(1)) };
         if let Err(e) = advise {
             log_line(
@@ -433,8 +532,28 @@ impl Inner {
             self.active = false;
             return Err(e);
         }
+        match crate::langbar::register(&rc, tm, &self.paths) {
+            Ok(binding) => {
+                let icons = crate::langbar::is_available(&binding);
+                self.langbar = Some(binding);
+                log_line(
+                    &self.paths,
+                    &format!("native indicator item registered icons={icons}"),
+                );
+            }
+            Err(error) => log_line(
+                &self.paths,
+                &format!("native indicator item unavailable: {error}"),
+            ),
+        }
         // Connect eagerly when the daemon is already up; never block activation on startup.
         let _ = self.ensure_client();
+        if self.client.is_some() {
+            if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
+                self.snapshot = snapshot;
+            }
+        }
+        self.refresh_indicator();
         log_line(
             &self.paths,
             &format!("activated tid={tid} palette={}", self.settings.palette),
@@ -448,6 +567,9 @@ impl Inner {
         }
         self.close_menu_silent();
         self.hide_candidates();
+        if let Some(binding) = self.langbar.take() {
+            binding.remove();
+        }
         if let Some(tm) = self.thread_mgr.take() {
             if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
                 let _ = unsafe { km.UnadviseKeyEventSink(self.client_id) };
@@ -469,6 +591,7 @@ impl Inner {
         self.pending_up = false;
         self.snapshot = EngineSnapshot::unavailable("Rime 引擎未连接");
         self.active = false;
+        self.advance_caret_context();
         log_line(&self.paths, "deactivated");
         Ok(())
     }
@@ -476,13 +599,13 @@ impl Inner {
     fn close_menu_silent(&mut self) {
         self.hide_menu();
         self.menu = None;
-        self.menu_layout = Default::default();
     }
 
     fn cancel_composition(&mut self) {
         if self.client.is_some() {
             if let Some(Response::State(snapshot)) = self.rpc(&Request::CancelComposition) {
                 self.snapshot = snapshot;
+                self.refresh_indicator();
             }
         }
         self.hide_candidates();
@@ -490,10 +613,26 @@ impl Inner {
 
     pub fn on_thread_focus_changed(&mut self, focus: Option<&ITfContext>) {
         self.context = focus.cloned();
+        self.advance_caret_context();
         if focus.is_none() {
             self.close_menu_silent();
             self.cancel_composition();
+        } else if self.active && self.client.is_some() {
+            // Rime switches are global while each TSF host keeps its last
+            // snapshot. Refresh on focus so an already-open window shows the
+            // current 中/英 state immediately when the user returns to it.
+            if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
+                self.snapshot = snapshot;
+                self.refresh_indicator();
+            }
         }
+    }
+
+    /// Raw context identity for out-of-process caret caches. This is not an
+    /// anchor policy: it only prevents observations from one focus context
+    /// being mistaken for another.
+    fn advance_caret_context(&mut self) {
+        self.caret_context = self.caret_context.wrapping_add(1);
     }
 
     fn test_key(&mut self, wparam: usize, lparam: isize, is_up: bool) -> bool {
@@ -592,6 +731,7 @@ impl Inner {
             .map(|s| !s.is_empty())
             .unwrap_or(false);
         self.snapshot = outcome.snapshot;
+        self.refresh_indicator();
         if let Some(text) = outcome.commit {
             if !text.is_empty() {
                 self.insert_text(&text);
@@ -622,9 +762,7 @@ impl Inner {
             .unwrap_or(false);
         let show = snap.engine_ready && (has_candidates || (snap.status.composing && has_preedit));
         if show {
-            if !self.external_ui() || !self.render_host() {
-                window::show_candidate_window(self);
-            }
+            let _ = self.render_host();
         } else {
             self.hide_candidates();
         }
@@ -651,7 +789,10 @@ impl Inner {
         }
     }
 
-    pub fn caret_rect(&mut self) -> RECT {
+    /// Observe raw TSF caret geometry. This shim does not choose a mouse
+    /// fallback or a window-relative substitute; `imee-ui-host.exe` owns that
+    /// policy so it can be updated independently of every loaded host process.
+    fn observe_caret(&mut self) -> (CaretEvidence, UiRect) {
         let mut fresh = None;
         if let Some(context) = self.context.clone() {
             let out = Rc::new(Cell::new(None));
@@ -668,37 +809,52 @@ impl Inner {
                 fresh = out.get();
             }
         }
-        if let Some(rc) = fresh {
+        // Raw facts go to new renderers even when the COM call returned an
+        // implausible rectangle; validation and cache ownership live there.
+        let raw = fresh.map(|(rc, clipped)| {
+            (
+                UiRect {
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                },
+                clipped,
+            )
+        });
+        // Frozen v0.8 legacy projection for helpers already present in old
+        // host processes. It intentionally preserves the old fallback rules.
+        if let Some((rc, _)) = fresh {
             if rc.right >= rc.left && rc.bottom >= rc.top && rc.left > -10000 && rc.top > -10000 {
                 self.last_caret = Some(rc);
-                return rc;
             }
         }
-        if let Some(rc) = self.last_caret {
-            return rc;
-        }
-        let mut p = windows::Win32::Foundation::POINT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+        let legacy = self
+            .last_caret
+            .map(|rc| UiRect {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            })
+            .unwrap_or_else(|| {
+                let mut p = windows::Win32::Foundation::POINT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+                }
+                UiRect {
+                    left: p.x,
+                    top: p.y,
+                    right: p.x,
+                    bottom: p.y,
+                }
+            });
+        let evidence = CaretEvidence {
+            observed: raw.as_ref().map(|(rc, _)| *rc),
+            clipped: raw.map(|(_, clipped)| clipped).unwrap_or(false),
+            context: self.caret_context,
         };
-        RECT {
-            left: p.x,
-            top: p.y,
-            right: p.x,
-            bottom: p.y,
-        }
-    }
-
-    pub fn caret_rect_or_cursor(&mut self) -> (i32, i32) {
-        let rc = self.caret_rect();
-        (rc.left, rc.bottom)
-    }
-
-    pub fn on_candidate_click(&mut self, x: i32, y: i32) {
-        let Some(index) = self.candidate_layout.hit(x, y) else {
-            return;
-        };
-        self.select_candidate_index(index);
+        (evidence, legacy)
     }
 
     fn select_candidate_index(&mut self, index: usize) {
@@ -706,17 +862,6 @@ impl Inner {
             Some(Response::Key(outcome)) => self.apply_outcome(outcome),
             _ => {}
         }
-    }
-
-    /// First phase of right-click handling, called with a short RefCell borrow.
-    /// The blocking native TrackPopupMenu loop runs only after this borrow is
-    /// released, because it can dispatch TSF focus callbacks into this service.
-    pub fn prepare_context_menu(&mut self) -> Option<(HWND, MenuModel)> {
-        let Some(hwnd) = self.candidate_hwnd else {
-            return None;
-        };
-        let model = self.prepare_context_model()?;
-        Some((hwnd, model))
     }
 
     fn prepare_context_model(&mut self) -> Option<MenuModel> {
@@ -744,6 +889,7 @@ impl Inner {
                 // this uncommitted preedit, committed text is already in the app.
                 self.cancel_composition();
                 self.snapshot = EngineSnapshot::unavailable("正在重启 Rime 引擎，请稍候重新输入…");
+                self.refresh_indicator();
                 let paths = self.paths.clone();
                 let engine_exe = locate_engine_exe();
                 // Do not send the next keystroke into the old pipe while the
@@ -867,36 +1013,19 @@ impl Inner {
                 if response.is_some() {
                     if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
                         self.snapshot = snapshot;
+                        self.refresh_indicator();
                     }
                     self.refresh_settings();
                     self.update_candidates();
-                    if let Some(hwnd) = self.candidate_hwnd {
-                        unsafe {
-                            let _ =
-                                windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
-                        }
-                    }
                 }
             }
         }
     }
 
-    fn open_settings(&self) {
-        let Some(dir) = module_dir() else {
-            return;
-        };
-        let exe = dir.join("imee.exe");
-        if !exe.is_file() {
-            log_line(&self.paths, "open settings skipped: imee.exe not found");
-            return;
-        }
-        match std::process::Command::new(exe)
-            .arg("--page")
-            .arg("menus")
-            .spawn()
-        {
-            Ok(_) => log_line(&self.paths, "settings opened from candidate context menu"),
-            Err(e) => log_line(&self.paths, &format!("open settings failed: {e}")),
+    pub(crate) fn open_settings(&self) {
+        match launch_settings_window() {
+            Ok(()) => log_line(&self.paths, "settings opened from TSF action"),
+            Err(error) => log_line(&self.paths, &error),
         }
     }
 
@@ -909,11 +1038,14 @@ impl Inner {
         self.client = None;
         self.spawn_attempted = false;
         self.snapshot = EngineSnapshot::unavailable("界面与配置已重载，输入后自动重连引擎…");
+        self.refresh_indicator();
         log_line(
             &self.paths,
             &format!(
                 "frontend reloaded palette={} scale={} comments={}",
-                self.settings.palette, self.candidate_scale, self.show_comments
+                self.settings.palette,
+                self.settings.candidate_scale.clamp(0.8, 1.6),
+                self.settings.show_comments
             ),
         );
     }
@@ -933,16 +1065,13 @@ impl Inner {
                 0
             };
             self.menu = Some(model);
-            if !self.external_ui() || !self.render_host() {
-                window::show_menu_window(self);
-            }
+            let _ = self.render_host();
         }
     }
 
     pub fn close_menu(&mut self) {
         self.hide_menu();
         self.menu = None;
-        self.menu_layout = Default::default();
         self.update_candidates();
     }
 
@@ -1005,9 +1134,7 @@ impl Inner {
     }
 
     fn redraw_menu(&mut self) {
-        if !self.external_ui() || !self.render_host() {
-            window::invalidate_menu(self.menu_hwnd);
-        }
+        let _ = self.render_host();
     }
 
     fn activate_menu_selection(&mut self, switch_step: Option<(usize, isize)>) {
@@ -1045,10 +1172,9 @@ impl Inner {
         }
         if let Some(Response::State(snapshot)) = self.rpc(&Request::GetState) {
             self.snapshot = snapshot;
+            self.refresh_indicator();
         }
-        if !self.external_ui() || !self.render_host() {
-            window::show_menu_window(self);
-        }
+        let _ = self.render_host();
     }
 
     fn menu_select_schema(&mut self, id: String) {
@@ -1075,13 +1201,6 @@ impl Inner {
             }),
         };
         self.set_menu_response(response);
-    }
-
-    pub fn on_menu_click(&mut self, x: i32, y: i32) {
-        let Some(hit) = self.menu_layout.hit(x, y) else {
-            return;
-        };
-        self.dispatch_menu_hit(hit);
     }
 
     fn dispatch_menu_hit(&mut self, hit: MenuHit) {
@@ -1319,7 +1438,7 @@ impl ITfEditSession_Impl for InsertTextEdit_Impl {
 #[implement(ITfEditSession)]
 struct CaretEdit {
     context: ITfContext,
-    out: Rc<Cell<Option<RECT>>>,
+    out: Rc<Cell<Option<(RECT, bool)>>>,
 }
 
 impl ITfEditSession_Impl for CaretEdit_Impl {
@@ -1337,7 +1456,7 @@ impl ITfEditSession_Impl for CaretEdit_Impl {
                     let mut rc = RECT::default();
                     let mut clipped = BOOL(0);
                     if unsafe { view.GetTextExt(ec, range, &mut rc, &mut clipped) }.is_ok() {
-                        rect = Some(rc);
+                        rect = Some((rc, clipped.as_bool()));
                     }
                 }
             }
@@ -1405,6 +1524,20 @@ pub(crate) fn locate_bundled_binary(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Launch the installed settings UI without requiring an engine session, an
+/// active composition, candidate popup, or a borrow of `Inner`. This is used
+/// by shell actions such as right-clicking the native indicator at any time.
+pub(crate) fn launch_settings_window() -> std::result::Result<(), String> {
+    let exe = locate_bundled_binary(&["imee.exe", "imee"])
+        .ok_or_else(|| "open settings skipped: imee.exe not found".to_string())?;
+    std::process::Command::new(exe)
+        .arg("--page")
+        .arg("menus")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("open settings failed: {error}"))
 }
 
 pub(crate) fn module_dir() -> Option<PathBuf> {

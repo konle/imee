@@ -2813,6 +2813,15 @@ impl App {
                 )
                 .changed();
             ui.label(RichText::new("按 AI 主快捷键打开一个可聚焦的文字面板：可以直接打字、粘贴原文或让语音填入指令；也可以点明确动作。结果先流式预览，确认后才走稳定提交协议。没有配置或关闭 AI 不影响 Rime 正常打字和本地听写。").color(MUTED).size(11.5));
+            changed |= ui
+                .checkbox(
+                    &mut self.settings.ai.capture_clipboard_fallback,
+                    RichText::new("兼容捕获：只读 UI Automation 读不到选区时，允许临时模拟 Ctrl+C 并恢复纯文本剪贴板")
+                        .color(INK)
+                        .size(13.5),
+                )
+                .changed();
+            ui.label(RichText::new("默认关闭。启用后仅对非受保护的普通选区生效；若原剪贴板含图片、文件或富文本格式则拒绝覆盖，遇到密码/受保护控件始终不读取。捕获的过程与结果会写入 ai-host 诊断状态，不记录正文。").color(MUTED).size(11.0));
             ui.add_space(8.0);
             for (which, title, value) in [
                 (

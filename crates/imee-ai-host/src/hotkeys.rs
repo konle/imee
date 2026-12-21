@@ -4,7 +4,8 @@
 use imee_core::config::{AiSettings, AppPaths};
 use imee_core::voice_service::{MOD_NOREPEAT, parse_hotkey};
 use std::mem::size_of;
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -38,8 +39,17 @@ struct State {
 static SENDER: OnceLock<mpsc::Sender<Hotkey>> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+#[derive(Default)]
+pub struct HotkeyHealth {
+    pub open_registered: AtomicBool,
+    pub translate_registered: AtomicBool,
+}
+
 fn register(hwnd: HWND, id: i32, text: &str) -> bool {
     let Some(spec) = parse_hotkey(text) else {
+        crate::diagnostics::info(&format!(
+            "hotkey {text}: invalid format or missing modifier"
+        ));
         return false;
     };
     match unsafe {
@@ -50,8 +60,12 @@ fn register(hwnd: HWND, id: i32, text: &str) -> bool {
             spec.virtual_key,
         )
     } {
-        Ok(()) => true,
+        Ok(()) => {
+            crate::diagnostics::info(&format!("hotkey registered: {text}"));
+            true
+        }
         Err(e) => {
+            crate::diagnostics::info(&format!("hotkey registration failed: {text}: {e}"));
             eprintln!("[ai-host] cannot register {text}: {e}");
             false
         }
@@ -93,6 +107,16 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                                 state.translate = fresh.enabled
                                     && !fresh.translate_hotkey.trim().is_empty()
                                     && register(hwnd, ID_TRANSLATE, &fresh.translate_hotkey);
+                                if let Some(health) = HEALTH.get() {
+                                    health.open_registered.store(state.open, Ordering::Relaxed);
+                                    health
+                                        .translate_registered
+                                        .store(state.translate, Ordering::Relaxed);
+                                }
+                                crate::diagnostics::info(&format!(
+                                    "configuration refreshed enabled={} open={} translate={}",
+                                    fresh.enabled, state.open, state.translate
+                                ));
                                 state.settings = fresh;
                             }
                         }
@@ -105,8 +129,16 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
     }
 }
 
-pub fn spawn(paths: AppPaths, settings: AiSettings, tx: mpsc::Sender<Hotkey>) {
+static HEALTH: OnceLock<Arc<HotkeyHealth>> = OnceLock::new();
+
+pub fn spawn(
+    paths: AppPaths,
+    settings: AiSettings,
+    tx: mpsc::Sender<Hotkey>,
+    health: Arc<HotkeyHealth>,
+) {
     let _ = SENDER.set(tx);
+    let _ = HEALTH.set(Arc::clone(&health));
     let _ = std::thread::Builder::new()
         .name("imee-ai-hotkeys".into())
         .spawn(move || unsafe {
@@ -138,6 +170,14 @@ pub fn spawn(paths: AppPaths, settings: AiSettings, tx: mpsc::Sender<Hotkey>) {
             let translate = settings.enabled
                 && !settings.translate_hotkey.trim().is_empty()
                 && register(hwnd, ID_TRANSLATE, &settings.translate_hotkey);
+            health.open_registered.store(open, Ordering::Relaxed);
+            health
+                .translate_registered
+                .store(translate, Ordering::Relaxed);
+            crate::diagnostics::info(&format!(
+                "hotkey thread ready open={open} translate={translate} ({}, {})",
+                settings.hotkey, settings.translate_hotkey
+            ));
             eprintln!(
                 "[ai-host] hotkeys open={open} translate={translate} ({}, {})",
                 settings.hotkey, settings.translate_hotkey

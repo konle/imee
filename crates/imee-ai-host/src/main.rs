@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod context;
+mod diagnostics;
 mod hotkeys;
 mod provider;
 
 use eframe::egui::{self, Color32, FontId, Margin, RichText};
 use hotkeys::Hotkey;
+use imee_core::ai_health::{AI_HEALTH_SCHEMA, AiHostHealth, now_unix_ms};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::voice_service::{CommitOutcome, collapse_selection_to_end, commit_final_text};
 use provider::{ChatMessage, ProviderEvent};
@@ -72,9 +75,15 @@ struct AiApp {
     paths: AppPaths,
     settings: Settings,
     hotkeys: Receiver<Hotkey>,
+    hotkey_health: Arc<hotkeys::HotkeyHealth>,
+    started_at_ms: u64,
+    last_health_write: Instant,
+    health_seq: u64,
     visible: bool,
     target: isize,
+    last_external_target: isize,
     context_text: String,
+    last_capture: Option<context::CaptureOutcome>,
     instruction: String,
     action: Option<Action>,
     result: String,
@@ -94,6 +103,7 @@ impl AiApp {
         paths: AppPaths,
         settings: Settings,
         rx: Receiver<Hotkey>,
+        hotkey_health: Arc<hotkeys::HotkeyHealth>,
         show_now: bool,
         home_pos: egui::Pos2,
     ) -> Self {
@@ -102,9 +112,15 @@ impl AiApp {
             paths,
             settings,
             hotkeys: rx,
+            hotkey_health,
+            started_at_ms: now_unix_ms(),
+            last_health_write: Instant::now() - Duration::from_secs(5),
+            health_seq: 0,
             visible: show_now,
             target: 0,
+            last_external_target: 0,
             context_text: String::new(),
+            last_capture: None,
             instruction: String::new(),
             action: None,
             result: String::new(),
@@ -132,7 +148,96 @@ impl AiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                 -20_000.0, -20_000.0,
             )));
+            if self.last_external_target != 0 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                        windows::Win32::Foundation::HWND(
+                            self.last_external_target as *mut std::ffi::c_void,
+                        ),
+                    );
+                }
+            }
         }
+    }
+
+    fn write_health(&mut self) {
+        if self.last_health_write.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.last_health_write = Instant::now();
+        self.health_seq = self.health_seq.wrapping_add(1);
+        let enabled = self.settings.ai.enabled;
+        let health = AiHostHealth {
+            schema: AI_HEALTH_SCHEMA,
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            started_at_ms: self.started_at_ms,
+            updated_at_ms: now_unix_ms(),
+            ui_seq: self.health_seq,
+            ai_enabled: enabled,
+            hotkey: self.settings.ai.hotkey.clone(),
+            translate_hotkey: self.settings.ai.translate_hotkey.clone(),
+            open_registered: enabled && self.hotkey_health.open_registered.load(Ordering::Relaxed),
+            translate_registered: enabled
+                && (self.settings.ai.translate_hotkey.trim().is_empty()
+                    || self
+                        .hotkey_health
+                        .translate_registered
+                        .load(Ordering::Relaxed)),
+        };
+        if let Err(error) = imee_core::ai_health::write_health(&self.paths, &health) {
+            diagnostics::info(&format!("health write failed: {error}"));
+        }
+    }
+
+    fn own_window(target: isize) -> bool {
+        if target == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                windows::Win32::Foundation::HWND(target as *mut std::ffi::c_void),
+                Some(&mut pid),
+            );
+        }
+        pid == std::process::id()
+    }
+
+    fn recapture_selection(&mut self, ctx: &egui::Context) {
+        let target = if self.last_external_target != 0 {
+            self.last_external_target
+        } else {
+            self.target
+        };
+        if target == 0 || Self::own_window(target) {
+            self.status = Status::Notice;
+            self.status_text =
+                "没有可重新读取的外部目标窗口；请回到原应用重新选择文字后再呼出。".into();
+            return;
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                windows::Win32::Foundation::HWND(target as *mut std::ffi::c_void),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(110));
+        let outcome = context::capture(target, self.settings.ai.capture_clipboard_fallback);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let message = outcome.status_line();
+        if let Some(captured) = &outcome.result {
+            self.target = target;
+            self.last_external_target = target;
+            self.context_text = captured.text.clone();
+            self.action = None;
+            self.result.clear();
+            self.status = Status::Idle;
+            self.status_text = format!("已重新读取选区：{message}");
+        } else {
+            self.status = Status::Notice;
+            self.status_text = message;
+        }
+        self.last_capture = Some(outcome);
     }
 
     fn cancel_generation(&mut self) {
@@ -161,17 +266,39 @@ impl AiApp {
             return;
         }
         self.cancel_generation();
-        self.target = target;
-        self.context_text = if target != 0 && target != ctx.input(|_| 0) {
-            context::read_selection().unwrap_or_default()
+        let external = target != 0 && !Self::own_window(target);
+        if external {
+            self.last_external_target = target;
+        }
+        self.target = if external {
+            target
+        } else if self.last_external_target != 0 && !Self::own_window(self.last_external_target) {
+            self.last_external_target
         } else {
-            String::new()
+            0
         };
+        let capture = context::capture(self.target, self.settings.ai.capture_clipboard_fallback);
+        let capture_message = capture.status_line();
+        self.context_text = capture
+            .result
+            .as_ref()
+            .map(|found| found.text.clone())
+            .unwrap_or_default();
+        self.last_capture = Some(capture);
         self.instruction.clear();
         self.result.clear();
         self.action = None;
         self.status = Status::Idle;
-        self.status_text.clear();
+        self.status_text = if self
+            .last_capture
+            .as_ref()
+            .and_then(|capture| capture.result.as_ref())
+            .is_some()
+        {
+            String::new()
+        } else {
+            capture_message.clone()
+        };
         self.focus_input = true;
         self.show_window(ctx, true);
         if kind == "translate" {
@@ -183,9 +310,10 @@ impl AiApp {
             } else {
                 self.action = Some(Action::TranslateAuto);
                 self.status = Status::Notice;
-                self.status_text =
-                    "未读取到选中文字：请在下方原文框粘贴或输入要翻译的内容，再按 Ctrl+Enter。"
-                        .into();
+                self.status_text = format!(
+                    "未读取到选中文字（{}）：请在下方原文框粘贴或输入要翻译的内容，再按 Ctrl+Enter。",
+                    capture_message
+                );
             }
         }
     }
@@ -322,8 +450,8 @@ impl AiApp {
         }
         std::thread::sleep(Duration::from_millis(110));
         if replace {
-            match context::read_selection() {
-                Some(now) if now.trim() == self.context_text.trim() => {}
+            match context::capture(self.target, false).result {
+                Some(now) if now.text.trim() == self.context_text.trim() => {}
                 _ => {
                     self.status = Status::Error;
                     self.status_text = "目标选区已经改变或无法验证；为避免覆盖错误内容，未应用。可重试或复制结果。".into();
@@ -465,6 +593,7 @@ fn install_fonts(ctx: &egui::Context) {
 
 impl eframe::App for AiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.write_health();
         while let Ok(event) = self.hotkeys.try_recv() {
             self.handle_hotkey(ctx, event);
         }
@@ -558,11 +687,27 @@ impl eframe::App for AiApp {
 
 impl AiApp {
     fn command_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let capture_line = self
+            .last_capture
+            .as_ref()
+            .map(|capture| capture.status_line());
+        let capture_ok = self
+            .last_capture
+            .as_ref()
+            .is_some_and(|capture| capture.result.is_some());
         egui::Frame::new().fill(CARD).corner_radius(10.0).inner_margin(Margin::same(15)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("原文 / 上下文").color(INK).strong().size(14.0));
-                ui.label(RichText::new(if self.context_text.is_empty() { "未读取到选区，可在下面粘贴原文，或直接在 AI 指令框输入内容" } else { "来自当前焦点选区（只读捕获，可在这里修改或粘贴）" }).color(MUTED).size(11.5));
+                ui.label(RichText::new(if self.context_text.is_empty() { "可在下面粘贴原文，或直接在 AI 指令框输入内容" } else { "捕获原文，可在这里修改或粘贴；下方 AI 指令框是另一项输入" }).color(MUTED).size(11.5));
             });
+            if let Some(line) = capture_line {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(line).color(if capture_ok { OK } else { DANGER }).size(11.5));
+                    if ui.button("重新读取选区").clicked() {
+                        self.recapture_selection(ctx);
+                    }
+                });
+            }
             ui.add(egui::TextEdit::multiline(&mut self.context_text).desired_rows(5).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("原文、邮件、对话或笔记…（可粘贴）"));
             ui.add_space(8.0);
             ui.label(RichText::new("AI 指令（可选）：可以直接输入自然语言，也可以点下面的明确动作").color(INK).strong().size(14.0));
@@ -743,6 +888,13 @@ impl AiApp {
 
 fn main() -> eframe::Result<()> {
     let paths = AppPaths::discover();
+    diagnostics::init(&paths.logs);
+    diagnostics::info(&format!(
+        "starting pid={} version={} home=[{}]",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION"),
+        paths.home.display()
+    ));
     let settings = paths.load_settings().unwrap_or_default();
     let show_now = std::env::args().any(|a| a == "--show");
     // One resident UI per Imee home. The mutex handle stays alive for process lifetime.
@@ -760,6 +912,7 @@ fn main() -> eframe::Result<()> {
             if unsafe { windows::Win32::Foundation::GetLastError() }
                 == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
             {
+                diagnostics::info("second AI host instance ignored (per-home mutex already held)");
                 return Ok(());
             }
             h
@@ -767,7 +920,13 @@ fn main() -> eframe::Result<()> {
         Err(_) => return Ok(()),
     };
     let (tx, rx) = mpsc::channel();
-    hotkeys::spawn(paths.clone(), settings.ai.clone(), tx);
+    let hotkey_health = Arc::new(hotkeys::HotkeyHealth::default());
+    hotkeys::spawn(
+        paths.clone(),
+        settings.ai.clone(),
+        tx,
+        Arc::clone(&hotkey_health),
+    );
     let screen_w = unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
             windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
@@ -798,7 +957,7 @@ fn main() -> eframe::Result<()> {
             .with_visible(true),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Imee AI",
         options,
         Box::new(move |cc| {
@@ -807,9 +966,15 @@ fn main() -> eframe::Result<()> {
                 paths,
                 settings,
                 rx,
+                hotkey_health,
                 show_now,
                 egui::pos2(x, y),
             )))
         }),
-    )
+    );
+    diagnostics::info(&format!(
+        "AI host event loop exiting result_ok={}",
+        result.is_ok()
+    ));
+    result
 }

@@ -501,6 +501,28 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - **兼容回退**：普通桌面 TSF 在没有常驻代理时会尝试隐藏启动代理；仍不可用则保留旧的直接子进程与进程内 GDI 回退。已有输入、Rime 引擎、稳定提交协议、快捷键与语音路径不变，没有添加任何按应用名称／进程名分支。
 - **验证**：真实 WinForms RichEdit TSF 宿主经代理输入 `ni`，候选窗口由代理的独立子进程显示；空格提交得到「你」，DPI 感知的真实鼠标点击第二候选后输出「你泥」，代理收到 `candidate_click index=1` 并转发到 TSF。强制结束宿主后渲染子进程被回收、代理继续服务。并发启动两个真实引擎只有一个进入 librime。详细证据和未在本机提升安装的边界见 [docs/TESTING.md](docs/TESTING.md) 第 25 节。
 
+### 0.9.1：TSF 长期稳定边界、Windows 原生输入指示器与随时可用的品牌托盘
+
+- **模式状态更明确、跨焦点不滞后**：中文模式为朱红「中」，英文模式为墨蓝「英」，未就绪为灰色「I」。除按键结果、原生左键切换和模式隔间更新外，TSF 在重新获得焦点时主动查询引擎当前 `ascii_mode`，所以从其他窗口切回来不会继续显示旧模式。托盘在独立线程刷新引擎快照，模式改变后更新图标和提示。
+- **右键设置不依赖候选窗或引擎**：原生输入指示器右键直接启动已安装的 `imee.exe --page menus`，不需要借用 `Inner`，不经过 Rime，也不要求先打出候选。托盘的右键菜单改用后台刷新好的缓存模型，UI 线程不再同步等待引擎，即使引擎尚未就绪也立即可见「打开 Imee 设置…」；左键同样直接打开设置。Explorer 重启重建和品牌图标回退继续保留。
+- **TSF 不再包含第二个 GDI 渲染器**：删除进程内 `crates/imee-tsf/src/window.rs` 的候选窗、菜单绘制、字体、布局和命中测试，以及 `Inner` 里的窗口句柄、调色板、布局状态。输入仍由 TSF 捕获并同步交给独立 Rime 引擎，但每一个候选／菜单像素始终属于可热替换的 `imee-ui-host.exe`。如果渲染器暂时缺失，打字和提交仍独立工作；渲染失败改为 200 ms 起、指数增长、上限 6.4 s 的非粘滞重试，不再因一次失败永久停用到宿主重启。
+- **光标策略彻底外移**：TSF 的 `CaretEdit` 只读取原始 `GetTextExt` 结果及 clipped 标志，附加焦点 generation；不校验、不缓存、不替换鼠标坐标。`imee-core::anchor::AnchorPolicy` 只在外置渲染器运行：校验正面积/范围、按 generation 清除跨焦点缓存、250 ms TTL、实时观测优先于短期缓存。新格式下只要存在前景窗口，鼠标位于副屏绝不作为候选锚点；无可靠光标时使用前台窗口内部的保守回退，菜单与候选共用同一次决策。
+  `RenderState.protocol` 保持 `1`，只追加可选 `caret_evidence`。新壳仍为旧 0.7/0.8 渲染器保留原样的兼容 `caret`（包括旧版鼠标回退），但新渲染器看到 evidence 后忽略该字段，因此滚动升级双向兼容。
+- **Windows 11 原生输入指示器（语言栏项目）**：TSF 激活时向当前线程的 `ITfLangBarItemMgr` 添加真正的 `GUID_LBI_INPUTMODE` `ITfLangBarItemButton`，同一 COM 项实现 `ITfSource`，接收系统管理器的 `ITfLangBarItemSink`。`GetTooltipString` 给出方案和真实模式，`GetIcon` 每次返回 `CopyIcon` 的新 HICON（所有权交给 Shell）。该 COM 项已实测收到系统回调，见测试文档。
+- **真实中英文状态与点击**：TSF 在每次引擎快照变化时把 Rime `ascii_mode` / `full_shape` 发布到 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`，同时维护 OPENCLOSE/DISABLED；模式变化后向管理器发送 `TF_LBI_ICON | TF_LBI_TOOLTIP`。左键调用引擎切换真实 `ascii_mode`，右键打开 Imee 设置；现代任务栏的输入法列表浮层仍由 Windows 拥有，不伪造可定制多按钮。仅新增已经实现的 `SYSTRAYSUPPORT`、`INPUTMODECOMPARTMENT` 正式分类；仍明确不声明 `UIELEMENTENABLED`、`COMLESS`、`SECUREMODE`。
+- **品牌与模式图标**：TSF DLL 嵌入 `imee-brand.ico`（16/20/24/32/40/48 px、32 位透明 PNG 帧，深蓝金「万」），供语言配置的品牌图标资源使用；模式图标由运行时生成，中文为朱红「中」、英文为墨蓝「英」、未就绪为灰色「I」。
+  `imee-tray.exe` 不再使用 Windows 通用 `IDI_APPLICATION`，改用同一品牌图标集；每 1.5 s 从引擎刷新模式并更新图标、提示和菜单，右键保留设置/方案/开关/重启，左键打开设置；处理 `TaskbarCreated`，Explorer 重启后可重新注册。Windows 11 的普通通知图标默认可能进入 `^` 溢出区，可在“设置 → 个性化 → 任务栏 → 其他系统托盘图标”将 Imee 固定到可见区；原生输入指示器与品牌托盘互相独立。
+- **验证**：0.9.0 在 x64 RichEdit 真实按键探针中经 broker 消费 `ni`、未泄漏原文；日志记录 `anchor source=Observed`。新进程激活后 Windows 管理器完成 `AdviseSink`、`AddItem` 和 `GetIcon mode=Chinese`；真实 Shift 切换使原生图标依次收到 Chinese→English→Chinese 更新，托盘同步记录 `Chinese -> English -> Chinese`，最终引擎 `ascii_mode=0`。0.9.1 的异步托盘、右键入口与最终构建证据见 [docs/TESTING.md](docs/TESTING.md) 第 27–28 节。
+
+### 0.10.0：AI host 监督自愈、可靠选区捕获管线与可选剪贴板兼容模式
+
+- **P0 — AI host 生命周期由托盘监督**：`imee-tray.exe` 启动和每个状态周期检查 `imee-ai-host.exe`。AI host 每 250 ms 原子写 `state/ai-host-health.json`，报告 PID、版本、UI 线程心跳及主/翻译热键是否真正注册；托盘区分就绪、启动中、已禁用、热键冲突、无响应与未运行。异常退出按 `500 ms → 1 s → 2 s → 5 s → 15 s` 退避自动重启，心跳超时仅终止已验证路径的 `imee-ai-host.exe`。托盘右键显示 AI 状态并提供「打开 AI 助手」「重启 AI 助手」，均不依赖候选窗或输入引擎。`logs/ai-host.log` 记录启动、热键、配置刷新和捕获结果（只记录来源、耗时、字符数，不记录正文/密钥）；release 的 eprintln 不再是唯一诊断。
+- **P1 — 分层只读捕获**：`context.rs` 在独立线程初始化 STA/UI Automation 并设 900 ms 总超时，最多 3 次短重试；从焦点元素起最多向上 4 层寻找 TextPattern 文档节点，检测并记录派生的 TextPattern2，读取所有选区中的首个非空文本。密码/受保护属性优先拒绝。热键记录真实外部前台 HWND/PID，修正原先恒真的自身窗口判断；AI 隐藏回焦点，保留最近外部目标。`ai-host.log` 与面板明确区分无目标、焦点已离开、超时、不支持 TextPattern、无选区、空文本、受保护、COM 错误和剪贴板失败，不再静默伪装成功。
+- **P2 — 面板状态与重新读取**：AI 面板显示捕获来源、目标控件类/PID、字符数、只读 UIA 深度/尝试次数/耗时，或具体失败原因；保留可编辑的「原文 / 上下文」与独立「AI 指令」区分。新增「重新读取选区」按钮：暂时回到已记录的外部目标、重新捕获、再恢复面板。结果写回前仍用同一只读捕获核对原文未变化。设置页与提示明确说明原文框位置。
+- **P3 — 可选剪贴板兼容捕获**：`AiSettings.capture_clipboard_fallback` 默认 `false`，设置页「AI 写作助手」可显式开启。仅在 UIA 已完成检查、确认非受保护的普通控件且返回 `NoTextPattern/NoSelection/Empty` 时，等待 Ctrl/Alt/Shift 释放后对记录的目标模拟 Ctrl+C。原剪贴板只允许空或纯文本（Unicode/ANSI/OEM/Locale）才快照；含图片、文件、HTML 或任何自定义格式直接拒绝覆盖。复制后轮询序列号读取 Unicode 文本并恢复原纯文本；超时、富格式、剪贴板占用、恢复失败均单独报告，不把正文写入日志。受保护、超时、未知 COM 错误一律 fail-closed，不尝试复制。
+- **TSF 瘦架构约束**：`git diff fad263d -- crates/imee-tsf` 为空，TSF 没有新增 AI、UIA、剪贴板、进程监督职责；生命周期全在托盘，健康和捕获只在 `imee-core`/`imee-ai-host`。TSF 仍只有按键、原始光标、引擎 RPC、渲染转发与原生指示器。由于共享 `AiSettings` 新增一个 serde 字段，TSF 二进制约增加 2 KB，这是设置兼容层的字段名，不是 AI 功能进入 TSF。
+- **验证**：最终安装版由托盘自动拉起新 AI host，`ai-host.log` 记录主/翻译热键均注册成功，健康文件 `open_registered=true, translate_registered=true`。手动强制结束 AI host 后约 4 秒托盘自动拉起新 PID，日志记录退出、500 ms 退避、spawn 与「就绪」；更新最终 AI 二进制时再次终止，托盘自动恢复并匹配最终哈希。注入托盘右键回调 72 ms 内打开原生菜单并正常关闭。详细矩阵、测试计数和改进边界见 [docs/TESTING.md](docs/TESTING.md) 第 29 节。
+
 ## License
 
 Imee 源码：MIT（[LICENSE](LICENSE)）。随包的 librime/Weasel 运行时与预设数据遵循其上游许可（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。万象词库不随包分发。

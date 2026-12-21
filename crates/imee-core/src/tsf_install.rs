@@ -434,9 +434,10 @@ fn imee_guids() -> (windows::core::GUID, windows::core::GUID) {
     )
 }
 
-fn profile_categories() -> [windows::core::GUID; 3] {
+fn profile_categories() -> [windows::core::GUID; 5] {
     use windows::Win32::UI::TextServices::{
         GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+        GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
     };
     [
         GUID_TFCAT_CATEGORY_OF_TIP,
@@ -445,6 +446,13 @@ fn profile_categories() -> [windows::core::GUID; 3] {
         // such as Windows 11 SearchHost. Without this capability they never
         // load the TIP, even though classic desktop apps work.
         GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+        // Native input indicator / language-bar item. The TIP exposes a real
+        // GUID_LBI_INPUTMODE ITfLangBarItemButton, handles ITfSource sink
+        // updates and supplies branded mode icons.
+        GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+        // Rime ascii/full-shape mode is published through Windows TSF input
+        // mode compartments on every snapshot change.
+        GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
     ]
 }
 
@@ -494,7 +502,7 @@ fn publish_profile(dll: &Path) -> std::result::Result<usize, String> {
                 std::ptr::from_ref(&clsid),
             ) {
                 let _ = mgr.UnregisterProfile(&clsid, TSF_LANGID, &profile, 0);
-                return Err(format!("注册键盘 TSF 分类失败：{e}"));
+                return Err(format!("注册 TSF 分类失败：{e}"));
             }
             count += 1;
         }
@@ -724,15 +732,21 @@ mod tests {
     #[test]
     fn production_profile_advertises_modern_host_compatibility() {
         use windows::Win32::UI::TextServices::{
-            GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+            GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_COMLESS,
+            GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+            GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
         };
         let categories = profile_categories();
-        assert_eq!(categories.len(), 3);
+        assert_eq!(categories.len(), 5);
         assert!(categories.contains(&GUID_TFCAT_CATEGORY_OF_TIP));
         assert!(categories.contains(&GUID_TFCAT_TIP_KEYBOARD));
         assert!(
             categories.contains(&GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT),
             "Windows 11 SearchHost and modern input hosts filter on IMMERSIVESUPPORT"
         );
+        assert!(categories.contains(&GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT));
+        assert!(categories.contains(&GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT));
+        assert!(!categories.contains(&GUID_TFCAT_TIPCAP_UIELEMENTENABLED));
+        assert!(!categories.contains(&GUID_TFCAT_TIPCAP_COMLESS));
     }
 }

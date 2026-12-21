@@ -4,9 +4,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
+mod menu;
+
+use ai::AiSupervisor;
+use imee_core::brand_icon::{BrandIconSet, BrandMode};
 use imee_core::client::{ensure_daemon, restart_daemon};
 use imee_core::config::AppPaths;
-use imee_core::context_menu::{ContextAction, decode_context_command, execute_context_command};
 use imee_core::ipc::connect_pipe;
 use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use std::fs::OpenOptions;
@@ -25,21 +29,28 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, HICON, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
+    GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::w;
 
 const CALLBACK_MESSAGE: u32 = WM_APP + 100;
+const MODEL_UPDATED_MESSAGE: u32 = WM_APP + 101;
 const ICON_ID: u32 = 1;
+const STATUS_TIMER_ID: usize = 0x1EE;
+const STATUS_POLL_MS: u32 = 1500;
 
 struct TrayState {
     hwnd: HWND,
     paths: AppPaths,
-    icon: HICON,
+    icons: BrandIconSet,
+    mode: BrandMode,
     model: MenuModel,
+    taskbar_created: u32,
+    refresh_pending: bool,
+    ai: AiSupervisor,
 }
 
 fn log(paths: &AppPaths, message: &str) {
@@ -169,6 +180,48 @@ fn tooltip(model: &MenuModel) -> String {
     }
 }
 
+fn mode_from_model(model: &MenuModel) -> BrandMode {
+    let ascii = model
+        .switches
+        .iter()
+        .find(|s| s.id() == "ascii_mode")
+        .map(|s| s.active > 0)
+        .unwrap_or(false);
+    BrandMode::from_engine(model.engine_ready, ascii)
+}
+
+fn initial_model() -> MenuModel {
+    MenuModel {
+        title: "Imee".into(),
+        schema_name: "Imee 万象输入法".into(),
+        notice: "正在连接引擎…".into(),
+        ..MenuModel::default()
+    }
+}
+
+/// Query the engine off the tray UI thread. A slow or absent engine must never
+/// block the notification icon, its right-click menu, or the Settings command.
+fn request_model_refresh(hwnd: HWND, paths: &AppPaths) {
+    let paths = paths.clone();
+    let owner = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let model = load_menu(&paths);
+        let raw = Box::into_raw(Box::new(model));
+        let posted = unsafe {
+            PostMessageW(
+                HWND(owner as *mut std::ffi::c_void),
+                MODEL_UPDATED_MESSAGE,
+                WPARAM(0),
+                LPARAM(raw as isize),
+            )
+        };
+        if posted.is_err() {
+            // The tray window went away while the engine replied.
+            drop(unsafe { Box::from_raw(raw) });
+        }
+    });
+}
+
 fn notify(paths: &AppPaths, message: &str) -> bool {
     log(paths, message);
     true
@@ -191,13 +244,13 @@ fn open_settings(paths: &AppPaths) -> bool {
     }
 }
 
-fn apply_action(paths: &AppPaths, action: ContextAction) -> Option<MenuModel> {
+fn apply_action(paths: &AppPaths, action: menu::TrayAction) -> Option<MenuModel> {
     match action {
-        ContextAction::OpenPanel | ContextAction::OpenSettings => {
+        menu::TrayAction::OpenSettings => {
             open_settings(paths);
             None
         }
-        ContextAction::RestartEngine => {
+        menu::TrayAction::RestartEngine => {
             let paths = paths.clone();
             log(&paths, "engine restart requested from tray");
             std::thread::spawn(move || {
@@ -211,12 +264,12 @@ fn apply_action(paths: &AppPaths, action: ContextAction) -> Option<MenuModel> {
             });
             None
         }
-        ContextAction::ReloadFrontend => {
+        menu::TrayAction::ReloadFrontend => {
             log(paths, "tray refreshed from engine");
             Some(load_menu(paths))
         }
-        ContextAction::VoiceInput => None,
-        ContextAction::SetSwitch { index, state } => {
+        menu::TrayAction::OpenAi | menu::TrayAction::RestartAi => None,
+        menu::TrayAction::SetSwitch { index, state } => {
             let request = Request::MenuAction {
                 action: MenuAction::SetSwitch { index, state },
             };
@@ -245,7 +298,7 @@ fn icon_data(state: &TrayState) -> NOTIFYICONDATAW {
     nid.uID = ICON_ID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = CALLBACK_MESSAGE;
-    nid.hIcon = state.icon;
+    nid.hIcon = state.icons.handle(state.mode).unwrap_or_default();
     let tip = tooltip(&state.model);
     for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
         *dst = src;
@@ -261,19 +314,74 @@ unsafe extern "system" fn tray_proc(
 ) -> LRESULT {
     unsafe {
         let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
+        if !raw.is_null() && msg == (*raw).taskbar_created {
+            // Explorer can restart or finish initializing after the tray
+            // process. Re-register our icon instead of disappearing forever.
+            let state = &mut *raw;
+            if Shell_NotifyIconW(NIM_ADD, &icon_data(state)).as_bool() {
+                log(&state.paths, "tray icon re-registered after TaskbarCreated");
+            }
+            return LRESULT(0);
+        }
+        if !raw.is_null() && msg == WM_TIMER && wparam.0 == STATUS_TIMER_ID {
+            let state = &mut *raw;
+            state.ai.tick();
+            if !state.refresh_pending {
+                state.refresh_pending = true;
+                request_model_refresh(hwnd, &state.paths);
+            }
+            return LRESULT(0);
+        }
+        if msg == MODEL_UPDATED_MESSAGE {
+            if raw.is_null() || lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let state = &mut *raw;
+            state.refresh_pending = false;
+            state.model = *Box::from_raw(lparam.0 as *mut MenuModel);
+            let mode = mode_from_model(&state.model);
+            if mode != state.mode {
+                log(
+                    &state.paths,
+                    &format!("tray mode update {:?} -> {:?}", state.mode, mode),
+                );
+                state.mode = mode;
+            }
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &icon_data(state));
+            return LRESULT(0);
+        }
         if msg == CALLBACK_MESSAGE {
             let event = lparam.0 as u32;
             if event == WM_RBUTTONUP && !raw.is_null() {
                 let state = &mut *raw;
-                state.model = load_menu(&state.paths);
+                // Use the cached, asynchronously refreshed menu. Settings and
+                // other stateless commands are available even when Rime has
+                // never produced a candidate or the engine is still starting.
+                log(
+                    &state.paths,
+                    "tray right-click menu opened from cached model",
+                );
                 let _ = SetForegroundWindow(hwnd);
-                let cmd = execute_context_command(hwnd.0 as usize, &state.model, false);
+                let ai_status = state.ai.status_line();
+                let cmd = menu::execute_tray_menu(hwnd.0 as usize, &state.model, &ai_status);
+                log(&state.paths, &format!("tray menu closed command={cmd}"));
                 let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-                if let Some(action) = decode_context_command(cmd) {
-                    if let Some(model) = apply_action(&state.paths, action) {
-                        state.model = model;
-                        let data = icon_data(state);
-                        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                if let Some(action) = menu::decode(cmd) {
+                    match action {
+                        menu::TrayAction::OpenAi => {
+                            state.ai.restart(true);
+                        }
+                        menu::TrayAction::RestartAi => {
+                            state.ai.restart(false);
+                        }
+                        other => {
+                            if let Some(model) = apply_action(&state.paths, other) {
+                                state.model = model;
+                                state.mode = mode_from_model(&state.model);
+                                let data = icon_data(state);
+                                let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                            }
+                        }
                     }
                 }
             } else if event == WM_LBUTTONUP && !raw.is_null() {
@@ -286,6 +394,7 @@ unsafe extern "system" fn tray_proc(
             if !raw.is_null() {
                 let data = icon_data(&*raw);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+                let _ = KillTimer(hwnd, STATUS_TIMER_ID);
             }
             PostQuitMessage(0);
             return LRESULT(0);
@@ -309,7 +418,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ensure_render_broker(&paths);
     let hmodule = unsafe { GetModuleHandleW(None)? };
     let hinst = HINSTANCE(hmodule.0);
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+    let icons = BrandIconSet::new();
+    let icon = icons.handle(BrandMode::Inactive).unwrap_or_default();
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let class = w!("ImeeTrayHost.v1");
     let mut wc = WNDCLASSEXW::default();
     wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
@@ -358,9 +469,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = Box::new(TrayState {
         hwnd,
         paths: paths.clone(),
-        icon,
-        model: load_menu(&paths),
+        icons,
+        mode: BrandMode::Inactive,
+        model: initial_model(),
+        taskbar_created,
+        refresh_pending: true,
+        ai: AiSupervisor::new(paths.clone()),
     });
+    state.mode = mode_from_model(&state.model);
     unsafe {
         SetWindowLongPtrW(
             hwnd,
@@ -373,6 +489,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         log(&paths, "Shell_NotifyIconW(NIM_ADD) failed");
         return Err("Shell_NotifyIconW(NIM_ADD) failed".into());
     }
+    unsafe {
+        let _ = SetTimer(hwnd, STATUS_TIMER_ID, STATUS_POLL_MS, None);
+    }
+    request_model_refresh(hwnd, &paths);
+    log(
+        &paths,
+        &format!(
+            "branded tray icon registered mode={:?}; TaskbarCreated={taskbar_created}",
+            state.mode
+        ),
+    );
     // Ownership is now tied to the window; raw pointer lives until WM_NCDESTROY.
     let _ = Box::into_raw(state);
     let mut msg = MSG::default();

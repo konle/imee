@@ -2,7 +2,11 @@
 //! designed around the real layout and conventions of the Wanxiang (万象) lexicon.
 
 pub mod ai;
+pub mod ai_health;
+pub mod anchor;
 pub mod appearance;
+#[cfg(windows)]
+pub mod brand_icon;
 pub mod catalog;
 pub mod client;
 pub mod config;

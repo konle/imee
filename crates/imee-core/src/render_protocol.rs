@@ -5,12 +5,31 @@
 use crate::protocol::{EngineSnapshot, MenuModel};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiRect {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+/// Raw caret observations from the in-process TSF shim. The shim must not
+/// choose between a mouse pointer and a real text caret: that policy belongs
+/// to the disposable renderer so positioning fixes ship without replacing a
+/// DLL that is already loaded into applications.
+///
+/// `observed` is the raw result of the current synchronous TSF GetTextExt
+/// observation in physical virtual-screen coordinates; it is deliberately not
+/// validated or cached here. `context` identifies one focus generation so the
+/// renderer can invalidate its own cache when the host changes context.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaretEvidence {
+    #[serde(default)]
+    pub observed: Option<UiRect>,
+    #[serde(default)]
+    pub clipped: bool,
+    #[serde(default)]
+    pub context: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,6 +42,11 @@ pub struct RenderState {
     pub palette: String,
     /// Caret rectangle in physical screen coordinates, or None to use cursor.
     pub caret: Option<UiRect>,
+    /// Additive v0.9 evidence. Older renderers ignore this field and keep
+    /// using the frozen `caret` compatibility field; newer renderers own the
+    /// anchor-selection fallback policy.
+    #[serde(default)]
+    pub caret_evidence: Option<CaretEvidence>,
     #[serde(default)]
     pub candidate_font: Option<String>,
     #[serde(default)]
@@ -81,9 +105,13 @@ pub enum HostEvent {
     },
 }
 
-/// Protocol version is deliberately additive: both sides ignore unknown JSON
-/// fields. A shim validates this number before sending a state to a host.
+/// Protocol envelope version is deliberately additive: both sides ignore
+/// unknown JSON fields. The renderer accepts the supported range; additive
+/// fields such as `caret_evidence` do not require a version bump.
 pub const RENDER_PROTOCOL: u32 = 1;
+/// All v1 changes are additive JSON fields. Keep the envelope version at 1 so
+/// rolling upgrades remain compatible in both directions.
+pub const RENDER_PROTOCOL_MIN: u32 = 1;
 
 #[cfg(test)]
 mod tests {
@@ -110,5 +138,67 @@ mod tests {
             serde_json::from_str(r#"{"event":"context_command","command":100,"newField":3}"#)
                 .unwrap();
         assert!(matches!(ctx, HostEvent::ContextCommand { command: 100 }));
+    }
+
+    fn frame(evidence: Option<CaretEvidence>) -> RenderState {
+        RenderState {
+            snapshot: EngineSnapshot::default(),
+            menu: None,
+            menu_selected: 0,
+            scale: 1.0,
+            show_comments: true,
+            palette: "ink".into(),
+            caret: Some(UiRect {
+                left: 10,
+                top: 20,
+                right: 12,
+                bottom: 44,
+            }),
+            caret_evidence: evidence,
+            candidate_font: None,
+            candidate_font_path: None,
+            appearance_owner: 2,
+            protocol: RENDER_PROTOCOL,
+        }
+    }
+
+    #[test]
+    fn legacy_v1_frame_without_evidence_still_deserializes() {
+        let mut value = serde_json::to_value(frame(None)).unwrap();
+        value.as_object_mut().unwrap().remove("caret_evidence");
+        let legacy = serde_json::to_string(&value).unwrap();
+        let decoded: RenderState = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(decoded.protocol, 1);
+        assert!(decoded.caret.is_some());
+        assert!(decoded.caret_evidence.is_none());
+    }
+
+    #[test]
+    fn new_v1_frame_carries_raw_evidence_without_changing_envelope_version() {
+        let evidence = CaretEvidence {
+            observed: Some(UiRect {
+                left: 320,
+                top: 1800,
+                right: 323,
+                bottom: 1832,
+            }),
+            clipped: true,
+            context: 42,
+        };
+        let wire = serde_json::to_string(&frame(Some(evidence.clone()))).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["protocol"], 1);
+        assert_eq!(value["caret_evidence"]["context"], 42);
+        #[derive(Deserialize)]
+        struct LegacyRendererFrame {
+            caret: Option<UiRect>,
+            protocol: u32,
+        }
+        let legacy: LegacyRendererFrame = serde_json::from_str(&wire).unwrap();
+        assert_eq!(legacy.protocol, 1);
+        assert_eq!(legacy.caret.unwrap().bottom, 44);
+        let decoded: RenderState = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded.caret_evidence, Some(evidence));
+        assert_eq!(decoded.caret.unwrap().bottom, 44);
     }
 }

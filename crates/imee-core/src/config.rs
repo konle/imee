@@ -57,6 +57,10 @@ pub struct AiSettings {
     pub hotkey: String,
     /// Optional global hotkey for explicit Chinese/English translation.
     pub translate_hotkey: String,
+    /// Opt-in compatibility capture: temporarily use Ctrl+C/clipboard only
+    /// when read-only UI Automation cannot obtain the selected text. Default
+    /// off because it touches the clipboard and may be blocked by the target.
+    pub capture_clipboard_fallback: bool,
     /// "lmstudio" for LM Studio's local OpenAI-compatible server, or "openai" for an
     /// OpenAI-compatible remote official API such as DeepSeek.
     pub provider: String,
@@ -74,6 +78,7 @@ impl Default for AiSettings {
             enabled: true,
             hotkey: "Ctrl+Alt+Space".into(),
             translate_hotkey: "Ctrl+Alt+I".into(),
+            capture_clipboard_fallback: false,
             provider: "lmstudio".into(),
             local_url: "http://127.0.0.1:11434/v1".into(),
             local_model: "google/gemma-4-e4b".into(),
