@@ -106,6 +106,13 @@ fn read_clipboard_text() -> Result<String, CaptureFailure> {
     }
 }
 
+/// Used by the panel's image paste router: ordinary Ctrl+V keeps pasting
+/// non-empty clipboard text into the focused editor; only an image-only
+/// clipboard becomes an attachment automatically.
+pub fn has_nonempty_text() -> bool {
+    read_clipboard_text().is_ok()
+}
+
 fn write_plain_text(text: &str) -> Result<(), CaptureFailure> {
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = units.len() * size_of::<u16>();
