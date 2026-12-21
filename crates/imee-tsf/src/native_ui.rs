@@ -81,7 +81,10 @@ impl ITfIntegratableCandidateListUIElement_Impl for CandidateElement_Impl {
 
 impl CandidateElement {
     fn diag(&self, message: &str) {
-        log_line(&self.paths, &format!("native candidate UI: {message}"));
+        log_line(
+            &self.paths,
+            &format!("native candidate UI pid={}: {message}", std::process::id()),
+        );
     }
 }
 
@@ -289,7 +292,10 @@ impl NativeUi {
     }
 
     fn diag(&self, message: &str) {
-        log_line(&self.paths, &format!("native candidate UI: {message}"));
+        log_line(
+            &self.paths,
+            &format!("native candidate UI pid={}: {message}", std::process::id()),
+        );
     }
 
     /// Publish one real Rime candidate page. The host may synchronously query

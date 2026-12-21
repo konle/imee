@@ -530,6 +530,12 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - **按 TSF 契约决定显示方**：`BeginUIElement` 返回允许文本服务自绘时继续用外置 `imee-ui-host`；返回由宿主绘制时由现代宿主在其自身安全层显示原生候选。没有应用名称／进程名特判，也没有向宿主注入 DLL、挂接窗口或提升 TSF 权限。鼠标原生选词回调按索引提交，拆卸期间禁止重复提交。
 - **验证边界**：普通桌面 RichEdit 真实 TSF 测试得到 `allowExternal=true hostRendered=false id=0 count=6`，继续使用外置渲染，空格提交「你」并成功结束元素，证明普通桌面路径未被替换。系统搜索的真实新宿主验证需要提升注册 0.11.0 到 System32；本次 UAC 未获批准，未覆盖本机0.10安装，因此最终实际搜索界面仍需安装0.11并重启搜索后确认。
 
+### 0.12.0：向现代宿主声明真实的原生 UIElement 能力
+
+- **0.11.0 已加载但仍显示外部窗口的原因**：用户注销后安装版已正确更新，`SearchHost.exe` PID15880 确实映射 `C:\Windows\System32\imee_tsf_0_11_0.dll`。但0.11只在代码中实现了 `ITfCandidateListUIElement`，注册信息仍缺少 `GUID_TFCAT_TIPCAP_UIELEMENTENABLED`；此前0.6.4的测试甚至明确断言不包含该类别。Windows搜索因此仍把 Imee 当作只能自绘的外部窗口型 TIP，`BeginUIElement` 返回 `allowExternal=true`。同机检查显示 WeType、微软拼音等支持宿主原生候选的已安装 TIP 均声明此类别。
+- **现在名实相符**：生产 TIP 注册增加 `GUID_TFCAT_TIPCAP_UIELEMENTENABLED`，因为0.11起确实通过 `ITfUIElementMgr` 提供 `ITfCandidateListUIElementBehavior` 与 `ITfIntegratableCandidateListUIElement`。能力声明不是伪装：仍需重装／重新注册0.12让Windows读取新的 `Category`，并重新启动 `SearchHost` 加载0.12版本化DLL。
+- **可归因日志**：原生候选诊断加入 `pid=…`，可把 `BeginUIElement` 精确对应到 SearchHost，避免多个应用共用日志时误判。
+
 ## License
 
 Imee 源码：MIT（[LICENSE](LICENSE)）。随包的 librime/Weasel 运行时与预设数据遵循其上游许可（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。万象词库不随包分发。

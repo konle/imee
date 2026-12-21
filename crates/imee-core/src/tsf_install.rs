@@ -434,10 +434,11 @@ fn imee_guids() -> (windows::core::GUID, windows::core::GUID) {
     )
 }
 
-fn profile_categories() -> [windows::core::GUID; 5] {
+fn profile_categories() -> [windows::core::GUID; 6] {
     use windows::Win32::UI::TextServices::{
         GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
         GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+        GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
     };
     [
         GUID_TFCAT_CATEGORY_OF_TIP,
@@ -453,6 +454,10 @@ fn profile_categories() -> [windows::core::GUID; 5] {
         // Rime ascii/full-shape mode is published through Windows TSF input
         // mode compartments on every snapshot change.
         GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+        // Genuine ITfUIElement provider since 0.11.0 (native candidate list).
+        // Modern hosts use this capability when choosing whether to compose
+        // candidates themselves instead of leaving the TIP to draw an HWND.
+        GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
     ]
 }
 
@@ -737,7 +742,7 @@ mod tests {
             GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
         };
         let categories = profile_categories();
-        assert_eq!(categories.len(), 5);
+        assert_eq!(categories.len(), 6);
         assert!(categories.contains(&GUID_TFCAT_CATEGORY_OF_TIP));
         assert!(categories.contains(&GUID_TFCAT_TIP_KEYBOARD));
         assert!(
@@ -746,7 +751,10 @@ mod tests {
         );
         assert!(categories.contains(&GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT));
         assert!(categories.contains(&GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT));
-        assert!(!categories.contains(&GUID_TFCAT_TIPCAP_UIELEMENTENABLED));
+        assert!(
+            categories.contains(&GUID_TFCAT_TIPCAP_UIELEMENTENABLED),
+            "the TIP publishes a real ITfCandidateListUIElement through ITfUIElementMgr"
+        );
         assert!(!categories.contains(&GUID_TFCAT_TIPCAP_COMLESS));
     }
 }
