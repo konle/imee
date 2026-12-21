@@ -22,8 +22,13 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegSetValueExW,
+    REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW,
+    RegGetValueW, RegSetValueExW,
 };
+
+const INSTALL_DIR_KEY: &str = "Software\\Imee";
+const INSTALL_DIR_WOW_KEY: &str = "Software\\WOW6432Node\\Imee";
+const INSTALL_DIR_VALUE: &str = "InstallDir";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -114,6 +119,71 @@ fn reg_set_dword(root: HKEY, subkey: &str, name: &str, value: u32) -> Result<()>
         )));
     }
     Ok(())
+}
+
+fn reg_get_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let subkey_w = wide(subkey);
+    let name_w = wide(name);
+    let mut bytes = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || bytes < 2 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut bytes = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    buffer.truncate((bytes as usize / 2).min(buffer.len()));
+    while buffer.last() == Some(&0) {
+        buffer.pop();
+    }
+    String::from_utf16(&buffer).ok()
+}
+
+fn record_install_dir(root: HKEY, dir: &Path) -> Result<()> {
+    let value = clean_path(dir.to_path_buf()).to_string_lossy().into_owned();
+    reg_set_sz(root, INSTALL_DIR_KEY, INSTALL_DIR_VALUE, &value)?;
+    // 32-bit TSF hosts read the redirected WOW6432Node view. Recording the
+    // same trusted installation directory there lets imee_tsf_*_x86.dll find
+    // the desktop engine and external UI host beside the installed product.
+    reg_set_sz(root, INSTALL_DIR_WOW_KEY, INSTALL_DIR_VALUE, &value)
+}
+
+/// Installation directory recorded by the elevated registrar. TSF copies live
+/// in System32/SysWOW64, so their own module directory cannot locate
+/// imee-engine.exe or imee-ui-host.exe. Only the machine hive is trusted.
+pub fn install_dir() -> Option<PathBuf> {
+    for key in [INSTALL_DIR_KEY, INSTALL_DIR_WOW_KEY] {
+        if let Some(value) = reg_get_sz(HKEY_LOCAL_MACHINE, key, INSTALL_DIR_VALUE) {
+            let path = PathBuf::from(value);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn reg_delete_tree(root: HKEY, subkey: &str) -> Result<()> {
@@ -243,6 +313,9 @@ pub fn register_tsf(dll: &Path) -> Result<()> {
             "",
         )?;
     }
+    if let Some(dir) = Path::new(&dll_s).parent() {
+        let _ = record_install_dir(HKEY_CURRENT_USER, dir);
+    }
     Ok(())
 }
 
@@ -262,6 +335,8 @@ pub fn unregister() -> Result<()> {
         HKEY_CURRENT_USER,
         "Software\\Microsoft\\CTF\\TIP\\{8E4B1F3A-2D76-4C9B-A7E1-5F0C3D8B6A21}\\LanguageProfile",
     );
+    let _ = reg_delete_tree(HKEY_CURRENT_USER, INSTALL_DIR_KEY);
+    let _ = reg_delete_tree(HKEY_CURRENT_USER, INSTALL_DIR_WOW_KEY);
     Ok(())
 }
 
@@ -359,9 +434,18 @@ fn imee_guids() -> (windows::core::GUID, windows::core::GUID) {
     )
 }
 
-fn profile_categories() -> [windows::core::GUID; 2] {
-    use windows::Win32::UI::TextServices::{GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD};
-    [GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD]
+fn profile_categories() -> [windows::core::GUID; 3] {
+    use windows::Win32::UI::TextServices::{
+        GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    };
+    [
+        GUID_TFCAT_CATEGORY_OF_TIP,
+        GUID_TFCAT_TIP_KEYBOARD,
+        // Required for Windows Store / AppContainer and modern input hosts
+        // such as Windows 11 SearchHost. Without this capability they never
+        // load the TIP, even though classic desktop apps work.
+        GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    ]
 }
 
 fn publish_profile(dll: &Path) -> std::result::Result<usize, String> {
@@ -534,6 +618,9 @@ pub fn register_system(dll: &Path) -> Result<SystemRegistration> {
     };
     let tip = input_method_tip();
     let added = install_layout_or_tip(&tip, true);
+    if let Some(dir) = source_dll.parent() {
+        record_install_dir(HKEY_LOCAL_MACHINE, dir)?;
+    }
     Ok(SystemRegistration {
         dll,
         elevation: true,
@@ -572,6 +659,8 @@ pub fn unregister_system() -> Result<SystemRemoval> {
     // itself must still succeed. The next upgrade uses a new versioned name.
     let _ = std::fs::remove_file(PathBuf::from(&root).join("System32").join(x64_name));
     let _ = std::fs::remove_file(PathBuf::from(&root).join("SysWOW64").join(x86_name));
+    let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, INSTALL_DIR_KEY);
+    let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, INSTALL_DIR_WOW_KEY);
     Ok(SystemRemoval {
         profile_removed,
         machine_com_removed: !registry_key_exists(
@@ -626,4 +715,24 @@ pub fn current_module_path(address: *const u16) -> Result<PathBuf> {
 /// Build the TIP profile identifier understood by language-list APIs.
 pub fn input_method_tip() -> String {
     format!("{TSF_LANGID:04x}:{TSF_CLSID}{TSF_PROFILE_GUID}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_profile_advertises_modern_host_compatibility() {
+        use windows::Win32::UI::TextServices::{
+            GUID_TFCAT_CATEGORY_OF_TIP, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+        };
+        let categories = profile_categories();
+        assert_eq!(categories.len(), 3);
+        assert!(categories.contains(&GUID_TFCAT_CATEGORY_OF_TIP));
+        assert!(categories.contains(&GUID_TFCAT_TIP_KEYBOARD));
+        assert!(
+            categories.contains(&GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT),
+            "Windows 11 SearchHost and modern input hosts filter on IMMERSIVESUPPORT"
+        );
+    }
 }

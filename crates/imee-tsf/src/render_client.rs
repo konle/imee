@@ -97,14 +97,7 @@ fn host_executable() -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
-    let dir = crate::service::module_dir()?;
-    for name in ["imee-ui-host.exe", "imee-ui-host"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    crate::service::locate_bundled_binary(&["imee-ui-host.exe", "imee-ui-host"])
 }
 
 impl UiHost {

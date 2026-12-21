@@ -183,7 +183,10 @@ pub enum Response {
     },
     Ok,
     Session {
-        session: usize,
+        /// Native x64 librime session IDs are pointer-sized values larger than
+        /// u32. Keep the wire identifier at a fixed 64-bit width so the x86
+        /// TSF bridge can talk to the x64 engine.
+        session: u64,
     },
     Key(KeyOutcome),
     State(EngineSnapshot),
@@ -191,4 +194,19 @@ pub enum Response {
     Error {
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_wire_id_preserves_64_bit_engine_handles_for_x86_clients() {
+        let native_handle = 0x0000_0211_6f50_a370u64;
+        let wire = format!(r#"{{"kind":"session","session":{native_handle}}}"#);
+        match serde_json::from_str::<Response>(&wire).unwrap() {
+            Response::Session { session } => assert_eq!(session, native_handle),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
 }

@@ -411,7 +411,7 @@ fn cmd_doctor(args: &Args) -> bool {
 fn open_session(
     paths: &AppPaths,
     timeout: Duration,
-) -> imee_core::Result<(imee_core::ipc::PipeEndpoint, usize)> {
+) -> imee_core::Result<(imee_core::ipc::PipeEndpoint, u64)> {
     let mut endpoint = connect_pipe(&paths.pipe_name(), timeout)
         .map_err(|e| imee_core::ImeeError::Ipc(format!("无法连接引擎服务：{e}")))?;
     let response: Response = endpoint.request(&Request::CreateSession)?;
@@ -635,7 +635,9 @@ fn main() {
         "probe" => cmd_probe(&args),
         "menu" => cmd_menu(&args),
         "status" => cmd_status(&args),
-        "wanxiang-check" => match imee_core::upstream::check_upstream() {
+        "wanxiang-check" => match imee_core::github_auth::load_saved_token(&args.paths())
+            .and_then(|token| imee_core::upstream::check_upstream_with_token(token.as_deref()))
+        {
             Ok(release) => {
                 if args.has("json") {
                     print_json(&release);
@@ -675,7 +677,14 @@ fn main() {
             let scheme = args
                 .value("scheme")
                 .unwrap_or_else(|| imee_core::upstream::suggested_scheme(edition));
-            match imee_core::upstream::install_or_update_with_scheme(&dir, edition, scheme) {
+            match imee_core::github_auth::load_saved_token(&args.paths()).and_then(|token| {
+                imee_core::upstream::install_or_update_with_scheme_and_token(
+                    &dir,
+                    edition,
+                    scheme,
+                    token.as_deref(),
+                )
+            }) {
                 Ok(report) => {
                     if args.has("json") {
                         print_json(&report);

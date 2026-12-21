@@ -189,6 +189,31 @@ Imee 的做法不同：
 - **Imee 内部的 ``Ctrl + ` ``**：打开由万象 YAML 生成的「万象状态面板」。用方向键选中 `ascii_mode` 后按 Enter 可在中文/英文间切换；其它开关（繁简、注释、模糊音等）同理。它不是切换微软拼音或系统输入语言的快捷键，而是 Imee 自己的状态菜单。
 - 安装后当前默认输入法保持不变。如果 `Win + Space` 列表里暂时只有原有输入法：等待几秒后重试，或在「设置 → 时间和语言 → 语言和区域 → 中文(简体，中国) → 语言选项 → 添加键盘」中确认 **Imee 万象输入法**；个别系统需要注销/重新登录刷新语言栏。
 
+### 0.6.2：GitHub PAT 鉴权，避免公司共享出口的匿名限流
+
+- **背景**：公司内网的多个用户共用出口 IP，GitHub REST API 的匿名额度只有每小时 60 次/IP，且按小时滚动窗口计数；同事的其他 GitHub 请求也可能把它用完，于是「检查官方最新版本」会收到 HTTP 403/429。登录 GitHub 网页本身不会解决 API 的匿名配额。
+- **页面入口**：在「02 万象词库 → 官方万象词库 · 下载与更新」卡片内新增 **GitHub 访问令牌（Personal Access Token）** 区域。可粘贴 `ghp_…` 经典 PAT 或 `github_pat_…` Fine-grained PAT，输入框只显示掩码；点击「加密保存并验证」会立即以 `GET https://api.github.com/rate_limit`（GitHub 文档说明不消耗配额）验证，并显示该令牌的核心配额、剩余次数和重置时间。可随时替换、重新验证或删除；保存后无需重启，「检查官方最新版本」和「从官方下载更新」会自动使用它，命令行 `imee-cli wanxiang-check` / `wanxiang-install` 也读取同一份已保存凭据。
+- **权限建议**：只需要公开仓库只读权限。Fine-grained PAT 选择 Public repositories (read-only)，或只选中 `amzxyz/rime-wanxiang`、`amzxyz/RIME-LMDG` 并授予 Contents: Read-only；经典 PAT 无需勾选任何 scope。GitHub 对认证请求的核心配额通常为每小时 5,000 次（以实际 `/rate_limit` 响应为准）；Imee 不承诺无限额度，令牌自身额度用尽时仍会明确说明。
+- **凭据安全**：令牌只以 Windows DPAPI 密文保存在 `%LOCALAPPDATA%\Imee\secrets\github_token.dpapi`（与 AI Key 分开的独立槽位，只有当前 Windows 用户可解密；升级、卸载默认保留用户数据时沿用）。不写入 `settings.json`、安装包、日志或任何命令/环境变量；输入校验只接受 ASCII 的 GitHub PAT 字符。请求通过 curl 的 `--config -` **标准输入**传入 `Authorization: Bearer …`，请求行里看不到令牌；错误信息和 curl 诊断若出现令牌会被替换为 `[令牌已隐藏]`。
+- **发送边界**：PAT 只发送到固定的 `https://api.github.com`。由于 `amzxyz/RIME-LMDG` 的标签接口会返回仓库数字 ID 的 301 规范地址，客户端不启用 curl 自动跨站重定向，而是手动跟随最多 3 跳并逐跳校验目标必须仍是 `https://api.github.com`；其他主机、`//host`、HTTP 降级地址一律拒绝且不再携带令牌。公开 release 资产仍从固定的 github.com 官方 URL 下载，使用大小与官方 SHA-256 校验；资产 CDN 不占 REST API 配额，也不会收到令牌。
+- **错误分层**：匿名额度受限会直接提示在万象词库页保存 PAT；已认证的配额耗尽、次级限流、令牌无效/过期（HTTP 401）和权限不足（HTTP 403）各有独立说明，**令牌失败时绝不静默降级为匿名请求**；若保存的 DPAPI 密文损坏或其他 Windows 用户无法解密，会要求重新保存或删除，而不是假装已启用鉴权。`/rate_limit` 仍返回 60 次/小时的响应不会被当作认证成功。
+
+### 0.6.3：修复 Windows 内网下载资产的 Schannel 吊销检查失败（curl 35）
+
+- **现象与根因**：0.6.2 已能通过 PAT 验证并检查官方版本，但点击「从官方下载并安装」时下载 `rime-wanxiang-flypy-fuzhu.zip` 报 `curl exit code: 35`。复现确认 GitHub API 返回 200/302 后，资产重定向到 `release-assets.githubusercontent.com`；Windows 自带 curl 的 Schannel 后端在访问该 CDN 时因无法联网完成证书吊销查询而失败：`InitializeSecurityContext failed: CRYPT_E_REVOCATION_OFFLINE (0x80092013)`。这与 PAT、方案包大小或 SHA-256 均无关，直连与走本地代理都会复现。
+- **修复**：Windows 上所有调用 curl 的 GitHub API 与文件下载统一附加 `--ssl-revoke-best-effort`。证书链与主机名验证保持启用，吊销状态可联网时仍正常检查，只有吊销查询服务器离线时继续握手。失败测试确认为该参数使重定向后的资产端点从退出 35 变为 HTTP 206；API 仍正常返回（合成无效令牌实测 401）。下载保留 `--retry 2 --retry-delay 2 --retry-connrefused`，新增的 `--noproxy` 仅排除回环地址，不影响 GitHub 或用户代理环境变量。该修复也覆盖共用下载器的 SenseVoice 模型 GitHub Releases 下载。
+- **错误提示**：下载改为捕获 curl 的退出码与诊断，按域名解析、连接、超时、传输中断、TLS/吊销、证书校验、重定向等类别给出中文原因和处理建议；失败时只清理临时 `.part` 文件，不把半成品当作归档。
+- **空目录提示**：首次选择的全新空目录（例如 `D:\documents\imee-rime`）会显示琥珀色「空目录，等待安装万象词库」，而不再误报红色「无法使用这个目录」。Imee 会先下载、校验摘要并解包成功，之后才写入目标目录；下载失败时目录保持为空，直接修复网络并重试即可。
+
+### 0.6.4：现代 Windows 输入宿主与 32 位 Firefox 的 TSF 兼容修复
+
+- **现代宿主能力声明**：0.6.3 在正式注册时只登记了 `GUID_TFCAT_TIP_KEYBOARD` 与 `GUID_TFCAT_CATEGORY_OF_TIP`。Windows 11 SearchHost 和 Windows Terminal 使用现代输入栈，只加载声明支持 Windows 应用容器的 TIP；小狼毫登记了 `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`，Imee 没有，因此这两个宿主只会加载小狼毫。0.6.4 在正式 `RegisterCategory` 流程中补齐 `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`。Imee 暂不声明 `COMLESS`、`UIELEMENTENABLED`、`INPUTMODECOMPARTMENT`、`SECUREDMODE` 等尚未实现的专门能力，避免虚假声明导致宿主以错误模式调用。
+- **SearchHost 的 AppContainer 路径**：开始搜索 `SearchHost.exe` 运行在 AppContainer 中，其 `LOCALAPPDATA` 被重定向到 `...\Packages\MicrosoftWindows.Client.CBS_...\AC`；桌面引擎与真实用户数据仍在 `C:\Users\<用户>\AppData\Local\Imee`。旧逻辑按重定向路径计算命名管道名，无法连到桌面引擎。0.6.4 识别该重定向并通过保留的 `USERPROFILE` 还原真实 LocalAppData；显式 `IMEE_HOME` 仍优先用于开发隔离。
+- **引擎管道 ACL**：命名管道创建时显式授予 `SYSTEM`、管理员、对象所有者（当前用户）与 `ALL APPLICATION PACKAGES` 访问权，使 AppContainer 中的 x64/x86 TSF 能通过受限令牌连接同一个已登录用户的桌面 `imee-engine.exe`。管道只承载换行分隔的 Rime IPC 请求；引擎仍由桌面启动项运行，不由 AppContainer 提权或绕过隔离。
+- **x86 Firefox 无法输入的根因**：Firefox 32 位主进程实际已经加载并激活 `imee_tsf_0_6_3_x86.dll`，但第一次按键时 x64 引擎的 `Response::Session { session: usize }` 把 64 位会话 ID（如 `2273905305840`）作为 JSON 整数发出，x86 客户端用 32 位 `usize` 反序列化报 `invalid value: integer …, expected usize`。连接失败被当作按键未消费，所以字母原样进入 Firefox，看起来像“切不过去”。0.6.4 将协议 `session` 改为固定 `u64`，通过 `as u64` 发出；同一修复覆盖 WPS Office 等所有 32 位 TSF 宿主。真实按键探针对比：旧 x86 桥输入 `ni` 后富文本为 `ni` 且无候选，x64 桥则为空富文本并出现 `ImeeCandidateWindow`；诊断性 x86 单元测试验证大整数会话 ID 能被正确解析。
+- **伙伴程序定位**：新版 TSF 安装在 System32/SysWOW64 后，不能再以 DLL 所在目录寻找 `imee-engine.exe`、`imee-ui-host.exe`、`imee-voice-worker.exe`，旧日志因此反复出现 `ui host not found; using legacy in-process renderer`。正式注册现在将安装目录写入 `HKLM\SOFTWARE\Imee\InstallDir`，并同步写入 WOW6432Node 视图；x64/x86 TSF 先读取该可信路径，再退回 DLL 同目录（仅开发构建）。卸载会清理这两个注册标记。
+- **验证边界**：以上改动经工作区测试、32 位核心单元测试、真实本地管道往返与已安装旧版 x64/x86 对照诊断；提升安装新 TSF 后对 `SearchHost.exe`/`WindowsTerminal.exe` 的实际模块加载与输入仍需安装 0.6.4 后复核。不需要卸载仍在使用的小狼毫；安装后建议注销/重新登录一次刷新现代宿主的 TSF 缓存。
+
 ### 卸载
 
 安装目录中带有 `uninstall.cmd` / `uninstall.ps1`（支持图形安装时选择的自定义目录）。双击卸载脚本会请求管理员权限，调用 `imee-cli unregister-tsf` 从当前用户输入法列表和系统 TSF 注销 Imee、移除 `ImeeEngine` 启动项并删除该安装目录。默认**保留** `%LOCALAPPDATA%\Imee` 中你的设置、学习词库和日志；加 `-RemoveUserData` 才清除它们。万象源目录从不会被卸载程序触碰。

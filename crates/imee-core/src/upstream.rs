@@ -5,11 +5,12 @@
 //! `amzxyz/RIME-LMDG` repositories are accepted.
 
 use crate::error::{ImeeError, IoContext, Result};
+use crate::github_auth::{GithubAuthStatus, normalize_pat};
 use crate::workspace::inspect_source;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +24,20 @@ const GRAMMAR_URLS: &[&str] = &[
     "https://github.com/amzxyz/RIME-LMDG/releases/download/",
     "https://github.com/amzxyz/rime-wanxiang-data/releases/download/",
 ];
+const GITHUB_API_PREFIX: &str = "https://api.github.com/";
+const GITHUB_RATE_LIMIT_URL: &str = "https://api.github.com/rate_limit";
+const CURL_STATUS_MARKER: &str = "\n__IMEE_CURL_STATUS__:";
+const CURL_STATUS_FORMAT: &str = "\n__IMEE_CURL_STATUS__:%{http_code}";
+/// Windows' Schannel otherwise fails a TLS handshake with
+/// CRYPT_E_REVOCATION_OFFLINE (curl 35) when it cannot reach a CRL/OCSP
+/// responder — common on corporate networks and for GitHub's release-asset
+/// storage host. Best-effort still checks revocation when it is reachable;
+/// only an offline revocation lookup is allowed to continue. Certificate-chain
+/// validation remains enabled.
+#[cfg(windows)]
+const CURL_TLS_REVOCATION_ARGS: &[&str] = &["--ssl-revoke-best-effort"];
+#[cfg(not(windows))]
+const CURL_TLS_REVOCATION_ARGS: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug)]
 pub struct EditionInfo {
@@ -233,34 +248,383 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-fn api(url: &str) -> Result<GhRelease> {
+#[derive(Debug)]
+struct ApiReply {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl ApiReply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+
+    fn header_u64(&self, name: &str) -> Option<u64> {
+        self.header(name)?.trim().parse().ok()
+    }
+
+    fn github_message(&self) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_slice(self.body.trim_ascii()).ok()?;
+        let raw = value.get("message")?.as_str()?;
+        let cleaned: String = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(180)
+            .collect();
+        let cleaned = cleaned.trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_string())
+    }
+}
+
+fn split_header_end(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let crlf = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = raw.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(a), Some(b)) if a <= b => Some((&raw[..a], &raw[a + 4..])),
+        (Some(_), Some(b)) => Some((&raw[..b], &raw[b + 2..])),
+        (Some(a), None) => Some((&raw[..a], &raw[a + 4..])),
+        (None, Some(b)) => Some((&raw[..b], &raw[b + 2..])),
+        (None, None) => None,
+    }
+}
+
+/// Parse curl's `--dump-header -` output plus its final write-out status.
+/// Keeping headers separate from the body lets us classify anonymous vs PAT
+/// rate limits and read the reset window without logging any request headers.
+fn parse_api_reply(raw: &[u8]) -> Result<ApiReply> {
+    let marker = CURL_STATUS_MARKER.as_bytes();
+    let marker_at = raw
+        .windows(marker.len())
+        .rposition(|window| window == marker)
+        .ok_or_else(|| ImeeError::Other("GitHub 响应缺少 HTTP 状态信息".into()))?;
+    let status_text = std::str::from_utf8(&raw[marker_at + marker.len()..])
+        .map_err(|_| ImeeError::Other("GitHub 响应状态不是有效文本".into()))?;
+    let status_digits: String = status_text
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let writeout_status = status_digits
+        .parse::<u16>()
+        .map_err(|_| ImeeError::Other("GitHub 响应状态码无效".into()))?;
+    let mut rest = &raw[..marker_at];
+    let mut headers = BTreeMap::new();
+    let mut header_status = None;
+    while rest.starts_with(b"HTTP/") {
+        let (head, after) = split_header_end(rest)
+            .ok_or_else(|| ImeeError::Other("GitHub HTTP 响应头不完整".into()))?;
+        let text = String::from_utf8_lossy(head);
+        let mut lines = text.lines();
+        let status_line = lines.next().unwrap_or_default();
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| ImeeError::Other("GitHub HTTP 响应状态行无效".into()))?;
+        header_status = Some(status);
+        headers.clear();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        rest = after;
+    }
+    // A proxy CONNECT response, if ever emitted by curl, precedes the real API
+    // headers; header_status therefore comes from the final HTTP block.
+    Ok(ApiReply {
+        status: header_status.unwrap_or(writeout_status),
+        headers,
+        body: rest.to_vec(),
+    })
+}
+
+fn redact_for_display(text: &str, token: Option<&str>) -> String {
+    match token {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "[令牌已隐藏]"),
+        _ => text.to_string(),
+    }
+}
+
+fn curl_auth_config(token: &str) -> Result<Vec<u8>> {
+    let token = normalize_pat(token)?;
+    // The caller only passes validated ASCII token characters, so this quoted
+    // curl config entry cannot be escaped. It is delivered over stdin and never
+    // appears in argv, environment variables, or logs.
+    Ok(format!("header = \"Authorization: Bearer {token}\"\n").into_bytes())
+}
+
+/// Low-level curl transport. Production callers go through `github_get`, which
+/// pins the destination to api.github.com before any credential is attached.
+fn curl_get(url: &str, token: Option<&str>) -> Result<ApiReply> {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let out = Command::new(curl)
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "40",
-            "-A",
-            concat!("Imee-IME/", env!("CARGO_PKG_VERSION")),
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .output()
+    let auth_config = token.map(curl_auth_config).transpose()?;
+    let mut command = Command::new(curl);
+    command.args(CURL_TLS_REVOCATION_ARGS);
+    command.args([
+        "-sS",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "40",
+        "--noproxy",
+        "127.0.0.1,localhost,::1",
+        "-A",
+        concat!("Imee-IME/", env!("CARGO_PKG_VERSION")),
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-D",
+        "-",
+        "--write-out",
+        CURL_STATUS_FORMAT,
+    ]);
+    if auth_config.is_some() {
+        // Deliberately do not follow redirects on authenticated API calls: the
+        // bearer token is only allowed to reach the fixed api.github.com URL.
+        command.args(["--config", "-"]).stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    command
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
         .map_err(|e| ImeeError::Other(format!("无法启动 curl 检查官方版本：{e}")))?;
+    if let Some(mut config) = auth_config {
+        let write_result = match child.stdin.take() {
+            Some(mut stdin) => {
+                let result = stdin.write_all(&config);
+                // Best-effort scrub of our in-memory copy after curl consumed it.
+                config.fill(0);
+                drop(stdin);
+                result
+            }
+            None => Err(std::io::Error::other("curl stdin 不可用")),
+        };
+        if let Err(e) = write_result {
+            let _ = child.wait();
+            return Err(ImeeError::Other(format!(
+                "无法把 GitHub 令牌安全传给 curl：{e}"
+            )));
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| ImeeError::Other(format!("等待 curl 检查官方版本失败：{e}")))?;
     if !out.status.success() {
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let reason = redact_for_display(String::from_utf8_lossy(&out.stderr).trim(), token);
         return Err(ImeeError::Other(format!(
-            "检查官方版本失败（可能是网络不可达或 GitHub API 暂时限流）：{reason}"
+            "检查 GitHub 官方 API 失败（网络不可达或 curl 出错）：{reason}"
         )));
     }
-    serde_json::from_slice(&out.stdout)
+    parse_api_reply(&out.stdout)
+}
+
+fn next_github_url(location: &str) -> Result<String> {
+    let location = location.trim();
+    if location.starts_with(GITHUB_API_PREFIX) {
+        return Ok(location.to_string());
+    }
+    // GitHub also emits repository-ID redirects as an official API path. Only
+    // a single-slash same-origin path is accepted; `//host` and absolute URLs
+    // for any other host are rejected before a bearer token can be attached.
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Ok(format!("https://api.github.com{location}"));
+    }
+    Err(ImeeError::Other(
+        "GitHub API 重定向到了非 https://api.github.com 地址，为确保令牌安全已停止请求".into(),
+    ))
+}
+
+/// Send a GitHub REST API request. Redirects are followed manually (GitHub
+/// canonicalizes RIME-LMDG to a repository-ID URL) and every hop is pinned to
+/// https://api.github.com before the PAT can be attached.
+fn github_get(url: &str, token: Option<&str>) -> Result<ApiReply> {
+    if !url.starts_with(GITHUB_API_PREFIX) {
+        return Err(ImeeError::Other(
+            "已拒绝：GitHub 令牌和 API 请求只能发送到 https://api.github.com".into(),
+        ));
+    }
+    let mut current = url.to_string();
+    for hop in 0..=3 {
+        let reply = curl_get(&current, token)?;
+        if !matches!(reply.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(reply);
+        }
+        let Some(location) = reply.header("location") else {
+            return Ok(reply);
+        };
+        if hop == 3 {
+            return Err(ImeeError::Other(
+                "GitHub API 重定向次数过多，已停止请求；未更改任何本地文件".into(),
+            ));
+        }
+        current = next_github_url(location)?;
+    }
+    unreachable!("bounded redirect loop always returns")
+}
+
+fn format_wait(reset_unix: u64, now_unix: u64) -> String {
+    let seconds = reset_unix.saturating_sub(now_unix);
+    if seconds == 0 {
+        "配额即将重置".into()
+    } else if seconds < 60 {
+        format!("约 {seconds} 秒后重置")
+    } else if seconds < 3600 {
+        format!("约 {} 分钟后重置", seconds.div_ceil(60))
+    } else {
+        let hours = seconds / 3600;
+        let minutes = (seconds % 3600).div_ceil(60);
+        if minutes == 0 {
+            format!("约 {hours} 小时后重置")
+        } else {
+            format!("约 {hours} 小时 {minutes} 分钟后重置")
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RateSnapshot {
+    limit: u64,
+    reset_unix: u64,
+}
+
+fn rate_snapshot(reply: &ApiReply) -> Option<RateSnapshot> {
+    Some(RateSnapshot {
+        limit: reply.header_u64("x-ratelimit-limit")?,
+        reset_unix: reply.header_u64("x-ratelimit-reset")?,
+    })
+}
+
+fn github_failure(action: &str, reply: &ApiReply, token_sent: bool, now_unix: u64) -> ImeeError {
+    let status = reply.status;
+    let message = reply.github_message().unwrap_or_default();
+    let lower = message.to_ascii_lowercase();
+    let remaining_zero = reply.header_u64("x-ratelimit-remaining") == Some(0);
+    let retry_after = reply.header_u64("retry-after");
+    let rate_related = status == 429
+        || (status == 403
+            && (remaining_zero
+                || retry_after.is_some()
+                || lower.contains("rate limit")
+                || lower.contains("secondary rate")
+                || lower.contains("abuse detection")));
+    let detail = if message.is_empty() {
+        String::new()
+    } else {
+        format!(" GitHub 返回：{message}")
+    };
+
+    let text = if rate_related && token_sent {
+        let snapshot = rate_snapshot(reply);
+        let retry = retry_after
+            .map(|s| format!("约 {s} 秒后可重试"))
+            .or_else(|| snapshot.map(|r| format_wait(r.reset_unix, now_unix)))
+            .unwrap_or_else(|| "请稍后重试".into());
+        if remaining_zero {
+            format!(
+                "{action}失败：GitHub 已确认 PAT 身份，但令牌的 API 配额已用尽（HTTP {status}，剩余 0/{}，{retry}）。请等待配额重置后重试；Imee 不会自动降级为匿名请求。",
+                snapshot.map(|r| r.limit).unwrap_or(0)
+            )
+        } else {
+            format!(
+                "{action}失败：GitHub 已确认 PAT 身份，但触发了次级限流或滥用防护（HTTP {status}，{retry}）。请稍后重试；Imee 不会自动降级为匿名请求。"
+            )
+        }
+    } else if rate_related {
+        let snapshot = rate_snapshot(reply);
+        let retry = retry_after
+            .map(|s| format!("约 {s} 秒后可重试"))
+            .or_else(|| snapshot.map(|r| format_wait(r.reset_unix, now_unix)))
+            .unwrap_or_else(|| "请稍后重试".into());
+        format!(
+            "{action}失败：GitHub API 匿名配额已受限（HTTP {status}，剩余 0/{}，{retry}）。请在「万象词库 → GitHub 访问令牌」保存 Personal Access Token：认证请求使用令牌自己的配额（通常 5000 次/小时），不占公司共享出口 IP 的匿名 60 次/小时。",
+            snapshot.map(|r| r.limit).unwrap_or(60)
+        )
+    } else if status == 401 {
+        if token_sent {
+            format!(
+                "{action}失败：GitHub 令牌鉴权失败（HTTP 401）：令牌无效、已过期或已撤销。请在「万象词库 → GitHub 访问令牌」重新保存有效的 PAT；Imee 不会在令牌失败时自动降级为匿名请求。"
+            )
+        } else {
+            format!(
+                "{action}失败：GitHub API 返回 HTTP 401。请检查系统时间、代理设置或配置 GitHub 访问令牌后重试。{detail}"
+            )
+        }
+    } else if token_sent {
+        format!(
+            "{action}失败：GitHub 拒绝了已认证请求（HTTP {status}，已使用 PAT 鉴权）。请确认令牌可读取公开仓库 Releases：Fine-grained PAT 应允许读取 amzxyz/rime-wanxiang 与 amzxyz/RIME-LMDG（Public repositories 只读即可），经典 PAT 可保持无 scope。{detail}"
+        )
+    } else {
+        format!("{action}失败：GitHub API 返回 HTTP {status}（匿名访问）。{detail}")
+    };
+    ImeeError::Other(text)
+}
+
+fn api(url: &str, token: Option<&str>) -> Result<GhRelease> {
+    let reply = github_get(url, token)?;
+    if reply.status != 200 {
+        return Err(github_failure(
+            "检查官方版本",
+            &reply,
+            token.is_some(),
+            now_unix(),
+        ));
+    }
+    serde_json::from_slice(reply.body.trim_ascii())
         .map_err(|e| ImeeError::Other(format!("官方版本信息格式异常：{e}")))
+}
+
+#[derive(Deserialize)]
+struct GhRateEnvelope {
+    resources: GhRateResources,
+}
+
+#[derive(Deserialize)]
+struct GhRateResources {
+    core: GhRateInfo,
+}
+
+#[derive(Deserialize)]
+struct GhRateInfo {
+    limit: u64,
+    remaining: u64,
+    reset: u64,
+}
+
+fn parse_auth_status(reply: &ApiReply, now_unix: u64) -> Result<GithubAuthStatus> {
+    if reply.status != 200 {
+        return Err(github_failure("验证 GitHub 令牌", reply, true, now_unix));
+    }
+    let envelope: GhRateEnvelope = serde_json::from_slice(reply.body.trim_ascii())
+        .map_err(|e| ImeeError::Other(format!("GitHub 配额信息格式异常：{e}")))?;
+    let core = envelope.resources.core;
+    if core.limit <= 60 {
+        return Err(ImeeError::Other(format!(
+            "验证 GitHub 令牌失败：GitHub 仍把请求计为匿名配额（{} 次/小时），说明认证头未被接受。请检查代理是否剥离 Authorization 头，并重新保存有效 PAT；Imee 不会把这种情况显示为已启用令牌鉴权。",
+            core.limit
+        )));
+    }
+    Ok(GithubAuthStatus {
+        authenticated: true,
+        limit: core.limit,
+        remaining: core.remaining,
+        reset_unix: core.reset,
+        reset_after_seconds: core.reset.saturating_sub(now_unix),
+    })
+}
+
+/// Validate a PAT against GitHub and report the authenticated core quota.
+/// `GET /rate_limit` is documented by GitHub not to consume API quota.
+pub fn inspect_github_token(token: &str) -> Result<GithubAuthStatus> {
+    let token = normalize_pat(token)?;
+    let reply = github_get(GITHUB_RATE_LIMIT_URL, Some(&token))?;
+    parse_auth_status(&reply, now_unix())
 }
 
 fn normalize_digest(raw: &str) -> Option<String> {
@@ -293,9 +657,17 @@ fn remote_asset(asset: &GhAsset, prefix: &str, digest_required: bool) -> Result<
 /// Ask the official repositories for their latest stable Wanxiang release and
 /// the mandatory LTS grammar model. No local files are changed.
 pub fn check_upstream() -> Result<UpstreamRelease> {
-    let release = api(&format!(
-        "https://api.github.com/repos/{UPSTREAM_REPO}/releases/latest"
-    ))?;
+    check_upstream_with_token(None)
+}
+
+/// Like [`check_upstream`], but attaches a GitHub PAT to the two official REST
+/// API requests when supplied. Public release asset downloads stay on their
+/// fixed github.com URLs and do not consume the REST API rate limit.
+pub fn check_upstream_with_token(token: Option<&str>) -> Result<UpstreamRelease> {
+    let release = api(
+        &format!("{GITHUB_API_PREFIX}repos/{UPSTREAM_REPO}/releases/latest"),
+        token,
+    )?;
     if !release.tag_name.starts_with('v') {
         return Err(ImeeError::Other("官方最新发布没有有效版本标签".into()));
     }
@@ -310,9 +682,10 @@ pub fn check_upstream() -> Result<UpstreamRelease> {
             "官方最新发布中未找到预期的万象方案包".into(),
         ));
     }
-    let gram_release = api(&format!(
-        "https://api.github.com/repos/{GRAMMAR_REPO}/releases/tags/LTS"
-    ))?;
+    let gram_release = api(
+        &format!("{GITHUB_API_PREFIX}repos/{GRAMMAR_REPO}/releases/tags/LTS"),
+        token,
+    )?;
     let ga = gram_release
         .assets
         .iter()
@@ -520,20 +893,59 @@ impl Drop for TempDir {
     }
 }
 
+fn describe_download_failure(code: Option<i32>, stderr: &str, url: &str) -> String {
+    let label = match code {
+        Some(6) => "无法解析下载服务器域名（curl 6）",
+        Some(7) => "无法连接到下载服务器（curl 7）",
+        Some(18) => "传输中断，文件没有下载完整（curl 18）",
+        Some(28) => "连接或传输超时（curl 28）",
+        Some(35) => "HTTPS/TLS 握手或证书吊销检查失败（curl 35）",
+        Some(47) => "重定向次数过多（curl 47）",
+        Some(56) => "接收数据失败，连接被远端中断（curl 56）",
+        Some(60) => "服务器 TLS 证书校验失败（curl 60）",
+        Some(other) => {
+            return format!(
+                "下载中断或网络失败（curl {other}）：{url}。{}",
+                stderr.trim()
+            );
+        }
+        None => return format!("curl 下载进程被异常终止：{url}。{}", stderr.trim()),
+    };
+    let hint = match code {
+        Some(35) => {
+            "Imee 已启用 Windows 证书吊销“尽力检查”模式（联网可达时正常校验，仅吊销服务器离线时继续 TLS 握手）。若仍遇到 35，通常是公司 HTTPS 拦截/不受信任证书或 VPN 阻断，请检查代理、系统证书与网络。"
+        }
+        Some(60) => {
+            "系统不信任下载服务器的 TLS 证书；请检查公司 HTTPS 拦截证书、系统时间或代理设置。"
+        }
+        Some(6 | 7 | 28 | 56) => {
+            "请检查网络、VPN 或代理后重试；已下载的临时文件不会作为安装包使用。"
+        }
+        Some(18) => "网络连接中途断开；请保持网络稳定后重试；已下载的临时文件不会作为安装包使用。",
+        Some(47) => "下载地址重定向异常，已停止；未修改本地词库。",
+        _ => "请检查网络后重试；未修改本地词库。",
+    };
+    format!("下载中断或网络失败：{label}。地址：{url}。{hint}")
+}
+
 pub(crate) fn run_download(curl: &str, url: &str, dest: &Path, max_time: &str) -> Result<()> {
     let part = dest.with_extension("part");
     let _ = std::fs::remove_file(&part);
-    let status = Command::new(curl)
+    let output = Command::new(curl)
+        .arg("-fL")
+        .args(CURL_TLS_REVOCATION_ARGS)
         .args([
-            "-fL",
             "--silent",
             "--show-error",
             "--connect-timeout",
             "20",
+            "--noproxy",
+            "127.0.0.1,localhost,::1",
             "--retry",
             "2",
             "--retry-delay",
             "2",
+            "--retry-connrefused",
             "--max-time",
             max_time,
             "--output",
@@ -541,12 +953,17 @@ pub(crate) fn run_download(curl: &str, url: &str, dest: &Path, max_time: &str) -
         .arg(&part)
         .arg(url)
         .stdin(Stdio::null())
-        .status()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| ImeeError::Other(format!("无法启动 curl 下载：{e}")))?;
-    if !status.success() {
+    if !output.status.success() {
         let _ = std::fs::remove_file(&part);
-        return Err(ImeeError::Other(format!(
-            "下载中断或网络失败（curl {status}）：{url}"
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ImeeError::Other(describe_download_failure(
+            output.status.code(),
+            &stderr,
+            url,
         )));
     }
     std::fs::rename(&part, dest).at(dest)
@@ -795,8 +1212,20 @@ pub fn install_or_update_with_scheme(
     edition_id: &str,
     scheme: &str,
 ) -> Result<InstallReport> {
+    install_or_update_with_scheme_and_token(target, edition_id, scheme, None)
+}
+
+/// Download/update using a saved GitHub PAT for version discovery. Release
+/// assets are public files fetched from fixed github.com URLs and are checked
+/// by size and SHA-256 exactly as in the anonymous flow.
+pub fn install_or_update_with_scheme_and_token(
+    target: &Path,
+    edition_id: &str,
+    scheme: &str,
+    token: Option<&str>,
+) -> Result<InstallReport> {
     validate_edition_and_scheme(edition_id, scheme)?;
-    let latest = check_upstream()?;
+    let latest = check_upstream_with_token(token)?;
     install_from_release_with_scheme(target, edition_id, scheme, &latest)
 }
 
@@ -1062,5 +1491,300 @@ mod tests {
         )
         .unwrap();
         assert_eq!(manifest.scheme, None);
+    }
+
+    fn fake_classic_pat() -> String {
+        format!("ghp_{}", "A".repeat(36))
+    }
+
+    fn sample_reply(status: u16, headers: &[(&str, &str)], body: &str) -> ApiReply {
+        ApiReply {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn curl_reply_parser_keeps_final_headers_and_json_body() {
+        let raw = b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1800001800\r\nContent-Type: application/json\r\n\r\n{\"message\":\"rate limited\"}\n__IMEE_CURL_STATUS__:403";
+        let reply = parse_api_reply(raw).unwrap();
+        assert_eq!(reply.status, 403);
+        assert_eq!(reply.header_u64("x-ratelimit-limit"), Some(5000));
+        assert_eq!(reply.header_u64("x-ratelimit-remaining"), Some(0));
+        assert_eq!(reply.header_u64("x-ratelimit-reset"), Some(1_800_001_800));
+        assert_eq!(reply.header("content-type"), Some("application/json"));
+        assert_eq!(reply.github_message().as_deref(), Some("rate limited"));
+        assert!(reply.body.starts_with(b"{"));
+        assert!(parse_api_reply(b"HTTP/2 200\r\n\r\n{}").is_err());
+    }
+
+    #[test]
+    fn bearer_config_is_pinned_and_never_accepts_injected_text() {
+        let token = fake_classic_pat();
+        let config = String::from_utf8(curl_auth_config(&token).unwrap()).unwrap();
+        assert_eq!(
+            config,
+            format!("header = \"Authorization: Bearer {token}\"\n")
+        );
+        let injected = format!("{token}\nheader = \"X-Leak: yes\"");
+        let err = curl_auth_config(&injected).unwrap_err().to_string();
+        assert!(!err.contains(&token));
+        assert!(!err.contains("X-Leak"));
+        let err = github_get("https://evil.example/rate_limit", Some(&token))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("api.github.com"));
+        assert!(!err.contains(&token));
+
+        // GitHub canonicalizes renamed repositories to an API path; that and
+        // same-origin absolute URLs are allowed, every other redirect target is
+        // rejected before curl can receive the bearer header.
+        assert_eq!(
+            next_github_url("/repositories/880034560/releases/tags/LTS").unwrap(),
+            "https://api.github.com/repositories/880034560/releases/tags/LTS"
+        );
+        assert_eq!(
+            next_github_url("https://api.github.com/repositories/42/releases/latest").unwrap(),
+            "https://api.github.com/repositories/42/releases/latest"
+        );
+        for target in [
+            "https://evil.example/releases",
+            "//evil.example/releases",
+            "http://api.github.com/repositories/42/releases",
+            "https://api.github.com.evil.example/repositories/42/releases",
+            "repositories/42/releases",
+        ] {
+            let err = next_github_url(target).unwrap_err().to_string();
+            assert!(err.contains("非 https://api.github.com"), "{target}: {err}");
+            assert!(!err.contains(&token));
+        }
+    }
+
+    #[test]
+    fn rate_limit_and_auth_failures_are_actionable_without_credentials() {
+        let now = 1_800_000_000u64;
+        let reset = (now + 1830).to_string();
+        let anon = sample_reply(
+            403,
+            &[
+                ("x-ratelimit-limit", "60"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", &reset),
+            ],
+            r#"{"message":"API rate limit exceeded for 203.0.113.10."}"#,
+        );
+        let anonymous = github_failure("检查官方版本", &anon, false, now).to_string();
+        assert!(anonymous.contains("匿名配额已受限"), "{anonymous}");
+        assert!(
+            anonymous.contains("保存 Personal Access Token"),
+            "{anonymous}"
+        );
+        assert!(anonymous.contains("60 次/小时") && anonymous.contains("5000 次/小时"));
+        assert!(anonymous.contains("约 31 分钟后重置"), "{anonymous}");
+        assert!(anonymous.contains("HTTP 403"), "{anonymous}");
+
+        let token = fake_classic_pat();
+        let reset_token = (now + 7200).to_string();
+        let exhausted = sample_reply(
+            403,
+            &[
+                ("x-ratelimit-limit", "5000"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", &reset_token),
+            ],
+            r#"{"message":"API rate limit exceeded"}"#,
+        );
+        let authenticated = github_failure("检查官方版本", &exhausted, true, now).to_string();
+        assert!(authenticated.contains("已确认 PAT 身份"), "{authenticated}");
+        assert!(authenticated.contains("剩余 0/5000"), "{authenticated}");
+        assert!(authenticated.contains("约 2 小时后重置"), "{authenticated}");
+        assert!(authenticated.contains("不会自动降级为匿名请求"));
+        assert!(!authenticated.contains("匿名配额已受限"));
+        assert!(!authenticated.contains(&token));
+
+        let secondary = sample_reply(
+            429,
+            &[
+                ("retry-after", "45"),
+                ("x-ratelimit-limit", "5000"),
+                ("x-ratelimit-remaining", "4999"),
+            ],
+            r#"{"message":"You have exceeded a secondary rate limit"}"#,
+        );
+        let secondary = github_failure("检查官方版本", &secondary, true, now).to_string();
+        assert!(secondary.contains("次级限流或滥用防护"));
+        assert!(secondary.contains("约 45 秒后可重试"));
+
+        let unauthorized = sample_reply(401, &[], r#"{"message":"Bad credentials"}"#);
+        let invalid = github_failure("验证 GitHub 令牌", &unauthorized, true, now).to_string();
+        assert!(invalid.contains("HTTP 401") && invalid.contains("无效、已过期或已撤销"));
+        assert!(invalid.contains("不会在令牌失败时自动降级为匿名请求"));
+        assert!(!invalid.contains(&token));
+    }
+
+    #[test]
+    fn authenticated_quota_must_exceed_anonymous_limit() {
+        let now = 1_800_000_000u64;
+        let body = format!(
+            r#"{{"resources":{{"core":{{"limit":5000,"used":2,"remaining":4998,"reset":{}}}}},"rate":{{"limit":5000}}}}"#,
+            now + 1200
+        );
+        let status = parse_auth_status(&sample_reply(200, &[], &body), now).unwrap();
+        assert!(status.authenticated);
+        assert_eq!(status.limit, 5000);
+        assert_eq!(status.remaining, 4998);
+        assert_eq!(status.reset_unix, now + 1200);
+        assert_eq!(status.reset_after_seconds, 1200);
+
+        let anonymous_quota =
+            r#"{"resources":{"core":{"limit":60,"remaining":59,"reset":1800003600}}}"#;
+        let err = parse_auth_status(&sample_reply(200, &[], anonymous_quota), now)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("仍把请求计为匿名配额"), "{err}");
+        assert!(err.contains("Authorization"));
+
+        let unauthorized = parse_auth_status(&sample_reply(401, &[], "{}"), now)
+            .unwrap_err()
+            .to_string();
+        assert!(unauthorized.contains("令牌鉴权失败"), "{unauthorized}");
+    }
+
+    #[test]
+    fn windows_tls_revocation_compat_and_download_failures_are_explicit() {
+        #[cfg(windows)]
+        assert_eq!(CURL_TLS_REVOCATION_ARGS, &["--ssl-revoke-best-effort"]);
+        let url = "https://github.com/amzxyz/rime-wanxiang/releases/download/v18.4.1/rime-wanxiang-flypy-fuzhu.zip";
+        let tls = describe_download_failure(Some(35), "schannel: CRYPT_E_REVOCATION_OFFLINE", url);
+        assert!(tls.contains("证书吊销检查失败（curl 35）"), "{tls}");
+        assert!(tls.contains("尽力检查"), "{tls}");
+        assert!(tls.contains("公司 HTTPS 拦截"), "{tls}");
+        assert!(tls.contains(url));
+        assert!(!tls.contains("CRYPT_E_REVOCATION_OFFLINE"));
+
+        let timeout = describe_download_failure(Some(28), "operation timed out", url);
+        assert!(timeout.contains("连接或传输超时（curl 28）"), "{timeout}");
+        assert!(timeout.contains("不会作为安装包使用"), "{timeout}");
+        let unknown = describe_download_failure(Some(99), "some curl detail", url);
+        assert!(unknown.contains("curl 99") && unknown.contains("some curl detail"));
+        let killed = describe_download_failure(None, "terminated", url);
+        assert!(killed.contains("异常终止"));
+    }
+
+    #[test]
+    fn run_download_handles_a_local_http_response_and_leaves_no_part_file() {
+        use std::net::TcpListener;
+        use std::thread;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let payload = b"imee-download-smoke-payload";
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(payload).unwrap();
+            stream.flush().unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.bin");
+        let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+        run_download(curl, &format!("http://{address}/asset.bin"), &dest, "20").unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!dest.with_extension("part").exists());
+    }
+
+    #[test]
+    fn curl_transport_adds_bearer_via_stdin_only_when_a_token_is_supplied() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let reset = 4_000_000_000u64;
+        let token = fake_classic_pat();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _): (TcpStream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                seen_tx
+                    .send(String::from_utf8_lossy(&request).into_owned())
+                    .unwrap();
+                let (limit, remaining) = if index == 0 { (60, 59) } else { (5000, 4998) };
+                let body = format!(
+                    r#"{{"resources":{{"core":{{"limit":{limit},"remaining":{remaining},"reset":{reset}}}}}}}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Limit: {limit}\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {reset}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let url = format!("http://{address}/rate_limit");
+        let anonymous_reply = curl_get(&url, None).unwrap();
+        assert_eq!(anonymous_reply.status, 200);
+        assert_eq!(
+            parse_auth_status(&anonymous_reply, 3_999_999_000)
+                .unwrap_err()
+                .to_string(),
+            "验证 GitHub 令牌失败：GitHub 仍把请求计为匿名配额（60 次/小时），说明认证头未被接受。请检查代理是否剥离 Authorization 头，并重新保存有效 PAT；Imee 不会把这种情况显示为已启用令牌鉴权。"
+        );
+
+        let authenticated_reply = curl_get(&url, Some(&token)).unwrap();
+        let status = parse_auth_status(&authenticated_reply, 3_999_999_000).unwrap();
+        assert!(status.authenticated);
+        assert_eq!(status.limit, 5000);
+        assert_eq!(status.remaining, 4998);
+        assert_eq!(status.reset_after_seconds, 1000);
+        let first = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+
+        assert!(first.starts_with("GET /rate_limit HTTP/"), "{first}");
+        let lower_first = first.to_ascii_lowercase();
+        assert!(
+            !lower_first.contains("\r\nauthorization:"),
+            "anonymous request had auth"
+        );
+        assert!(lower_first.contains("\r\naccept: application/vnd.github+json"));
+        assert!(lower_first.contains("\r\nx-github-api-version: 2022-11-28"));
+        assert!(second.starts_with("GET /rate_limit HTTP/"), "{second}");
+        let lower_second = second.to_ascii_lowercase();
+        assert!(
+            lower_second.contains(&format!(
+                "\r\nauthorization: bearer {}",
+                token.to_ascii_lowercase()
+            )),
+            "authenticated request did not carry the bearer token: {second}"
+        );
     }
 }

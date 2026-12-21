@@ -204,8 +204,7 @@ impl AppPaths {
                 return Self::new(PathBuf::from(raw));
             }
         }
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
+        let base = effective_local_appdata()
             .or_else(|| {
                 std::env::var_os("USERPROFILE")
                     .map(|p| PathBuf::from(p).join("AppData").join("Local"))
@@ -271,5 +270,66 @@ pub fn clean_path(path: PathBuf) -> PathBuf {
         PathBuf::from(rest)
     } else {
         path
+    }
+}
+
+/// Packaged hosts such as Windows 11 SearchHost run TSF servers in an
+/// AppContainer whose LOCALAPPDATA points at `...\Packages\<pkg>\AC`.
+/// The desktop engine still lives in the signed-in user's real profile, and
+/// the pipe name is derived from that directory, so resolve the real path via
+/// USERPROFILE (which AppContainer retains) before constructing AppPaths.
+fn effective_local_appdata() -> Option<PathBuf> {
+    resolve_local_appdata(
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn resolve_local_appdata(
+    local: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let local = PathBuf::from(local?);
+    let components: Vec<String> = local
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let redirected =
+        components.iter().any(|c| c == "packages") && components.last().is_some_and(|c| c == "ac");
+    if redirected {
+        if let Some(profile) = profile.filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(profile).join("AppData").join("Local"));
+        }
+    }
+    Some(local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_localappdata_resolves_to_desktop_profile() {
+        assert_eq!(
+            resolve_local_appdata(
+                Some(r"C:\Users\alice\AppData\Local\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\AC".into()),
+                Some(r"C:\Users\alice".into()),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice\AppData\Local"))
+        );
+        assert_eq!(
+            resolve_local_appdata(
+                Some(r"C:\Users\alice\AppData\Local".into()),
+                Some(r"C:\Users\alice".into()),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice\AppData\Local"))
+        );
+        assert_eq!(
+            resolve_local_appdata(Some(r"C:\Users\alice\pkg\AC".into()), None),
+            Some(PathBuf::from(r"C:\Users\alice\pkg\AC"))
+        );
     }
 }

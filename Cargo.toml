@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.4"
 edition = "2024"
 license = "MIT"
 description = "Imee 鈥?a Rime-powered Windows input method built for Wanxiang"
@@ -46,6 +46,7 @@ windows = { version = "0.58", features = [
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

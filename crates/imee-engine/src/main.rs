@@ -320,7 +320,7 @@ fn dispatch(
         Request::CreateSession => {
             if let Some(existing) = session.as_ref() {
                 return Ok(Response::Session {
-                    session: existing.id,
+                    session: existing.id as u64,
                 });
             }
             let id = {
@@ -343,7 +343,7 @@ fn dispatch(
                 &shared.paths,
                 &format!("session {id:#x} created ({})", shared.paths.home.display()),
             );
-            Ok(Response::Session { session: id })
+            Ok(Response::Session { session: id as u64 })
         }
         Request::ProcessKey { keycode, mask } => {
             let sid = require_session(session)?;

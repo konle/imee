@@ -7,14 +7,17 @@ use imee_core::client::{ensure_daemon, stop_daemon, try_ping};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::deploy::{DeployOptions, DeployReport, deploy, load_report};
 use imee_core::fonts as imee_fonts;
+use imee_core::github_auth::{
+    GithubAuthStatus, has_saved_token, load_saved_token, remove_saved_token, save_pat,
+};
 use imee_core::ipc::connect_pipe;
 use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use imee_core::runtime::{RimeRuntime, detect_runtime};
 use imee_core::tsf_install;
 use imee_core::upstream::{
-    EDITIONS, INPUT_SCHEMES, InstallReport, UpstreamRelease, apply_input_scheme, check_upstream,
-    default_managed_dir, install_or_update_with_scheme, load_managed, suggested_scheme,
-    update_status,
+    EDITIONS, INPUT_SCHEMES, InstallReport, UpstreamRelease, apply_input_scheme,
+    check_upstream_with_token, default_managed_dir, inspect_github_token,
+    install_or_update_with_scheme_and_token, load_managed, suggested_scheme, update_status,
 };
 use imee_core::voice_local::{
     ModelInstallReport, VoiceWorkerReply, inspect_model, install_sensevoice_model,
@@ -60,9 +63,28 @@ enum TaskOutcome {
     Registered(std::result::Result<(), String>),
     UpstreamChecked(std::result::Result<UpstreamRelease, String>),
     UpstreamInstalled(std::result::Result<InstallReport, String>),
+    GithubTokenChecked(std::result::Result<GithubAuthStatus, String>),
     SchemeApplied(std::result::Result<Vec<String>, String>),
     VoiceModelInstalled(std::result::Result<ModelInstallReport, String>),
     VoiceTested(std::result::Result<VoiceWorkerReply, String>),
+}
+
+fn format_quota_reset(seconds: u64) -> String {
+    if seconds == 0 {
+        "配额即将重置".into()
+    } else if seconds < 60 {
+        format!("约 {seconds} 秒后重置")
+    } else if seconds < 3600 {
+        format!("约 {} 分钟后重置", seconds.div_ceil(60))
+    } else {
+        let hours = seconds / 3600;
+        let minutes = (seconds % 3600).div_ceil(60);
+        if minutes == 0 {
+            format!("约 {hours} 小时后重置")
+        } else {
+            format!("约 {hours} 小时 {minutes} 分钟后重置")
+        }
+    }
 }
 
 struct App {
@@ -89,6 +111,9 @@ struct App {
     scheme_touched: bool,
     upstream_release: Option<UpstreamRelease>,
     upstream_error: Option<String>,
+    github_token_input: String,
+    github_token_saved: bool,
+    github_token_status: Option<(String, bool)>,
     preview_font_key: Option<String>,
     preview_font_info: String,
     preview_font_ok: bool,
@@ -145,6 +170,11 @@ impl App {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let ai_api_key_saved = imee_core::ai::load_ai_api_key(&paths).is_some();
+        let github_token_saved = has_saved_token(&paths);
+        let github_token_status = match load_saved_token(&paths) {
+            Err(e) => Some((e.to_string(), false)),
+            _ => None,
+        };
         let mut app = Self {
             paths,
             settings,
@@ -169,6 +199,9 @@ impl App {
             scheme_touched: false,
             upstream_release: None,
             upstream_error: None,
+            github_token_input: String::new(),
+            github_token_saved,
+            github_token_status,
             preview_font_key: None,
             preview_font_info: "正在解析所选字体的真实字体文件…".into(),
             preview_font_ok: true,
@@ -218,6 +251,11 @@ impl App {
         }
         self.refresh_live_menu();
         self.tsf_registered = tsf_install::is_registered();
+        let token_saved = has_saved_token(&self.paths);
+        if token_saved != self.github_token_saved {
+            self.github_token_saved = token_saved;
+            self.github_token_status = None;
+        }
     }
 
     fn refresh_live_menu(&mut self) {
@@ -233,8 +271,11 @@ impl App {
     fn start_upstream_check(&mut self) {
         let (tx, rx) = channel();
         self.start_task("正在查询 GitHub 官方万象最新稳定版与语法模型…", rx);
+        let paths = self.paths.clone();
         std::thread::spawn(move || {
-            let result = check_upstream().map_err(|e| e.to_string());
+            let result = load_saved_token(&paths)
+                .and_then(|token| check_upstream_with_token(token.as_deref()))
+                .map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::UpstreamChecked(result));
         });
     }
@@ -248,6 +289,7 @@ impl App {
         };
         let edition = self.edition.clone();
         let scheme = self.scheme.clone();
+        let paths = self.paths.clone();
         let label = format!(
             "正在从官方仓库下载 {}（基础方案 {}），校验 SHA-256、解包与下载 LTS 语法模型，请保持联网…",
             imee_core::upstream::edition(&edition)
@@ -259,10 +301,68 @@ impl App {
         self.start_task(&label, rx);
         self.upstream_error = None;
         std::thread::spawn(move || {
-            let result = install_or_update_with_scheme(&target, &edition, &scheme)
+            let result = load_saved_token(&paths)
+                .and_then(|token| {
+                    install_or_update_with_scheme_and_token(
+                        &target,
+                        &edition,
+                        &scheme,
+                        token.as_deref(),
+                    )
+                })
                 .map_err(|e| e.to_string());
             let _ = tx.send(TaskOutcome::UpstreamInstalled(result));
         });
+    }
+
+    fn save_github_token(&mut self) {
+        let raw = self.github_token_input.clone();
+        match save_pat(&self.paths, &raw) {
+            Ok(()) => {
+                self.github_token_input.clear();
+                self.github_token_saved = true;
+                self.github_token_status = None;
+                self.start_github_token_verify();
+            }
+            Err(e) => {
+                self.github_token_status = Some((format!("保存 GitHub 令牌失败：{e}"), false));
+                self.toast = Some((format!("保存 GitHub 令牌失败：{e}"), false));
+            }
+        }
+    }
+
+    fn start_github_token_verify(&mut self) {
+        let paths = self.paths.clone();
+        let (tx, rx) = channel();
+        self.start_task("正在验证 GitHub PAT 并读取令牌配额…", rx);
+        std::thread::spawn(move || {
+            let result = match load_saved_token(&paths) {
+                Ok(Some(token)) => inspect_github_token(&token),
+                Ok(None) => Err(imee_core::ImeeError::Config(
+                    "尚未保存 GitHub 令牌，请先粘贴 PAT 并点击「加密保存并验证」。".into(),
+                )),
+                Err(e) => Err(e),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(TaskOutcome::GithubTokenChecked(result));
+        });
+    }
+
+    fn delete_github_token(&mut self) {
+        match remove_saved_token(&self.paths) {
+            Ok(()) => {
+                self.github_token_input.clear();
+                self.github_token_saved = false;
+                let msg = "已删除保存的 GitHub 令牌；后续官方检查将恢复匿名访问（60 次/小时/IP）。";
+                self.github_token_status = Some((msg.into(), true));
+                self.toast = Some((msg.into(), true));
+            }
+            Err(e) => {
+                let msg = format!("删除 GitHub 令牌失败：{e}");
+                self.github_token_status = Some((msg.clone(), false));
+                self.toast = Some((msg, false));
+            }
+        }
     }
 
     fn start_apply_scheme(&mut self) {
@@ -542,6 +642,36 @@ impl App {
                             self.toast = Some((format!("官方万象下载/安装失败：{e}"), false));
                         }
                     },
+                    TaskOutcome::GithubTokenChecked(result) => match result {
+                        Ok(status) => {
+                            let reset = format_quota_reset(status.reset_after_seconds);
+                            let (message, ok) = if status.remaining == 0 {
+                                (
+                                    format!(
+                                        "GitHub 已确认令牌有效，但当前令牌配额已用尽（剩余 0/{} 次/小时，{}）。请等待配额重置；令牌仍以加密方式保存。",
+                                        status.limit, reset
+                                    ),
+                                    false,
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "令牌有效，GitHub 已确认使用 PAT 鉴权：核心配额 {} 次/小时，当前剩余 {} 次（{}）。之后的官方版本检查（包括下载更新前的版本查询）会使用此令牌配额，不再占匿名 60 次/小时额度。",
+                                        status.limit, status.remaining, reset
+                                    ),
+                                    true,
+                                )
+                            };
+                            self.github_token_status = Some((message.clone(), ok));
+                            self.toast = Some((message, ok));
+                            self.github_token_saved = has_saved_token(&self.paths);
+                        }
+                        Err(e) => {
+                            let message = format!("令牌已加密保存，但验证未通过：{e}");
+                            self.github_token_status = Some((message.clone(), false));
+                            self.toast = Some((message, false));
+                        }
+                    },
                     TaskOutcome::SchemeApplied(result) => match result {
                         Ok(log) => {
                             let target = PathBuf::from(self.path_text.trim());
@@ -800,6 +930,156 @@ impl App {
                     .color(MUTED)
                     .size(11.0),
             );
+            ui.add_space(9.0);
+            let token_saved = self.github_token_saved;
+            let token_verify_failed = self
+                .github_token_status
+                .as_ref()
+                .is_some_and(|(_, ok)| !*ok);
+            let verify_running = busy && self.task_label.contains("GitHub PAT");
+            let (state_color, state_text) = if token_saved && verify_running {
+                (ACCENT, "● 令牌已保存 · 正在向 GitHub 验证…")
+            } else if token_saved && token_verify_failed {
+                (AMBER, "● 令牌已保存 · 上次在线验证未通过")
+            } else if token_saved {
+                (GREEN, "● 已启用 PAT 鉴权 · 加密已保存")
+            } else {
+                (AMBER, "● 当前匿名访问 · 60 次/小时/IP，共享出口容易限流")
+            };
+            Frame::NONE
+                .fill(Color32::from_rgb(249, 245, 238))
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("GitHub 访问令牌（Personal Access Token）")
+                                .color(INK)
+                                .size(13.0)
+                                .strong(),
+                        );
+                        ui.label(RichText::new(state_text).color(state_color).size(11.5).strong());
+                    });
+                    ui.label(
+                        RichText::new("公司共享出口 IP 的匿名额度（每小时 60 次）很容易被同事或 NAT 用完。保存 PAT 后，检查官方版本时会自动携带令牌鉴权，改用你的令牌配额（GitHub 通常为 5,000 次/小时）；下载更新前的版本查询也使用令牌，公开资产由官方 CDN 提供、不占 API 配额，从而避开匿名限流。")
+                            .color(MUTED)
+                            .size(11.0),
+                    );
+                    ui.add_space(5.0);
+                    let mut save_clicked = false;
+                    let mut verify_clicked = false;
+                    let mut delete_clicked = false;
+                    ui.horizontal_wrapped(|ui| {
+                        let input = ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.github_token_input)
+                                .password(true)
+                                .font(FontId::monospace(12.5))
+                                .desired_width(330.0)
+                                .hint_text(if token_saved {
+                                    "已保存令牌；输入新 PAT 可替换（隐藏显示）"
+                                } else {
+                                    "粘贴 ghp_… 或 github_pat_…（隐藏显示）"
+                                }),
+                        );
+                        let save_label = if token_saved {
+                            "保存新令牌并验证"
+                        } else {
+                            "加密保存并验证"
+                        };
+                        let can_save = !busy && !self.github_token_input.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_save,
+                                egui::Button::new(
+                                    RichText::new(save_label)
+                                        .color(Color32::from_rgb(255, 250, 244))
+                                        .size(12.0)
+                                        .strong(),
+                                )
+                                .fill(ACCENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                            || (can_save
+                                && input.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            save_clicked = true;
+                        }
+                        if token_saved
+                            && ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(RichText::new("重新验证").color(INK).size(12.0))
+                                        .fill(Color32::from_rgb(239, 233, 224))
+                                        .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                        {
+                            verify_clicked = true;
+                        }
+                        if token_saved
+                            && ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(
+                                        RichText::new("删除令牌").color(RED).size(12.0),
+                                    )
+                                    .fill(RED_SOFT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                        {
+                            delete_clicked = true;
+                        }
+                    });
+                    if save_clicked {
+                        action = 5;
+                    } else if verify_clicked {
+                        action = 6;
+                    } else if delete_clicked {
+                        action = 7;
+                    }
+                    if verify_running {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("正在向 GitHub 验证令牌并读取认证配额（只读检查）…")
+                                    .color(ACCENT)
+                                    .size(11.5),
+                            );
+                        });
+                    }
+                    if let Some((message, ok)) = &self.github_token_status {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(message)
+                                .color(if *ok { GREEN } else { RED })
+                                .size(11.5),
+                        );
+                    }
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("安全：令牌使用 Windows DPAPI 加密保存（仅当前 Windows 用户可解密），只通过标准输入交给 curl 并仅发送到 https://api.github.com；不写入 settings.json、不写日志、不出现在命令行参数或安装包中。")
+                            .color(MUTED)
+                            .size(10.5),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("权限只需公开仓库只读：Fine-grained 可在 GitHub 创建时选择 Public repositories (read-only) 或只选 amzxyz 两个仓库并授予 Contents: Read-only；经典 PAT 无需勾选任何 scope。")
+                                .color(MUTED)
+                                .size(10.5),
+                        );
+                        ui.hyperlink_to(
+                            RichText::new("打开 GitHub 令牌管理 ↗").color(ACCENT).size(10.5),
+                            "https://github.com/settings/personal-access-tokens",
+                        );
+                    });
+                });
+            ui.add_space(5.0);
             if let Some(release) = &latest {
                 ui.label(
                     RichText::new(format!(
@@ -848,6 +1128,9 @@ impl App {
             1 => self.start_upstream_check(),
             2 => self.start_upstream_install(),
             4 => self.start_apply_scheme(),
+            5 => self.save_github_token(),
+            6 => self.start_github_token_verify(),
+            7 => self.delete_github_token(),
             3 => {
                 let dir = default_managed_dir(&self.paths.home);
                 self.path_text = dir.display().to_string();
@@ -1178,8 +1461,41 @@ impl App {
         ui.add_space(14.0);
         self.upstream_card(ui);
         ui.add_space(14.0);
+        let target_path = PathBuf::from(self.path_text.trim().trim_matches('"'));
+        let empty_target = target_path.is_dir()
+            && std::fs::read_dir(&target_path)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
         match &self.inspection {
             Ok(info) if info.valid => self.inspection_card(ui, info.clone()),
+            Ok(_) if empty_target => {
+                Frame::NONE
+                    .fill(AMBER_SOFT)
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("○  空目录，等待安装万象词库")
+                                .color(AMBER)
+                                .size(15.0)
+                                .strong(),
+                        );
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 目前是空目录。点击上方「从官方下载并安装」后，Imee 会先下载并校验官方方案包及语法模型，全部通过后才写入这里并自动部署。",
+                                target_path.display()
+                            ))
+                            .color(INK)
+                            .size(12.5),
+                        );
+                        ui.label(
+                            RichText::new("空目录是首次安装的正常状态，不是配置错误。若下载失败，这里会保持为空，不会留下半成品；修复网络后直接重试即可，无需更换目录。")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                    });
+            }
             Ok(info) => {
                 let errors = info.errors.clone();
                 self.problem_card(ui, "无法使用这个目录", &errors);

@@ -783,14 +783,7 @@ impl Inner {
                         .map(PathBuf::from)
                         .filter(|p| p.is_file())
                         .or_else(|| {
-                            module_dir().and_then(|dir| {
-                                [
-                                    dir.join("imee-voice-worker.exe"),
-                                    dir.join("imee-voice-worker"),
-                                ]
-                                .into_iter()
-                                .find(|p| p.is_file())
-                            })
+                            locate_bundled_binary(&["imee-voice-worker.exe", "imee-voice-worker"])
                         });
                     let Some(exe) = exe else {
                         let message =
@@ -1393,11 +1386,22 @@ fn locate_engine_exe() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let dir = module_dir()?;
-    for name in ["imee-engine.exe", "imee-engine"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
+    locate_bundled_binary(&["imee-engine.exe", "imee-engine"])
+}
+
+/// Installed TSF DLLs live in System32/SysWOW64, while their companion
+/// executables remain in the chosen installation directory. Resolve that
+/// directory first (recorded by the elevated registrar), then fall back to the
+/// DLL directory for unpackaged development builds.
+pub(crate) fn locate_bundled_binary(names: &[&str]) -> Option<PathBuf> {
+    let installed = imee_core::tsf_install::install_dir();
+    let local = module_dir();
+    for dir in [installed, local].into_iter().flatten() {
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     None
