@@ -114,6 +114,10 @@ pub struct Inner {
     host: Option<crate::render_client::UiHost>,
     host_retry_at: Option<Instant>,
     host_failures: u32,
+    /// Standard TSF UI element for hosts that render candidates in their own
+    /// composition band. Ordinary desktop hosts keep using the external
+    /// renderer; see `native_ui` for the TSF contract that decides this.
+    native_ui: Option<crate::native_ui::NativeUi>,
     /// Native Windows input-indicator/language-bar item, owned for this TIP
     /// activation only. Shell callbacks read shared state without re-entering.
     langbar: Option<LangBarBinding>,
@@ -157,6 +161,7 @@ impl Inner {
                 host: None,
                 host_retry_at: None,
                 host_failures: 0,
+                native_ui: None,
                 langbar: None,
                 context_active: false,
                 pending_down: false,
@@ -396,9 +401,50 @@ impl Inner {
     }
 
     fn hide_candidates(&mut self) {
+        if let Some(native) = self.native_ui.as_mut() {
+            native.end();
+        }
         if self.host.is_some() {
             let _ = self.send_host(&HostCommand::HideCandidate);
         }
+    }
+
+    /// Publish the real Rime candidate page through TSF. A host that owns the
+    /// candidate band returns FALSE in BeginUIElement's `pbShow`; for those
+    /// hosts an external topmost HWND cannot be seen and is suppressed. Hosts
+    /// that expect the TIP to draw its own UI keep the existing external path.
+    fn publish_native_candidates(&mut self) -> bool {
+        if self.native_ui.is_none() {
+            let Some(thread_mgr) = self.thread_mgr.clone() else {
+                return false;
+            };
+            self.native_ui = Some(crate::native_ui::NativeUi::new(
+                self.weak_self.clone(),
+                thread_mgr,
+                &self.paths,
+            ));
+        }
+        let Some(native) = self.native_ui.as_mut() else {
+            return false;
+        };
+        match native.update(&self.snapshot) {
+            Ok(()) => native.host_rendered(),
+            Err(error) => {
+                log_line(
+                    &self.paths,
+                    &format!("native candidate UI unavailable: {error}"),
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn select_native_candidate(&mut self, index: usize) {
+        log_line(
+            &self.paths,
+            &format!("native candidate UI selected index={index}"),
+        );
+        self.select_candidate_index(index);
     }
 
     pub(crate) fn on_host_event(&mut self, event: HostEvent) {
@@ -567,6 +613,7 @@ impl Inner {
         }
         self.close_menu_silent();
         self.hide_candidates();
+        self.native_ui = None;
         if let Some(binding) = self.langbar.take() {
             binding.remove();
         }
@@ -601,7 +648,7 @@ impl Inner {
         self.menu = None;
     }
 
-    fn cancel_composition(&mut self) {
+    pub(crate) fn cancel_composition(&mut self) {
         if self.client.is_some() {
             if let Some(Response::State(snapshot)) = self.rpc(&Request::CancelComposition) {
                 self.snapshot = snapshot;
@@ -762,7 +809,16 @@ impl Inner {
             .unwrap_or(false);
         let show = snap.engine_ready && (has_candidates || (snap.status.composing && has_preedit));
         if show {
-            let _ = self.render_host();
+            if self.publish_native_candidates() {
+                // The host drew candidates in its own band. Hide any external
+                // helper frame left from an earlier host mode without ending
+                // the native element we just published.
+                if self.host.is_some() {
+                    let _ = self.send_host(&HostCommand::HideCandidate);
+                }
+            } else {
+                let _ = self.render_host();
+            }
         } else {
             self.hide_candidates();
         }

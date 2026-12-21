@@ -7,6 +7,7 @@
 
 mod keys;
 mod langbar;
+mod native_ui;
 mod render_client;
 mod service;
 

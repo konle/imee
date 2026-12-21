@@ -523,6 +523,13 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - **TSF 瘦架构约束**：`git diff fad263d -- crates/imee-tsf` 为空，TSF 没有新增 AI、UIA、剪贴板、进程监督职责；生命周期全在托盘，健康和捕获只在 `imee-core`/`imee-ai-host`。TSF 仍只有按键、原始光标、引擎 RPC、渲染转发与原生指示器。由于共享 `AiSettings` 新增一个 serde 字段，TSF 二进制约增加 2 KB，这是设置兼容层的字段名，不是 AI 功能进入 TSF。
 - **验证**：最终安装版由托盘自动拉起新 AI host，`ai-host.log` 记录主/翻译热键均注册成功，健康文件 `open_registered=true, translate_registered=true`。手动强制结束 AI host 后约 4 秒托盘自动拉起新 PID，日志记录退出、500 ms 退避、spawn 与「就绪」；更新最终 AI 二进制时再次终止，托盘自动恢复并匹配最终哈希。注入托盘右键回调 72 ms 内打开原生菜单并正常关闭。详细矩阵、测试计数和改进边界见 [docs/TESTING.md](docs/TESTING.md) 第 29 节。
 
+### 0.11.0：Windows 搜索／开始菜单等现代宿主使用原生 TSF 候选列表
+
+- **问题不是输入法没有切到中文**：旧版桥接仍被系统搜索进程加载，以及重启后桌面外部候选窗被 Windows 搜索的 CoreWindow 合成层压在下面。右键语言栏“中文”、空格／回车能上屏只证明引擎与键盘提交链路正常，不证明候选窗处于可显示的窗口带。
+- **标准 TSF 原生候选呈现**：新增 `ITfCandidateListUIElement`／`ITfCandidateListUIElementBehavior` 实现，把真实的 Rime 候选文本、当前高亮、文档管理器与页码通过 `ITfUIElementMgr::BeginUIElement`、`UpdateUIElement`、`EndUIElement` 发布。实现 `ITfIntegratableCandidateListUIElement`，供 Windows 搜索等集成候选栏的宿主查询活动选择、候选编号与按键归属。宿主自己合成候选时不再依赖桌面置顶窗口；普通桌面应用的既有外置主题渲染保持不变。
+- **按 TSF 契约决定显示方**：`BeginUIElement` 返回允许文本服务自绘时继续用外置 `imee-ui-host`；返回由宿主绘制时由现代宿主在其自身安全层显示原生候选。没有应用名称／进程名特判，也没有向宿主注入 DLL、挂接窗口或提升 TSF 权限。鼠标原生选词回调按索引提交，拆卸期间禁止重复提交。
+- **验证边界**：普通桌面 RichEdit 真实 TSF 测试得到 `allowExternal=true hostRendered=false id=0 count=6`，继续使用外置渲染，空格提交「你」并成功结束元素，证明普通桌面路径未被替换。系统搜索的真实新宿主验证需要提升注册 0.11.0 到 System32；本次 UAC 未获批准，未覆盖本机0.10安装，因此最终实际搜索界面仍需安装0.11并重启搜索后确认。
+
 ## License
 
 Imee 源码：MIT（[LICENSE](LICENSE)）。随包的 librime/Weasel 运行时与预设数据遵循其上游许可（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。万象词库不随包分发。
