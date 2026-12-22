@@ -14,7 +14,9 @@ imee-core = { path = "../imee-core" }
 serde.workspace = true
 serde_json.workspace = true
 windows.workspace = true
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+# Keep clipboard enabled explicitly: the AI panel relies on egui-winit
+# clipboard events for Ctrl+V text and clipboard-image attachments.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

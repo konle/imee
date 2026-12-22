@@ -1240,15 +1240,15 @@ impl App {
         });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("imee_sidebar")
-            .exact_width(228.0)
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("imee_sidebar")
+            .exact_size(228.0)
             .frame(
                 Frame::NONE
                     .fill(NAVY)
                     .inner_margin(Margin::symmetric(20, 26)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
                     ui.painter().circle_filled(
@@ -3770,7 +3770,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         if self.sync_preview_font(ctx) {
             // egui binds new font definitions at the beginning of the next
             // pass. Defer this frame rather than laying out with an unbound
@@ -3785,10 +3787,10 @@ impl eframe::App for App {
             self.inspection =
                 inspect_source(&PathBuf::from(self.path_text.trim())).map_err(|e| e.to_string());
         }
-        self.sidebar(ctx);
+        self.sidebar(ui);
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(32, 28)))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
@@ -3864,7 +3866,7 @@ fn install_preview_font(ctx: &egui::Context, bytes: Option<Vec<u8>>) {
 
 fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(ui_font_definitions());
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(239, 233, 224);
@@ -3874,7 +3876,7 @@ fn install_fonts(ctx: &egui::Context) {
     style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     style.visuals.hyperlink_color = ACCENT;
     style.visuals.override_text_color = Some(INK);
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 fn hotkey_label(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {

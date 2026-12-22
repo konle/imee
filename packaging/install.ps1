@@ -45,12 +45,18 @@ $resolvedSource = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\')
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $resolvedTarget = (Resolve-Path -LiteralPath $InstallDir).Path.TrimEnd('\')
 if ($resolvedSource -ne $resolvedTarget) {
-    $items = @("imee.exe", "imee-cli.exe", "imee-engine.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-tray.exe", "imee-ui-host.exe", "imee_tsf.dll", "imee_tsf_0_14_1_x86.dll", "rime.dll", "data", "packaging", "uninstall.ps1", "install.ps1", "THIRD_PARTY_NOTICES.md", "README.md")
+    $items = @("imee.exe", "imee-cli.exe", "imee-engine.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-tray.exe", "imee-ui-host.exe", "imee_tsf.dll", "rime.dll", "data", "packaging", "uninstall.ps1", "install.ps1", "THIRD_PARTY_NOTICES.md", "README.md")
     foreach ($item in $items) {
         $from = Join-Path $SourceDir $item
         if (Test-Path -LiteralPath $from) {
             Copy-Item -LiteralPath $from -Destination $InstallDir -Recurse -Force
         }
+    }
+    # The 32-bit TSF payload carries the release version in its filename. Copy
+    # the real payload file instead of hardcoding a version here; imee-cli
+    # derives the matching System32/SysWOW64 names from its own build version.
+    Get-ChildItem -LiteralPath $SourceDir -Filter "imee_tsf_*_x86.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $InstallDir -Force
     }
 }
 

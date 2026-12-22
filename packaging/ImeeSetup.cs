@@ -235,7 +235,7 @@ namespace ImeeSetup
                 {
                     g.FillPath(b, p);
                 }
-                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.14.1", badge, pill, Theme.Gold,
+                TextRenderer.DrawText(g, "WINDOWS x64  ·  v0.14.2", badge, pill, Theme.Gold,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             using (LinearGradientBrush line = new LinearGradientBrush(new Rectangle(0, Height - 3, Width + 1, 3),
@@ -322,11 +322,12 @@ namespace ImeeSetup
     {
         private const string PayloadResource = "ImeePayload.zip";
         // Loaded TSF DLLs are image-locked in Explorer, QQ and other hosts and
-        // cannot be overwritten safely during an in-place upgrade. Each release
-        // installs its TSF under a fresh versioned filename and registers that
-        // path; running apps keep their old image until restarted.
-        private const string VersionedTsfName = "imee_tsf_0_14_1.dll";
-        private const string VersionedX86TsfName = "imee_tsf_0_14_1_x86.dll";
+        // cannot be overwritten safely during an in-place upgrade. `imee-cli`
+        // derives the System32/SysWOW64 filenames from its own build version
+        // (`imee_tsf_<version>.dll`, `imee_tsf_<version>_x86.dll`); the payload's
+        // x86 file is already named for that version. The installer therefore
+        // extracts the payload unchanged and hands the unversioned imee_tsf.dll
+        // to `register-tsf`; it must never hardcode a release version here.
         private readonly bool isAdmin;
         private readonly bool previewMode;
         private readonly bool previewDone;
@@ -404,6 +405,16 @@ namespace ImeeSetup
         /// <summary>Prefer the existing Imee directory so re-running Setup upgrades in place.</summary>
         private static string DetectExistingInstallDir()
         {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Imee"))
+                {
+                    string dir = key == null ? null : key.GetValue("InstallDir") as string;
+                    if (!String.IsNullOrEmpty(dir) && Directory.Exists(dir) && File.Exists(Path.Combine(dir, "imee-cli.exe")))
+                        return dir.TrimEnd('\\');
+                }
+            }
+            catch { }
             try
             {
                 using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Classes\CLSID\{8E4B1F3A-2D76-4C9B-A7E1-5F0C3D8B6A21}\InprocServer32"))
@@ -1070,8 +1081,7 @@ namespace ImeeSetup
             string cli = Path.Combine(cfg.InstallDir, "imee-cli.exe");
             string engine = Path.Combine(cfg.InstallDir, "imee-engine.exe");
             string tray = Path.Combine(cfg.InstallDir, "imee-tray.exe");
-            string dll = Path.Combine(cfg.InstallDir, VersionedTsfName);
-            string x86Dll = Path.Combine(cfg.InstallDir, VersionedX86TsfName);
+            string dll = Path.Combine(cfg.InstallDir, "imee_tsf.dll");
             string gui = Path.Combine(cfg.InstallDir, "imee.exe");
             string voice = Path.Combine(cfg.InstallDir, "imee-voice-worker.exe");
             string aiHost = Path.Combine(cfg.InstallDir, "imee-ai-host.exe");
@@ -1097,20 +1107,13 @@ namespace ImeeSetup
             }
 #endif
             Report("释放程序与运行时", 5);
-            ExtractPayload(cfg.InstallDir, delegate(string stage, int pct) { Report(stage, pct); }, VersionedTsfName);
-            // Keep the unversioned alias for command-line compatibility on a
-            // clean install. On upgrades it may be locked by an old TSF host;
-            // registration always uses the new versioned DLL, so that is fine.
-            try
-            {
-                string plainDll = Path.Combine(cfg.InstallDir, "imee_tsf.dll");
-                string versioned = Path.Combine(cfg.InstallDir, VersionedTsfName);
-                try { File.Copy(versioned, plainDll, true); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-            catch { }
-            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(x86Dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice) || !File.Exists(aiHost)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
+            ExtractPayload(cfg.InstallDir, delegate(string stage, int pct) { Report(stage, pct); });
+            // The plain imee_tsf.dll is the registration source. imee-cli
+            // deploys it to System32 under the versioned name derived from its
+            // own build version and finds the matching x86 payload file beside
+            // it. A 0.14.2+ CLI therefore never tries to overwrite a loaded
+            // imee_tsf_0_14_1.dll left behind by the previous installation.
+            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice) || !File.Exists(aiHost)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
             LogLine("✓ 程序、librime 运行时和共享数据已释放。");
 
             Report("注册到 Windows 输入法列表", 28);

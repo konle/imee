@@ -51,10 +51,12 @@ fn edit_text_in_place(
     text: &str,
     intent: CommitIntent,
 ) -> Result<usize, CommitStatus> {
-    let [a, b] = range.sorted();
+    let [a, b] = range.sorted_cursors();
     let chars = target.chars().count();
-    let start = a.index.min(b.index).min(chars);
-    let end = a.index.max(b.index).min(chars);
+    let a = usize::from(a.index);
+    let b = usize::from(b.index);
+    let start = a.min(b).min(chars);
+    let end = a.max(b).min(chars);
     if intent == CommitIntent::ReplaceSelection && start == end {
         return Err(CommitStatus::UnsupportedIntent);
     }
@@ -138,8 +140,8 @@ enum AiTextField {
 impl AiTextField {
     fn id(self) -> egui::Id {
         match self {
-            Self::Context => egui::Id::new("imee-ai-context-input"),
-            Self::Instruction => egui::Id::new("imee-ai-instruction-input"),
+            Self::Context => egui::Id::unique("imee-ai-context-input"),
+            Self::Instruction => egui::Id::unique("imee-ai-instruction-input"),
         }
     }
 
@@ -891,7 +893,7 @@ fn install_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = BG;
@@ -903,11 +905,13 @@ fn install_fonts(ctx: &egui::Context) {
     style.visuals.selection.bg_fill = Color32::from_rgb(105, 77, 48);
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(13.0, 7.0);
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 impl eframe::App for AiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         // Liveness is stamped by the UI thread itself. This timer is handled
         // by the eframe/winit event loop and cannot be replaced by a detached
         // background heartbeat: if the UI thread is genuinely blocked, no
@@ -979,7 +983,7 @@ impl eframe::App for AiApp {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(26)))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("imee AI")

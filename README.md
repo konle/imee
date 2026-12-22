@@ -567,6 +567,13 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - **修复**：AI 宿主 UI 线程在每次更新时安排 500ms 后的下一次轻量唤醒，覆盖隐藏、可见空闲、结果预览和生成中所有路径；唤醒实际进入 `update()` 后才由 UI 线程写心跳。没有改用脱离 UI 的后台心跳，因此真正的 UI 死锁仍会停止心跳并被守护恢复。生成期间仍保持 40ms 轮询，隐藏空闲从原先100ms降为500ms，减少无意义唤醒。
 - **验证**：同一隔离配置下，修复前可见空闲宿主心跳序号停在10，6秒内年龄从3254ms涨到8333ms，已越过托盘3000ms阈值；修复后序号持续增长，8次采样年龄始终在约56–517ms之间。新增节拍不变量测试，完整工作区 **90 项测试通过**。用户安装0.14.1后多次使用未再出现窗口消失，确认验收并同意提交。
 
+### 0.14.2：egui 0.38.1 升级与同版本重装失败修复
+
+- **GUI 依赖升级**：`imee.exe`（设置）与 `imee-ai-host.exe` 的 `eframe`/`egui` 从 **0.31.1** 升至 **0.38.1**，继续使用已验证的 `glow`（OpenGL）后端。由于 eframe 0.36+ 将 `links`、0.37+ 将 `clipboard` 改为可选 feature，两个 crate 显式启用 `["glow", "default_fonts", "clipboard", "links"]`，避免升级后剪贴板（AI 面板 Ctrl+V 文本/图片）和超链接静默失效。源码适配 `App::update`→`App::ui`、`SidePanel`→`Panel::exact_size`/`show(ui)`、`ctx.style/set_style`→`global_style/set_global_style`、`CCursorRange::sorted`→`sorted_cursors` 与 `CCursor.index: CharIndex`，并将 `Id::new` 换成等价的 `Id::unique`。0.34–0.38 同时带来 `skrifa`+`vello_cpu` 文字渲染、IME 组合文本视觉/候选窗跟随与 Windows 系统字体 CJK 标点修复。
+- **重装失败根因**：上一个同版本 0.14.1 安装包在已经安装 0.14.1 的机器上重试时，仍然尝试覆盖 `C:\Windows\System32\imee_tsf_0_14_1.dll`。该 DLL 正被 Explorer、QQ、AI host 等进程加载，Windows 返回共享冲突（os error 32），安装停在 28%。此前 `imee-cli register-tsf` 已按自身编译版本生成版本化 TSF 文件名，但安装器与 `install.ps1` 仍硬编码 `0_14_1`，版本未随程序更新。
+- **修复**：版本升至 **0.14.2**，TSF 部署名相应变为 `imee_tsf_0_14_2.dll` 与 `imee_tsf_0_14_2_x86.dll`，旧的 0.14.1 文件留给仍加载它的进程，不再热覆盖。图形安装器不再硬编码任何 TSF 版本：载荷原样释放后，把 `imee_tsf.dll` 交给 `imee-cli register-tsf --dll ...`，由 CLI 按自身版本部署并定位同目录配套的 x86 载荷文件；`install.ps1` 也改为复制实际 `imee_tsf_*_x86.dll` 载荷。安装器识别已有安装目录时优先读取 `HKLM\Software\Imee\InstallDir`，再回退到 COM 注册路径。
+- **验证**：工作区测试 **90 项全部通过**，`cargo fmt --all -- --check` 通过，`build.cmd` 完成 x64 release、x86 TSF 与 C# 安装器构建；隔离 `IMEE_HOME` 启动新版设置页与 AI 面板渲染正常，AI 面板心跳持续推进。DEV_PREVIEW 载荷自检确认新安装器释放 113 个文件，其中 `imee_tsf.dll`（x64）与 `imee_tsf_0_14_2_x86.dll` 哈希与构建产物一致。
+
 ## License
 
 Imee 源码：MIT（[LICENSE](LICENSE)）。随包的 librime/Weasel 运行时与预设数据遵循其上游许可（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。万象词库不随包分发。
