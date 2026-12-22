@@ -32,6 +32,12 @@ const SOFT: Color32 = Color32::from_rgb(55, 46, 40);
 const DANGER: Color32 = Color32::from_rgb(255, 138, 138);
 const OK: Color32 = Color32::from_rgb(128, 224, 180);
 const MAX_ATTACHMENT_BYTES: usize = 48 * 1024 * 1024;
+/// The supervisor declares an unresponsive host after three seconds without
+/// a heartbeat. egui is event-driven and may legitimately have no paint work
+/// while a visible result card is idle, so the UI thread schedules its own
+/// low-frequency wake-up. Only an actually executing UI update writes health.
+const HEARTBEAT_WAKE_INTERVAL: Duration = Duration::from_millis(500);
+const HEARTBEAT_WRITE_INTERVAL: Duration = Duration::from_millis(250);
 
 fn key_is_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000) != 0
@@ -340,7 +346,7 @@ impl AiApp {
     }
 
     fn write_health(&mut self) {
-        if self.last_health_write.elapsed() < Duration::from_millis(250) {
+        if self.last_health_write.elapsed() < HEARTBEAT_WRITE_INTERVAL {
             return;
         }
         self.last_health_write = Instant::now();
@@ -902,6 +908,11 @@ fn install_fonts(ctx: &egui::Context) {
 
 impl eframe::App for AiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Liveness is stamped by the UI thread itself. This timer is handled
+        // by the eframe/winit event loop and cannot be replaced by a detached
+        // background heartbeat: if the UI thread is genuinely blocked, no
+        // update runs and the supervisor still observes stale health.
+        ctx.request_repaint_after(HEARTBEAT_WAKE_INTERVAL);
         self.write_health();
         while let Ok(event) = self.hotkeys.try_recv() {
             self.handle_hotkey(ctx, event);
@@ -916,7 +927,6 @@ impl eframe::App for AiApp {
         if !self.visible {
             self.reject_native_commits(CommitStatus::NotFocused);
             self.set_native_focus(None);
-            ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
         let running = self.status == Status::Running;
@@ -1509,5 +1519,15 @@ mod tests {
             Err(CommitStatus::UnsupportedIntent)
         );
         assert_eq!(text, "原文");
+    }
+
+    #[test]
+    fn heartbeat_wake_cadence_keeps_idle_ui_well_inside_supervisor_timeout() {
+        let wake_ms = HEARTBEAT_WAKE_INTERVAL.as_millis();
+        let timeout_ms = u128::from(imee_core::ai_health::AI_HEALTH_STALE_MS);
+        assert!(HEARTBEAT_WRITE_INTERVAL <= HEARTBEAT_WAKE_INTERVAL);
+        // Four consecutive wakeups may be missed before the supervisor's
+        // three-second threshold is reached.
+        assert!(wake_ms * 4 <= timeout_ms);
     }
 }
