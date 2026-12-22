@@ -169,6 +169,7 @@ pub struct Inner {
     caret_probe_pending: Option<u64>,
     caret_probe_not_before: Option<Instant>,
     async_caret: Option<(UiRect, Instant)>,
+    commit_sink: Option<crate::commit_sink::CommitSinkWindow>,
     active: bool,
 }
 
@@ -211,6 +212,7 @@ impl Inner {
                 caret_probe_pending: None,
                 caret_probe_not_before: None,
                 async_caret: None,
+                commit_sink: None,
                 active: false,
             })
         })
@@ -543,9 +545,6 @@ impl Inner {
                 self.host = None;
                 self.schedule_host_retry();
             }
-            HostEvent::VoiceText { text } => {
-                let _ = self.on_voice_service_final(text);
-            }
             HostEvent::VoiceError { message } => {
                 log_line(
                     &self.paths,
@@ -601,19 +600,77 @@ impl Inner {
         }
     }
 
-    /// Final plain text from the resident voice service (via WM_COPYDATA) or
-    /// the legacy context-menu worker. Only the TSF instance active in the
-    /// foreground application commits; every other receiver ignores it.
-    pub(crate) fn on_voice_service_final(&mut self, text: String) -> bool {
-        if self.active && !text.is_empty() {
-            log_line(
+    pub(crate) fn has_focused_document(&self) -> bool {
+        self.active && self.context.is_some()
+    }
+
+    pub(crate) fn focused_context(&self) -> Option<ITfContext> {
+        self.context.clone()
+    }
+
+    pub(crate) fn commit_client_id(&self) -> u32 {
+        self.client_id
+    }
+
+    pub(crate) fn port_capabilities(&self) -> u32 {
+        crate::commit_sink::capabilities(self)
+    }
+
+    /// Apply one already-addressed edit through the frozen minimal document
+    /// port. The only policy here is native truth: a focused document must
+    /// exist, the foreground target must still match, and completion reports
+    /// the real edit-session result.
+    pub(crate) fn apply_document_port(
+        &mut self,
+        request: imee_core::tsf_port::ApplyRequest<'_>,
+    ) -> u8 {
+        if !self.has_focused_document() {
+            return imee_core::tsf_port::STATUS_NOT_FOCUSED;
+        }
+        if !crate::commit_sink::foreground_matches(request.target_hwnd, request.target_pid) {
+            return imee_core::tsf_port::STATUS_TARGET_CHANGED;
+        }
+        let status = crate::commit_sink::insert_text_with_ack(
+            self,
+            request.text,
+            request.ticket,
+            request.ack_hwnd,
+        );
+        log_line(
+            &self.paths,
+            &format!(
+                "document port apply ticket={} chars={} intent={} status={status}",
+                request.ticket,
+                request.text.chars().count(),
+                request.intent
+            ),
+        );
+        status
+    }
+
+    /// Rime's own composition commits are the input method editing the
+    /// focused document it is attached to; they are not producer submissions.
+    fn insert_text(&mut self, text: &str) {
+        let Some(context) = self.context.clone() else {
+            log_line(&self.paths, "Rime commit skipped: no focused TSF context");
+            return;
+        };
+        let edit = RimeInsertTextEdit {
+            context: context.clone(),
+            text: text.encode_utf16().collect(),
+        };
+        let iface: ITfEditSession = edit.into();
+        let flags = TF_ES_ASYNCDONTCARE | TF_ES_READWRITE;
+        match unsafe { context.RequestEditSession(self.client_id, &iface, flags) } {
+            Ok(hr) if hr.is_ok() => {}
+            Ok(hr) => log_line(
                 &self.paths,
-                &format!("offline voice commit chars={}", text.chars().count()),
-            );
-            self.insert_text(&text);
-            true
-        } else {
-            false
+                &format!("Rime commit edit session failed hr={hr:?}"),
+            ),
+            Err(e) => log_line(
+                &self.paths,
+                &format!("Rime commit RequestEditSession failed: {e}"),
+            ),
         }
     }
 
@@ -631,6 +688,10 @@ impl Inner {
         self.client_id = tid;
         self.active = true;
         self.context = unsafe { tm.GetFocus().ok().and_then(|dim| dim.GetTop().ok()) };
+        self.commit_sink = crate::commit_sink::CommitSinkWindow::spawn(self.weak_self.clone());
+        if self.commit_sink.is_none() {
+            log_line(&self.paths, "commit sink window unavailable");
+        }
         let rc = self
             .weak_self
             .upgrade()
@@ -719,6 +780,7 @@ impl Inner {
         }
         self.close_menu_silent();
         self.hide_candidates();
+        self.commit_sink = None;
         self.native_ui = None;
         if let Some(binding) = self.langbar.take() {
             binding.remove();
@@ -931,27 +993,6 @@ impl Inner {
             }
         } else {
             self.hide_candidates();
-        }
-    }
-
-    fn insert_text(&mut self, text: &str) {
-        let Some(context) = self.context.clone() else {
-            log_line(&self.paths, "commit skipped: no focused TSF context");
-            return;
-        };
-        let edit = InsertTextEdit {
-            context: context.clone(),
-            text: text.encode_utf16().collect(),
-        };
-        let iface: ITfEditSession = edit.into();
-        let flags = TF_ES_ASYNCDONTCARE | TF_ES_READWRITE;
-        match unsafe { context.RequestEditSession(self.client_id, &iface, flags) } {
-            Ok(hr) if hr.is_ok() => {}
-            Ok(hr) => log_line(
-                &self.paths,
-                &format!("commit edit session failed hr={hr:?}"),
-            ),
-            Err(e) => log_line(&self.paths, &format!("RequestEditSession failed: {e}")),
         }
     }
 
@@ -1211,6 +1252,7 @@ impl Inner {
                     };
                     let event = match std::process::Command::new(&exe)
                         .arg("listen")
+                        .arg("--commit")
                         .arg("--home")
                         .arg(&paths.home)
                         .stdin(std::process::Stdio::null())
@@ -1223,10 +1265,11 @@ impl Inner {
                             let stdout = String::from_utf8_lossy(&output.stdout);
                             match imee_core::voice_local::parse_worker_reply(&stdout) {
                                 Ok(reply) if !reply.text.trim().is_empty() => {
+                                    let committed = reply.committed == Some(true);
                                     log_line(
                                         &paths,
                                         &format!(
-                                            "local sherpa voice ok load={:.0}ms capture={:.0}ms infer={:.0}ms total={:.0}ms chars={}",
+                                            "local sherpa voice ok load={:.0}ms capture={:.0}ms infer={:.0}ms total={:.0}ms chars={} committed={committed}",
                                             reply.model_load_ms.unwrap_or_default(),
                                             reply.capture_ms.unwrap_or_default(),
                                             reply.inference_ms.unwrap_or_default(),
@@ -1234,7 +1277,17 @@ impl Inner {
                                             reply.text.chars().count()
                                         ),
                                     );
-                                    HostEvent::VoiceText { text: reply.text }
+                                    if committed {
+                                        return;
+                                    }
+                                    HostEvent::VoiceError {
+                                        message: format!(
+                                            "语音文字未写入：{}",
+                                            reply
+                                                .commit_status
+                                                .unwrap_or_else(|| "目标未确认写入".into())
+                                        ),
+                                    }
                                 }
                                 Ok(_) => HostEvent::VoiceError {
                                     message: "SenseVoice 没有返回可提交的文字。".into(),
@@ -1679,12 +1732,12 @@ fn guarded_key(
 }
 
 #[implement(ITfEditSession)]
-struct InsertTextEdit {
+struct RimeInsertTextEdit {
     context: ITfContext,
     text: Vec<u16>,
 }
 
-impl ITfEditSession_Impl for InsertTextEdit_Impl {
+impl ITfEditSession_Impl for RimeInsertTextEdit_Impl {
     fn DoEditSession(&self, ec: u32) -> WinResult<()> {
         if self.text.is_empty() {
             return Ok(());

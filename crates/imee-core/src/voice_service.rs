@@ -1,11 +1,8 @@
-//! Coordination between the resident voice service and stable TSF bridges.
-//! The service owns hotkeys/capture/overlay/models; TSF only receives the final
-//! plain text through WM_COPYDATA and commits it in the foreground session.
+//! Voice-service configuration helpers and the explicit compatibility-input
+//! gesture. Final text submission lives in `crate::text_commit`.
 
 use std::path::Path;
 
-pub const VOICE_FINAL_MAGIC: usize = 0x494D_4556; // "IMEV"
-pub const VOICE_RECEIVER_CLASS: &str = "ImeeRenderReceiver.v1";
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
@@ -106,159 +103,10 @@ pub fn service_mutex_name(home: &Path) -> String {
     format!("Local\\Imee.VoiceService.{hash:016x}")
 }
 
-#[cfg(windows)]
-pub fn broadcast_voice_text(text: &str) -> usize {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
-    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
-    };
-    if text.is_empty() {
-        return 0;
-    }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    let cds = COPYDATASTRUCT {
-        dwData: VOICE_FINAL_MAGIC,
-        cbData: bytes as u32,
-        lpData: wide.as_ptr() as *mut std::ffi::c_void,
-    };
-    let mut receivers: Vec<HWND> = Vec::new();
-    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
-        unsafe {
-            let mut buf = [0u16; 128];
-            let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
-            if String::from_utf16_lossy(&buf[..n]) == VOICE_RECEIVER_CLASS {
-                (*(data.0 as *mut Vec<HWND>)).push(hwnd);
-            }
-        }
-        BOOL(1)
-    }
-    unsafe {
-        let _ = EnumWindows(
-            Some(collect),
-            LPARAM((&mut receivers as *mut Vec<HWND>) as isize),
-        );
-    }
-    let mut delivered = 0usize;
-    for receiver in receivers {
-        let mut result = 0usize;
-        let ok = unsafe {
-            SendMessageTimeoutW(
-                receiver,
-                WM_COPYDATA,
-                WPARAM(receiver.0 as usize),
-                LPARAM((&cds as *const COPYDATASTRUCT) as isize),
-                SMTO_ABORTIFHUNG,
-                500,
-                Some(&mut result),
-            )
-        };
-        if ok.0 != 0 && result != 0 {
-            delivered += 1;
-        }
-    }
-    delivered
-}
-
-#[cfg(not(windows))]
-pub fn broadcast_voice_text(_text: &str) -> usize {
-    0
-}
-
-/// Outcome of submitting final plain text. The native path uses the frozen
-/// v1 TSF receiver. Compatibility typing is an explicit fallback for already
-/// loaded legacy bridges or applications without the native receiver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommitOutcome {
-    Native(usize),
-    CompatibilityTyped,
-    NoTarget,
-}
-
-impl CommitOutcome {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Native(_) => "已提交到当前输入框（原生 TSF）",
-            Self::CompatibilityTyped => "已通过兼容键入送入当前应用",
-            Self::NoTarget => "没有可接收文字的前台输入目标",
-        }
-    }
-    pub fn success(self) -> bool {
-        !matches!(self, Self::NoTarget)
-    }
-}
-
-/// Single submission entry for every text producer (voice, AI actions, future
-/// input sources). Never send model output straight to TSF or synthetic input.
-#[cfg(windows)]
-pub fn commit_final_text(text: &str) -> CommitOutcome {
-    if text.is_empty() {
-        return CommitOutcome::NoTarget;
-    }
-    let native = broadcast_voice_text(text);
-    if native > 0 {
-        return CommitOutcome::Native(native);
-    }
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground.0.is_null() {
-        return CommitOutcome::NoTarget;
-    }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(foreground, Some(&mut pid));
-    }
-    if pid == std::process::id() || pid == 0 {
-        return CommitOutcome::NoTarget;
-    }
-    if send_unicode_units(text) > 0 {
-        CommitOutcome::CompatibilityTyped
-    } else {
-        CommitOutcome::NoTarget
-    }
-}
-
-#[cfg(not(windows))]
-pub fn commit_final_text(_text: &str) -> CommitOutcome {
-    CommitOutcome::NoTarget
-}
-
-#[cfg(windows)]
-fn send_unicode_units(text: &str) -> usize {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
-        VIRTUAL_KEY,
-    };
-    let mut sent = 0usize;
-    for unit in text.encode_utf16() {
-        let make = |flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let inputs = [
-            make(KEYEVENTF_UNICODE),
-            make(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-        ];
-        let n = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if n == 0 {
-            break;
-        }
-        sent += 1;
-    }
-    sent
-}
-
 /// Collapse a selection to its right edge before an insertion-only action
-/// (reply draft / information result). This is keyboard input, not text commit.
+/// (reply draft / information result). This is an explicit producer gesture,
+/// not final text delivery; the text itself still goes through the commit
+/// router and is acknowledged by the real document sink.
 #[cfg(windows)]
 pub fn collapse_selection_to_end() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{

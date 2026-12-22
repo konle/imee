@@ -3,7 +3,6 @@
 use crate::service::{Inner, log_line};
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::render_protocol::{HostCommand, HostEvent};
-use imee_core::voice_service::{VOICE_FINAL_MAGIC, VOICE_RECEIVER_CLASS};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::mem::size_of;
@@ -13,12 +12,11 @@ use std::ptr;
 use std::rc::Weak;
 use std::time::Duration;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW,
-    RegisterClassExW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_APP, WM_COPYDATA, WM_NCDESTROY,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    RegisterClassExW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_APP, WM_NCDESTROY, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 use windows::core::w;
 
@@ -47,36 +45,6 @@ unsafe extern "system" fn receiver_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_COPYDATA {
-            if lparam.0 != 0 && wparam.0 != 0 {
-                let cds = &*(lparam.0 as *const COPYDATASTRUCT);
-                // Accept only our registered class (already the only users of
-                // this wndproc) and a bounded UTF-16 final-text payload.
-                if cds.dwData == VOICE_FINAL_MAGIC
-                    && !cds.lpData.is_null()
-                    && cds.cbData >= 2
-                    && cds.cbData <= 1024 * 1024
-                    && cds.cbData % 2 == 0
-                {
-                    let units = std::slice::from_raw_parts(
-                        cds.lpData as *const u16,
-                        cds.cbData as usize / 2,
-                    );
-                    let text = String::from_utf16_lossy(units);
-                    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Weak<RefCell<Inner>>;
-                    let mut committed = false;
-                    if !raw.is_null() {
-                        if let Some(rc) = (&*raw).upgrade() {
-                            if let Ok(mut inner) = rc.try_borrow_mut() {
-                                committed = inner.on_voice_service_final(text);
-                            }
-                        }
-                    }
-                    return LRESULT(if committed { 1 } else { 0 });
-                }
-            }
-            return LRESULT(0);
-        }
         if msg == WM_HOST_EVENT {
             let event = Box::from_raw(lparam.0 as *mut HostEvent);
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Weak<RefCell<Inner>>;
@@ -153,7 +121,6 @@ impl UiHost {
             }
         };
         let hinst = HINSTANCE(unsafe { GetModuleHandleW(None).ok()?.0 });
-        debug_assert_eq!(VOICE_RECEIVER_CLASS, "ImeeRenderReceiver.v1");
         let class = w!("ImeeRenderReceiver.v1");
         let mut wc = WNDCLASSEXW::default();
         wc.cbSize = size_of::<WNDCLASSEXW>() as u32;

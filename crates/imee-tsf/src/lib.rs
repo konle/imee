@@ -5,6 +5,7 @@
 //! lives in `imee-engine.exe`, and every candidate/menu pixel is owned by the
 //! hot-swappable `imee-ui-host.exe` renderer.
 
+mod commit_sink;
 mod keys;
 mod langbar;
 mod native_ui;

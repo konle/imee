@@ -11,7 +11,9 @@ use eframe::egui::{self, Color32, FontId, Margin, RichText};
 use hotkeys::Hotkey;
 use imee_core::ai_health::{AI_HEALTH_SCHEMA, AiHostHealth, now_unix_ms};
 use imee_core::config::{AppPaths, Settings};
-use imee_core::voice_service::{CommitOutcome, collapse_selection_to_end, commit_final_text};
+use imee_core::native_sink::NativeTextSinkHost;
+use imee_core::text_commit::{CommitIntent, CommitOutcome, CommitStatus, commit_text};
+use imee_core::voice_service::collapse_selection_to_end;
 use provider::{ChatMessage, ContentPart, ImageUrl, MessageContent, ProviderEvent, png_data_url};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +35,40 @@ const MAX_ATTACHMENT_BYTES: usize = 48 * 1024 * 1024;
 
 fn key_is_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000) != 0
+}
+
+/// Apply one native commit to an egui text model using egui's character-index
+/// cursor (not UTF-8 byte offsets). Returns the new caret character position.
+fn edit_text_in_place(
+    target: &mut String,
+    range: egui::text::CCursorRange,
+    text: &str,
+    intent: CommitIntent,
+) -> Result<usize, CommitStatus> {
+    let [a, b] = range.sorted();
+    let chars = target.chars().count();
+    let start = a.index.min(b.index).min(chars);
+    let end = a.index.max(b.index).min(chars);
+    if intent == CommitIntent::ReplaceSelection && start == end {
+        return Err(CommitStatus::UnsupportedIntent);
+    }
+    let byte_at = |char_index: usize| {
+        target
+            .char_indices()
+            .nth(char_index)
+            .map(|(index, _)| index)
+            .or((char_index == chars).then_some(target.len()))
+    };
+    let byte_start = byte_at(start).ok_or(CommitStatus::Rejected)?;
+    let byte_end = byte_at(end).ok_or(CommitStatus::Rejected)?;
+    if byte_start > byte_end
+        || !target.is_char_boundary(byte_start)
+        || !target.is_char_boundary(byte_end)
+    {
+        return Err(CommitStatus::Rejected);
+    }
+    target.replace_range(byte_start..byte_end, text);
+    Ok(start + text.chars().count())
 }
 
 struct ImageAttachment {
@@ -87,6 +123,28 @@ enum Status {
     Notice,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiTextField {
+    Context = 1,
+    Instruction = 2,
+}
+
+impl AiTextField {
+    fn id(self) -> egui::Id {
+        match self {
+            Self::Context => egui::Id::new("imee-ai-context-input"),
+            Self::Instruction => egui::Id::new("imee-ai-instruction-input"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Context => "原文／上下文",
+            Self::Instruction => "AI 指令",
+        }
+    }
+}
+
 struct AiApp {
     paths: AppPaths,
     settings: Settings,
@@ -104,6 +162,8 @@ struct AiApp {
     next_attachment_id: u64,
     image_paste_key_down: bool,
     reasoning_chars: usize,
+    native_sink: Option<NativeTextSinkHost>,
+    native_focus: Option<AiTextField>,
     instruction: String,
     action: Option<Action>,
     result: String,
@@ -128,6 +188,16 @@ impl AiApp {
         home_pos: egui::Pos2,
     ) -> Self {
         install_fonts(&cc.egui_ctx);
+        let wake_ctx = cc.egui_ctx.clone();
+        let native_sink = match NativeTextSinkHost::spawn(Box::new(move || {
+            wake_ctx.request_repaint();
+        })) {
+            Ok(sink) => Some(sink),
+            Err(error) => {
+                diagnostics::info(&format!("native text sink unavailable: {error}"));
+                None
+            }
+        };
         Self {
             paths,
             settings,
@@ -145,6 +215,8 @@ impl AiApp {
             next_attachment_id: 0,
             image_paste_key_down: false,
             reasoning_chars: 0,
+            native_sink,
+            native_focus: None,
             instruction: String::new(),
             action: None,
             result: String::new(),
@@ -183,6 +255,88 @@ impl AiApp {
                 }
             }
         }
+    }
+
+    fn set_native_focus(&mut self, field: Option<AiTextField>) {
+        self.native_focus = field;
+        if let Some(sink) = &self.native_sink {
+            sink.set_focus(field.map(|value| value as u32));
+        }
+    }
+
+    fn reject_native_commits(&mut self, status: CommitStatus) {
+        while let Some(request) = self.native_sink.as_ref().and_then(|sink| sink.try_recv()) {
+            request.respond(status);
+        }
+    }
+
+    fn poll_native_commits(&mut self, ctx: &egui::Context) {
+        loop {
+            let Some(request) = self.native_sink.as_ref().and_then(|sink| sink.try_recv()) else {
+                break;
+            };
+            let foreground =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as u64 };
+            let status = if !self.visible
+                || !self.is_command_mode()
+                || foreground != request.target_window
+                || request.target_pid != std::process::id()
+            {
+                CommitStatus::TargetChanged
+            } else if let Some(field) = self.native_focus {
+                self.apply_native_edit(ctx, field, &request.text, request.intent)
+            } else {
+                CommitStatus::NotFocused
+            };
+            if status == CommitStatus::Applied {
+                diagnostics::info(&format!(
+                    "native commit applied chars={} intent={:?}",
+                    request.text.chars().count(),
+                    request.intent
+                ));
+            }
+            request.respond(status);
+        }
+    }
+
+    fn apply_native_edit(
+        &mut self,
+        ctx: &egui::Context,
+        field: AiTextField,
+        text: &str,
+        intent: CommitIntent,
+    ) -> CommitStatus {
+        let id = field.id();
+        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+            return CommitStatus::NotFocused;
+        };
+        let Some(range) = state.cursor.char_range() else {
+            return CommitStatus::NotFocused;
+        };
+        let target = match field {
+            AiTextField::Context => &mut self.context_text,
+            AiTextField::Instruction => &mut self.instruction,
+        };
+        let caret = match edit_text_in_place(target, range, text, intent) {
+            Ok(caret) => caret,
+            Err(status) => return status,
+        };
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(caret),
+            )));
+        state.store(ctx, id);
+        self.status = Status::Notice;
+        self.status_text = format!("已写入「{}」输入框（应用原生）。", field.label());
+        ctx.request_repaint();
+        CommitStatus::Applied
+    }
+
+    fn is_command_mode(&self) -> bool {
+        !(self.status == Status::Running
+            || self.status == Status::Done
+            || self.status == Status::Error && !self.result.is_empty())
     }
 
     fn write_health(&mut self) {
@@ -570,15 +724,24 @@ impl AiApp {
             collapse_selection_to_end();
             std::thread::sleep(Duration::from_millis(40));
         }
-        let outcome = commit_final_text(&text);
+        let outcome = commit_text(
+            &text,
+            if replace {
+                CommitIntent::ReplaceSelection
+            } else {
+                CommitIntent::Insert
+            },
+        );
         if outcome.success() {
             self.status = Status::Done;
             self.status_text = match outcome {
-                CommitOutcome::Native(_) => "已通过稳定 TSF 提交协议应用结果。".into(),
+                CommitOutcome::Applied(target) => {
+                    format!("已通过稳定提交协议写入{}。", target.label())
+                }
                 CommitOutcome::CompatibilityTyped => {
                     "目标使用旧输入桥或不支持原生提交：已通过兼容键入送入当前应用。".into()
                 }
-                CommitOutcome::NoTarget => unreachable!(),
+                _ => unreachable!(),
             };
             self.show_window(ctx, false);
         } else {
@@ -751,6 +914,8 @@ impl eframe::App for AiApp {
             }
         }
         if !self.visible {
+            self.reject_native_commits(CommitStatus::NotFocused);
+            self.set_native_focus(None);
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
@@ -763,14 +928,14 @@ impl eframe::App for AiApp {
                 self.cancel_generation();
             }
             self.show_window(ctx, false);
+            self.reject_native_commits(CommitStatus::NotFocused);
+            self.set_native_focus(None);
             return;
         }
         if running && ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl) {
             self.cancel_generation();
         }
-        let command_mode = !(self.status == Status::Running
-            || self.status == Status::Done
-            || self.status == Status::Error && !self.result.is_empty());
+        let command_mode = self.is_command_mode();
         if command_mode {
             // egui-winit consumes Ctrl+V before apps see a Key::V event. For
             // clipboard text it synthesizes Event::Paste (handled natively by
@@ -864,11 +1029,18 @@ impl eframe::App for AiApp {
                     ui.label(RichText::new(&self.status_text).color(color).size(12.5));
                 }
             });
+        if self.visible && self.is_command_mode() {
+            self.poll_native_commits(ctx);
+        } else {
+            self.reject_native_commits(CommitStatus::NotFocused);
+            self.set_native_focus(None);
+        }
     }
 }
 
 impl AiApp {
     fn command_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut native_focus = None;
         let capture_line = self
             .last_capture
             .as_ref()
@@ -961,10 +1133,15 @@ impl AiApp {
                     .size(11.0),
                 );
             }
-            ui.add(egui::TextEdit::multiline(&mut self.context_text).desired_rows(if self.attachments.is_empty() { 5 } else { 3 }).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("原文、邮件、对话或笔记…（可粘贴）"));
+            let context_response = ui.add(egui::TextEdit::multiline(&mut self.context_text).id(AiTextField::Context.id()).desired_rows(if self.attachments.is_empty() { 5 } else { 3 }).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("原文、邮件、对话或笔记…（可粘贴）"));
             ui.add_space(8.0);
             ui.label(RichText::new("AI 指令（可选）：可以直接输入自然语言，也可以点下面的明确动作").color(INK).strong().size(14.0));
-            let response = ui.add(egui::TextEdit::multiline(&mut self.instruction).desired_rows(2).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("例如：把这段改成给客户的正式英文邮件，保留日期；或者直接输入你要翻译、解释的内容…"));
+            let response = ui.add(egui::TextEdit::multiline(&mut self.instruction).id(AiTextField::Instruction.id()).desired_rows(2).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("例如：把这段改成给客户的正式英文邮件，保留日期；或者直接输入你要翻译、解释的内容…"));
+            if response.has_focus() {
+                native_focus = Some(AiTextField::Instruction);
+            } else if context_response.has_focus() {
+                native_focus = Some(AiTextField::Context);
+            }
             if self.focus_input {
                 response.request_focus();
                 self.focus_input = false;
@@ -987,9 +1164,11 @@ impl AiApp {
             }
             ui.label(RichText::new(format!("翻译快捷键 {} 会直接进入中英翻译。润色、翻译、整理等改写动作默认替换原文；生成回复只插入草稿；解释默认作为信息卡。", self.settings.ai.translate_hotkey)).color(MUTED).size(11.0));
         });
+        self.set_native_focus(native_focus);
     }
 
     fn result_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, running: bool) {
+        self.set_native_focus(None);
         let action = self.action.unwrap_or(Action::Custom);
         let informational = action.is_informational();
         let has_selection = !self.context_text.trim().is_empty();
@@ -1288,5 +1467,47 @@ mod tests {
             parts[1]["image_url"]["url"],
             "data:image/png;base64,iVBORw=="
         );
+    }
+
+    #[test]
+    fn native_edit_inserts_at_unicode_character_caret() {
+        use egui::text::{CCursor, CCursorRange};
+        let mut text = "你好世界".to_string();
+        let caret = edit_text_in_place(
+            &mut text,
+            CCursorRange::one(CCursor::new(2)),
+            "，",
+            CommitIntent::Insert,
+        )
+        .unwrap();
+        assert_eq!(text, "你好，世界");
+        assert_eq!(caret, 3);
+    }
+
+    #[test]
+    fn native_edit_replaces_selection_in_either_direction() {
+        use egui::text::{CCursor, CCursorRange};
+        let mut text = "hello 世界".to_string();
+        let range = CCursorRange::two(CCursor::new(8), CCursor::new(6));
+        let caret =
+            edit_text_in_place(&mut text, range, "Imee", CommitIntent::ReplaceSelection).unwrap();
+        assert_eq!(text, "hello Imee");
+        assert_eq!(caret, 10);
+    }
+
+    #[test]
+    fn native_replace_without_selection_is_rejected_without_mutating_text() {
+        use egui::text::{CCursor, CCursorRange};
+        let mut text = "原文".to_string();
+        assert_eq!(
+            edit_text_in_place(
+                &mut text,
+                CCursorRange::one(CCursor::new(1)),
+                "新",
+                CommitIntent::ReplaceSelection
+            ),
+            Err(CommitStatus::UnsupportedIntent)
+        );
+        assert_eq!(text, "原文");
     }
 }

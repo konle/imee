@@ -3021,7 +3021,7 @@ impl App {
                     .strong(),
             );
             ui.label(RichText::new(format!("一个 AI 主入口 + 可选明确动作键：\n• {} 打开统一面板，可直接打字、粘贴、语音或选择动作。\n• {} 明确进入中英翻译：选中中文默认译为英文，选中英文默认译为中文；未选中时在面板输入原文。\n• 润色、精简、更正式、生成回复、解释／问答、整理结构、续写均在面板内一键选择，无需写提示词。\n• 改写类动作预览后替换原文；生成回复只插入草稿、绝不自动发送；解释默认作为信息卡复制，不改原文。", self.settings.ai.hotkey, self.settings.ai.translate_hotkey)).color(INK).size(12.0));
-            ui.label(RichText::new("AI 输出统一经稳定提交接口：新版 TSF 原生确认提交；旧输入桥或未加载新接收器的窗口走明确标注的兼容键入。模型适配器不能直接操作 TSF 或剪贴板提交。").color(MUTED).size(11.0));
+            ui.label(RichText::new("AI 与语音输出统一经目标寻址的稳定提交协议：原生 TSF 文档或 Imee 应用内输入框确认写入后才报告成功；没有原生接收器的目标只尝试明确标注的兼容键入，不声称已确认写入。模型适配器不能直接操作 TSF、窗口或剪贴板提交。").color(MUTED).size(11.0));
             if let Some((msg, ok)) = &self.ai_status {
                 ui.add_space(6.0);
                 Self::banner(ui, msg, *ok, false);

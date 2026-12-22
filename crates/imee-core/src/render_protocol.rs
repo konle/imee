@@ -96,10 +96,6 @@ pub enum HostEvent {
     HostUnavailable {
         reason: String,
     },
-    /// Injected into the shim's event receiver by the local dictation worker.
-    VoiceText {
-        text: String,
-    },
     VoiceError {
         message: String,
     },

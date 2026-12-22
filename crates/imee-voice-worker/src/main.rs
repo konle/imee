@@ -7,6 +7,7 @@
 mod service;
 
 use imee_core::config::{AppPaths, VoiceSettings};
+use imee_core::text_commit::{CommitIntent, TargetLease, commit_text_with_lease};
 use imee_core::voice_local::{
     VoiceWorkerReply, inspect_model, install_sensevoice_model, install_streaming_model,
 };
@@ -54,6 +55,9 @@ impl Cli {
         self.value("home")
             .map(AppPaths::new)
             .unwrap_or_else(AppPaths::discover)
+    }
+    fn has(&self, key: &str) -> bool {
+        self.flags.iter().any(|(k, _)| k == key)
     }
 }
 
@@ -416,6 +420,11 @@ fn choose_input_device(host: &cpal::Host, requested: Option<&str>) -> Result<cpa
 fn run_listen(cli: &Cli) -> Result<VoiceWorkerReply, String> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let paths = cli.paths();
+    let lease = if cli.has("commit") {
+        Some(TargetLease::capture().ok_or_else(|| "没有可接收语音文字的前台输入目标".to_string())?)
+    } else {
+        None
+    };
     let total = Instant::now();
     let (engine, load_ms) = Engine::load(&paths)?;
     let host = cpal::default_host();
@@ -492,7 +501,7 @@ fn run_listen(cli: &Cli) -> Result<VoiceWorkerReply, String> {
     }
     let audio_ms = samples.len() as f64 / 16.0;
     let (text, inference_ms) = engine.decode(16000, &samples)?;
-    Ok(VoiceWorkerReply {
+    let mut reply = VoiceWorkerReply {
         ok: true,
         text,
         backend: Some(backend_name(engine.engine_name)),
@@ -509,7 +518,13 @@ fn run_listen(cli: &Cli) -> Result<VoiceWorkerReply, String> {
         speech_detected: Some(true),
         device: Some(device_name),
         ..Default::default()
-    })
+    };
+    if let Some(lease) = lease {
+        let outcome = commit_text_with_lease(&reply.text, CommitIntent::Insert, lease);
+        reply.committed = Some(outcome.success());
+        reply.commit_status = Some(outcome.label().to_string());
+    }
+    Ok(reply)
 }
 
 fn main() {

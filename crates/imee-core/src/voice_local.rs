@@ -478,6 +478,12 @@ pub struct VoiceWorkerReply {
     pub speech_detected: Option<bool>,
     #[serde(default)]
     pub device: Option<String>,
+    /// Set by `listen --commit`: whether the external router received a
+    /// document-owner acknowledgement for the recognized final text.
+    #[serde(default)]
+    pub committed: Option<bool>,
+    #[serde(default)]
+    pub commit_status: Option<String>,
 }
 
 pub fn parse_worker_reply(stdout: &str) -> std::result::Result<VoiceWorkerReply, String> {

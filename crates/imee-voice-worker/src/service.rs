@@ -4,7 +4,8 @@
 
 use super::{Engine, build_capture, choose_input_device, resample_linear};
 use imee_core::config::AppPaths;
-use imee_core::voice_service::{MOD_NOREPEAT, commit_final_text, parse_hotkey, service_mutex_name};
+use imee_core::text_commit::{CommitIntent, TargetLease, commit_text_with_lease};
+use imee_core::voice_service::{MOD_NOREPEAT, parse_hotkey, service_mutex_name};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -411,6 +412,10 @@ fn listening_session(
     cancel_rx: &mpsc::Receiver<Command>,
 ) -> bool {
     use cpal::traits::{DeviceTrait, StreamTrait};
+    let Some(target_lease) = TargetLease::capture() else {
+        set_error(ui, "没有可接收语音文字的前台输入目标。".into());
+        return false;
+    };
     let host = cpal::default_host();
     let device = match choose_input_device(&host, engine.voice.input_device.as_deref()) {
         Ok(d) => d,
@@ -616,9 +621,14 @@ fn listening_session(
             }
         }
     };
-    let delivery = commit_final_text(&text);
+    let delivery = commit_text_with_lease(&text, CommitIntent::Insert, target_lease);
+    let delivered = delivery.success();
     if let Ok(mut u) = ui.lock() {
-        u.mode = Mode::ShowingFinal;
+        u.mode = if delivered {
+            Mode::ShowingFinal
+        } else {
+            Mode::Error
+        };
         u.partial = text.clone();
         u.message = format!(
             "{} · {}",

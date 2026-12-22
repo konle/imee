@@ -19,6 +19,8 @@ pub mod fonts;
 pub mod github_auth;
 pub mod instance;
 pub mod ipc;
+#[cfg(windows)]
+pub mod native_sink;
 pub mod options;
 pub mod protocol;
 #[cfg(windows)]
@@ -26,7 +28,9 @@ pub mod render_protocol;
 pub mod rime;
 pub mod runtime;
 mod secrets;
+pub mod text_commit;
 pub mod tsf_install;
+pub mod tsf_port;
 pub mod upstream;
 pub mod voice;
 pub mod voice_local;
