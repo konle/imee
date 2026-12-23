@@ -1,5 +1,5 @@
 //! Dedicated message-pumping thread for global AI hotkeys. It owns no model
-//! or UI; it only emits semantic Open/Translate requests to the egui host.
+//! or UI; it only emits semantic Open/Translate requests to the Rune host.
 
 use imee_core::config::{AiSettings, AppPaths};
 use imee_core::voice_service::{MOD_NOREPEAT, parse_hotkey};
@@ -37,6 +37,7 @@ struct State {
 }
 
 static SENDER: OnceLock<mpsc::Sender<Hotkey>> = OnceLock::new();
+static WAKE: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 #[derive(Default)]
@@ -84,6 +85,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 };
                 if let Some(tx) = SENDER.get() {
                     let _ = tx.send(event);
+                    if let Some(wake) = WAKE.get() {
+                        wake();
+                    }
                 }
                 LRESULT(0)
             }
@@ -136,9 +140,11 @@ pub fn spawn(
     settings: AiSettings,
     tx: mpsc::Sender<Hotkey>,
     health: Arc<HotkeyHealth>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let _ = SENDER.set(tx);
     let _ = HEALTH.set(Arc::clone(&health));
+    let _ = WAKE.set(wake);
     let _ = std::thread::Builder::new()
         .name("imee-ai-hotkeys".into())
         .spawn(move || unsafe {

@@ -7,7 +7,6 @@ mod hotkeys;
 mod image_input;
 mod provider;
 
-use eframe::egui::{self, Color32, FontId, Margin, RichText};
 use hotkeys::Hotkey;
 use imee_core::ai_health::{AI_HEALTH_SCHEMA, AiHostHealth, now_unix_ms};
 use imee_core::config::{AppPaths, Settings};
@@ -15,72 +14,165 @@ use imee_core::native_sink::NativeTextSinkHost;
 use imee_core::text_commit::{CommitIntent, CommitOutcome, CommitStatus, commit_text};
 use imee_core::voice_service::collapse_selection_to_end;
 use provider::{ChatMessage, ContentPart, ImageUrl, MessageContent, ProviderEvent, png_data_url};
+use rune::{
+    App, AppHandle, AppSpec, CloseResponse, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec,
+    TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_V,
-};
 
-const BG: Color32 = Color32::from_rgb(20, 24, 34);
-const CARD: Color32 = Color32::from_rgb(31, 37, 51);
-const INK: Color32 = Color32::from_rgb(242, 240, 235);
-const MUTED: Color32 = Color32::from_rgb(166, 174, 190);
-const ACCENT: Color32 = Color32::from_rgb(244, 176, 103);
-const SOFT: Color32 = Color32::from_rgb(55, 46, 40);
-const DANGER: Color32 = Color32::from_rgb(255, 138, 138);
-const OK: Color32 = Color32::from_rgb(128, 224, 180);
 const MAX_ATTACHMENT_BYTES: usize = 48 * 1024 * 1024;
 /// The supervisor declares an unresponsive host after three seconds without
-/// a heartbeat. egui is event-driven and may legitimately have no paint work
-/// while a visible result card is idle, so the UI thread schedules its own
-/// low-frequency wake-up. Only an actually executing UI update writes health.
+/// a heartbeat. Rune windows are event-driven and rest at zero frames, so the
+/// UI thread arms a low-frequency wakeup in its poll hook. Only an actually
+/// executing poll stamps health.
 const HEARTBEAT_WAKE_INTERVAL: Duration = Duration::from_millis(500);
 const HEARTBEAT_WRITE_INTERVAL: Duration = Duration::from_millis(250);
+const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
-fn key_is_down(key: VIRTUAL_KEY) -> bool {
-    (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000) != 0
+fn color(hex: &str) -> Color {
+    rune::hex(hex).expect("static UI color must be valid hex")
+}
+fn bg() -> Color {
+    color("#141822")
+}
+fn card() -> Color {
+    color("#1f2533")
+}
+fn input_bg() -> Color {
+    color("#0e1119")
+}
+fn ink() -> Color {
+    color("#f2f0eb")
+}
+fn muted() -> Color {
+    color("#a6aebe")
+}
+fn accent() -> Color {
+    color("#f4b067")
+}
+fn soft() -> Color {
+    color("#372e28")
+}
+fn danger() -> Color {
+    color("#ff8a8a")
+}
+fn ok() -> Color {
+    color("#80e4b4")
+}
+fn action_bg() -> Color {
+    color("#2d3546")
+}
+fn action_hover() -> Color {
+    color("#2f3749")
 }
 
-/// Apply one native commit to an egui text model using egui's character-index
-/// cursor (not UTF-8 byte offsets). Returns the new caret character position.
+#[derive(Default)]
+struct OwnWindowSearch {
+    pid: u32,
+    hwnd: isize,
+}
+
+unsafe extern "system" fn find_own_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    unsafe {
+        let search = &mut *(lparam.0 as *mut OwnWindowSearch);
+        let mut pid = 0u32;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == search.pid {
+            let mut title = [0u16; 32];
+            let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut title);
+            if String::from_utf16_lossy(&title[..len.max(0) as usize]) == "Imee AI" {
+                search.hwnd = hwnd.0 as isize;
+                return windows::Win32::Foundation::BOOL(0);
+            }
+        }
+        windows::Win32::Foundation::BOOL(1)
+    }
+}
+
+/// Rune's own `focus()` only asks Win32 for foreground activation and skips
+/// iconic windows. This host is normally summoned from a tray icon or global
+/// hotkey, so it explicitly restores and activates the same native window.
+fn own_main_window() -> Option<isize> {
+    let mut search = OwnWindowSearch {
+        pid: std::process::id(),
+        hwnd: 0,
+    };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(find_own_window),
+            windows::Win32::Foundation::LPARAM((&mut search as *mut OwnWindowSearch) as isize),
+        );
+    }
+    (search.hwnd != 0).then_some(search.hwnd)
+}
+
+fn present_own_window() {
+    let Some(raw) = own_main_window() else {
+        return;
+    };
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        let iconic = IsIconic(hwnd).as_bool();
+        let _ = ShowWindow(hwnd, if iconic { SW_RESTORE } else { SW_SHOW });
+        let foreground = GetForegroundWindow();
+        if foreground == hwnd {
+            return;
+        }
+        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        let this_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && foreground_thread != this_thread
+            && AttachThreadInput(foreground_thread, this_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(foreground_thread, this_thread, false);
+        }
+    }
+}
+
+/// Apply one native commit to Rune's `TextEdit` byte caret model. Returns the
+/// new caret byte offset. `ReplaceSelection` without a non-empty selection is
+/// rejected without touching the document.
 fn edit_text_in_place(
-    target: &mut String,
-    range: egui::text::CCursorRange,
+    target: &mut TextEdit,
     text: &str,
     intent: CommitIntent,
 ) -> Result<usize, CommitStatus> {
-    let [a, b] = range.sorted_cursors();
-    let chars = target.chars().count();
-    let a = usize::from(a.index);
-    let b = usize::from(b.index);
-    let start = a.min(b).min(chars);
-    let end = a.max(b).min(chars);
-    if intent == CommitIntent::ReplaceSelection && start == end {
-        return Err(CommitStatus::UnsupportedIntent);
-    }
-    let byte_at = |char_index: usize| {
-        target
-            .char_indices()
-            .nth(char_index)
-            .map(|(index, _)| index)
-            .or((char_index == chars).then_some(target.len()))
-    };
-    let byte_start = byte_at(start).ok_or(CommitStatus::Rejected)?;
-    let byte_end = byte_at(end).ok_or(CommitStatus::Rejected)?;
-    if byte_start > byte_end
-        || !target.is_char_boundary(byte_start)
-        || !target.is_char_boundary(byte_end)
+    let start = target.anchor.min(target.focus);
+    let end = target.anchor.max(target.focus);
+    if start > target.text.len()
+        || end > target.text.len()
+        || !target.text.is_char_boundary(start)
+        || !target.text.is_char_boundary(end)
     {
         return Err(CommitStatus::Rejected);
     }
-    target.replace_range(byte_start..byte_end, text);
-    Ok(start + text.chars().count())
+    if intent == CommitIntent::ReplaceSelection && start == end {
+        return Err(CommitStatus::UnsupportedIntent);
+    }
+    target.set_selection(start, end);
+    target.insert(text);
+    Ok(target.focus)
 }
 
 struct ImageAttachment {
-    texture: egui::TextureHandle,
+    id: u64,
+    pixels: Pixels,
     width: u32,
     height: u32,
     png: Arc<Vec<u8>>,
@@ -117,6 +209,21 @@ impl Action {
             Self::Custom => "自定义指令",
         }
     }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Polish => "action-polish",
+            Self::Concise => "action-concise",
+            Self::Formal => "action-formal",
+            Self::TranslateEn => "action-en",
+            Self::TranslateZh => "action-zh",
+            Self::TranslateAuto => "action-auto",
+            Self::Reply => "action-reply",
+            Self::Explain => "action-explain",
+            Self::Structure => "action-structure",
+            Self::Continue => "action-continue",
+            Self::Custom => "action-custom",
+        }
+    }
     fn is_informational(self) -> bool {
         self == Self::Explain
     }
@@ -138,13 +245,12 @@ enum AiTextField {
 }
 
 impl AiTextField {
-    fn id(self) -> egui::Id {
+    fn key(self) -> &'static str {
         match self {
-            Self::Context => egui::Id::unique("imee-ai-context-input"),
-            Self::Instruction => egui::Id::unique("imee-ai-instruction-input"),
+            Self::Context => "ai-context",
+            Self::Instruction => "ai-instruction",
         }
     }
-
     fn label(self) -> &'static str {
         match self {
             Self::Context => "原文／上下文",
@@ -153,7 +259,9 @@ impl AiTextField {
     }
 }
 
-struct AiApp {
+struct AiState {
+    handle: AppHandle<AiState>,
+    native_ready: bool,
     paths: AppPaths,
     settings: Settings,
     hotkeys: Receiver<Hotkey>,
@@ -164,15 +272,14 @@ struct AiApp {
     visible: bool,
     target: isize,
     last_external_target: isize,
-    context_text: String,
+    context: TextEdit,
+    instruction: TextEdit,
     last_capture: Option<context::CaptureOutcome>,
     attachments: Vec<ImageAttachment>,
     next_attachment_id: u64,
-    image_paste_key_down: bool,
     reasoning_chars: usize,
     native_sink: Option<NativeTextSinkHost>,
     native_focus: Option<AiTextField>,
-    instruction: String,
     action: Option<Action>,
     result: String,
     status: Status,
@@ -182,25 +289,19 @@ struct AiApp {
     generation: u64,
     focus_input: bool,
     last_settings_check: Instant,
-    /// eframe reveals its window after painting the first frame. A host that
-    /// was pre-warmed without `--show` hides it again on that first logic pass.
-    hide_after_first_frame: bool,
 }
 
-impl AiApp {
+impl AiState {
     fn new(
-        cc: &eframe::CreationContext<'_>,
+        handle: AppHandle<Self>,
         paths: AppPaths,
         settings: Settings,
         rx: Receiver<Hotkey>,
         hotkey_health: Arc<hotkeys::HotkeyHealth>,
         show_now: bool,
     ) -> Self {
-        install_fonts(&cc.egui_ctx);
-        let wake_ctx = cc.egui_ctx.clone();
-        let native_sink = match NativeTextSinkHost::spawn(Box::new(move || {
-            wake_ctx.request_repaint();
-        })) {
+        let wake_handle = handle.clone();
+        let native_sink = match NativeTextSinkHost::spawn(Box::new(move || wake_handle.wake())) {
             Ok(sink) => Some(sink),
             Err(error) => {
                 diagnostics::info(&format!("native text sink unavailable: {error}"));
@@ -208,6 +309,8 @@ impl AiApp {
             }
         };
         Self {
+            handle,
+            native_ready: false,
             paths,
             settings,
             hotkeys: rx,
@@ -218,15 +321,14 @@ impl AiApp {
             visible: show_now,
             target: 0,
             last_external_target: 0,
-            context_text: String::new(),
+            context: TextEdit::new(""),
+            instruction: TextEdit::new(""),
             last_capture: None,
             attachments: Vec::new(),
             next_attachment_id: 0,
-            image_paste_key_down: false,
             reasoning_chars: 0,
             native_sink,
             native_focus: None,
-            instruction: String::new(),
             action: None,
             result: String::new(),
             status: Status::Idle,
@@ -236,25 +338,18 @@ impl AiApp {
             generation: 0,
             focus_input: true,
             last_settings_check: Instant::now(),
-            hide_after_first_frame: !show_now,
         }
     }
 
-    fn show_window(&mut self, ctx: &egui::Context, show: bool) {
+    fn show_window(&mut self, show: bool) {
         self.visible = show;
-        self.image_paste_key_down = false;
         if show {
-            if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
+            self.handle.show();
+            self.handle.focus();
+            present_own_window();
+            self.handle.wake();
         } else {
-            // Hide the ordinary taskbar window. eframe keeps invoking `logic`
-            // while hidden, so hotkeys, health and streaming keep working
-            // without parking the window off-screen or forcing it topmost.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.handle.hide();
             if self.last_external_target != 0 {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
@@ -280,7 +375,7 @@ impl AiApp {
         }
     }
 
-    fn poll_native_commits(&mut self, ctx: &egui::Context) {
+    fn poll_native_commits(&mut self) {
         loop {
             let Some(request) = self.native_sink.as_ref().and_then(|sink| sink.try_recv()) else {
                 break;
@@ -294,7 +389,7 @@ impl AiApp {
             {
                 CommitStatus::TargetChanged
             } else if let Some(field) = self.native_focus {
-                self.apply_native_edit(ctx, field, &request.text, request.intent)
+                self.apply_native_edit(field, &request.text, request.intent)
             } else {
                 CommitStatus::NotFocused
             };
@@ -311,35 +406,21 @@ impl AiApp {
 
     fn apply_native_edit(
         &mut self,
-        ctx: &egui::Context,
         field: AiTextField,
         text: &str,
         intent: CommitIntent,
     ) -> CommitStatus {
-        let id = field.id();
-        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
-            return CommitStatus::NotFocused;
-        };
-        let Some(range) = state.cursor.char_range() else {
-            return CommitStatus::NotFocused;
-        };
         let target = match field {
-            AiTextField::Context => &mut self.context_text,
+            AiTextField::Context => &mut self.context,
             AiTextField::Instruction => &mut self.instruction,
         };
-        let caret = match edit_text_in_place(target, range, text, intent) {
+        let caret = match edit_text_in_place(target, text, intent) {
             Ok(caret) => caret,
             Err(status) => return status,
         };
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(
-                egui::text::CCursor::new(caret),
-            )));
-        state.store(ctx, id);
+        let _ = caret;
         self.status = Status::Notice;
         self.status_text = format!("已写入「{}」输入框（应用原生）。", field.label());
-        ctx.request_repaint();
         CommitStatus::Applied
     }
 
@@ -393,7 +474,7 @@ impl AiApp {
         pid == std::process::id()
     }
 
-    fn recapture_selection(&mut self, ctx: &egui::Context) {
+    fn recapture_selection(&mut self) {
         let target = if self.last_external_target != 0 {
             self.last_external_target
         } else {
@@ -412,12 +493,12 @@ impl AiApp {
         }
         std::thread::sleep(Duration::from_millis(110));
         let outcome = context::capture(target, self.settings.ai.capture_clipboard_fallback);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.handle.focus();
         let message = outcome.status_line();
         if let Some(captured) = &outcome.result {
             self.target = target;
             self.last_external_target = target;
-            self.context_text = captured.text.clone();
+            self.context = TextEdit::new(captured.text.clone());
             self.action = None;
             self.result.clear();
             self.status = Status::Idle;
@@ -440,28 +521,28 @@ impl AiApp {
         self.status_text = "已停止生成。".into();
     }
 
-    fn handle_hotkey(&mut self, ctx: &egui::Context, event: Hotkey) {
+    fn handle_hotkey(&mut self, event: Hotkey) {
         let (kind, target) = match event {
             Hotkey::Open { target } => ("open", target),
             Hotkey::Translate { target } => ("translate", target),
         };
         if self.visible && kind == "open" {
-            let (focused, minimized) = ctx.input(|i| {
-                let viewport = i.viewport();
-                (
-                    viewport.focused.unwrap_or(false),
-                    viewport.minimized.unwrap_or(false),
-                )
-            });
-            if focused && !minimized {
+            let minimized = own_main_window()
+                .map(|raw| unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsIconic(
+                        windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void),
+                    )
+                    .as_bool()
+                })
+                .unwrap_or(false);
+            if !minimized && Self::own_window(target) {
                 self.cancel_generation();
-                self.show_window(ctx, false);
+                self.show_window(false);
                 return;
             }
-            // An ordinary window can be minimized or covered by another app.
-            // The hotkey then behaves like taskbar activation: raise the
-            // existing window without discarding its draft or recapturing.
-            self.show_window(ctx, true);
+            // A normal window may be minimized or behind another app. The
+            // hotkey then behaves like taskbar activation and keeps the draft.
+            self.show_window(true);
             return;
         }
         self.settings = self.paths.load_settings().unwrap_or_default();
@@ -483,13 +564,15 @@ impl AiApp {
         };
         let capture = context::capture(self.target, self.settings.ai.capture_clipboard_fallback);
         let capture_message = capture.status_line();
-        self.context_text = capture
-            .result
-            .as_ref()
-            .map(|found| found.text.clone())
-            .unwrap_or_default();
+        self.context = TextEdit::new(
+            capture
+                .result
+                .as_ref()
+                .map(|found| found.text.clone())
+                .unwrap_or_default(),
+        );
         self.last_capture = Some(capture);
-        self.instruction.clear();
+        self.instruction = TextEdit::new("");
         self.result.clear();
         self.action = None;
         self.status = Status::Idle;
@@ -504,13 +587,17 @@ impl AiApp {
             capture_message.clone()
         };
         self.focus_input = true;
-        self.show_window(ctx, true);
+        self.native_focus = None;
+        if let Some(sink) = &self.native_sink {
+            sink.set_focus(None);
+        }
+        self.show_window(true);
         if kind == "translate" {
-            let source = self.context_text.trim().to_string();
+            let source = self.context.text.trim().to_string();
             if !source.is_empty() {
                 let action = translation_for(&source);
                 self.action = Some(action);
-                self.start_generation(ctx, action);
+                self.start_generation(action);
             } else {
                 self.action = Some(Action::TranslateAuto);
                 self.status = Status::Notice;
@@ -522,7 +609,7 @@ impl AiApp {
         }
     }
 
-    fn attach_clipboard_image(&mut self, ctx: &egui::Context) -> Result<(), String> {
+    fn attach_clipboard_image(&mut self) -> Result<(), String> {
         if self.attachments.len() >= image_input::MAX_ATTACHMENTS {
             return Err(format!(
                 "每次最多附加 {} 张图片；请先移除一张再粘贴。",
@@ -542,17 +629,10 @@ impl AiApp {
         }
         self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
         let id = self.next_attachment_id;
-        let preview = egui::ColorImage::from_rgba_unmultiplied(
-            [image.width as usize, image.height as usize],
-            &image.rgba,
-        );
-        let texture = ctx.load_texture(
-            format!("imee-ai-attachment-{id}"),
-            preview,
-            egui::TextureOptions::LINEAR,
-        );
+        let pixels = Pixels::from_rgba(image.width, image.height, image.rgba);
         self.attachments.push(ImageAttachment {
-            texture,
+            id,
+            pixels,
             width: image.width,
             height: image.height,
             png: Arc::new(image.png),
@@ -576,10 +656,10 @@ impl AiApp {
         Ok(())
     }
 
-    fn start_generation(&mut self, ctx: &egui::Context, action: Action) {
+    fn start_generation(&mut self, action: Action) {
         self.cancel_generation();
-        let mut context_text = self.context_text.trim().to_string();
-        let mut instruction = self.instruction.trim().to_string();
+        let mut context_text = self.context.text.trim().to_string();
+        let mut instruction = self.instruction.text.trim().to_string();
         // Typed-first convenience: if the user wrote a free-form request in
         // the main text box and left the optional instruction empty, execute
         // it as the custom instruction instead of asking them to paste twice.
@@ -630,6 +710,7 @@ impl AiApp {
         self.reasoning_chars = 0;
         self.status = Status::Running;
         self.status_text = format!("{} 正在生成…", self.provider_badge());
+        self.set_native_focus(None);
         let messages = build_messages(action, &context_text, &instruction, &self.attachments);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -639,12 +720,10 @@ impl AiApp {
         self.events = Some(rx);
         self.cancel = Some(cancel);
         self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        let ctx = ctx.clone();
+        let wake_handle = self.handle.clone();
         std::thread::spawn(move || {
-            let _ = generation;
             provider::stream_chat(&paths, &settings, &messages, &tx, &cancel_thread);
-            ctx.request_repaint();
+            wake_handle.wake();
         });
     }
 
@@ -657,12 +736,20 @@ impl AiApp {
         }
     }
 
-    fn poll_generation(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.events else { return };
+    /// Drain provider events without blocking the UI or painting. Returns
+    /// whether any visible state changed.
+    fn poll_generation(&mut self) -> bool {
+        let Some(rx) = &self.events else {
+            return false;
+        };
+        let mut changed = false;
         let mut remove = false;
         loop {
             match rx.try_recv() {
-                Ok(ProviderEvent::Delta(delta)) => self.result.push_str(&delta),
+                Ok(ProviderEvent::Delta(delta)) => {
+                    self.result.push_str(&delta);
+                    changed = true;
+                }
                 Ok(ProviderEvent::ReasoningDelta(delta)) => {
                     self.reasoning_chars =
                         self.reasoning_chars.saturating_add(delta.chars().count());
@@ -671,6 +758,7 @@ impl AiApp {
                             "模型正在思考…已接收约 {} 字思考过程，尚未输出正式回答。",
                             self.reasoning_chars
                         );
+                        changed = true;
                     }
                 }
                 Ok(ProviderEvent::Done) => {
@@ -688,12 +776,14 @@ impl AiApp {
                         self.status = Status::Done;
                         self.status_text = "生成完成 · 请预览并确认后应用".into();
                     }
+                    changed = true;
                     remove = true;
                     break;
                 }
                 Ok(ProviderEvent::Error(e)) => {
                     self.status = Status::Error;
                     self.status_text = e;
+                    changed = true;
                     remove = true;
                     break;
                 }
@@ -702,6 +792,7 @@ impl AiApp {
                     if self.status == Status::Running {
                         self.status = Status::Error;
                         self.status_text = "AI 后台线程意外结束。".into();
+                        changed = true;
                     }
                     remove = true;
                     break;
@@ -711,12 +802,11 @@ impl AiApp {
         if remove {
             self.events = None;
             self.cancel = None;
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(40));
         }
+        changed
     }
 
-    fn apply_result(&mut self, ctx: &egui::Context, replace: bool) {
+    fn apply_result(&mut self, replace: bool) {
         let text = self.result.trim().to_string();
         if text.is_empty() {
             self.status = Status::Error;
@@ -736,11 +826,11 @@ impl AiApp {
         std::thread::sleep(Duration::from_millis(110));
         if replace {
             match context::capture(self.target, false).result {
-                Some(now) if now.text.trim() == self.context_text.trim() => {}
+                Some(now) if now.text.trim() == self.context.text.trim() => {}
                 _ => {
                     self.status = Status::Error;
                     self.status_text = "目标选区已经改变或无法验证；为避免覆盖错误内容，未应用。可重试或复制结果。".into();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.handle.focus();
                     return;
                 }
             }
@@ -767,13 +857,151 @@ impl AiApp {
                 }
                 _ => unreachable!(),
             };
-            self.show_window(ctx, false);
+            self.show_window(false);
         } else {
             self.status = Status::Error;
             self.status_text = format!("{}。结果仍保留，可复制或重试。", outcome.label());
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.handle.focus();
         }
     }
+}
+
+/// The application poll hook is the single UI-thread turn that advances
+/// background work, responds to hotkeys and stamps liveness. It runs while the
+/// window is hidden or minimized too, because Rune keeps polling the app.
+fn poll_app(s: &mut AiState, _now: f64, tx: &mut Tx) -> bool {
+    let mut dirty = false;
+    s.write_health();
+    if s.native_ready && !s.visible {
+        let foreground =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+        // The settings app reveals an already-running host with ShowWindow.
+        // Adopt that activation instead of leaving our logical state hidden.
+        if AiState::own_window(foreground) {
+            s.visible = true;
+            dirty = true;
+        }
+    }
+    while let Ok(event) = s.hotkeys.try_recv() {
+        s.handle_hotkey(event);
+        dirty = true;
+    }
+    if s.poll_generation() {
+        dirty = true;
+    }
+    if s.last_settings_check.elapsed() > Duration::from_millis(650) {
+        s.last_settings_check = Instant::now();
+        if let Ok(fresh) = s.paths.load_settings() {
+            s.settings = fresh;
+        }
+    }
+    if s.visible && s.is_command_mode() {
+        s.poll_native_commits();
+    } else {
+        s.reject_native_commits(CommitStatus::NotFocused);
+        s.set_native_focus(None);
+    }
+    if s.focus_input && s.visible {
+        tx.focus_when_shown(AiTextField::Instruction.key(), false);
+        s.focus_input = false;
+    }
+    tx.wake_after(if s.status == Status::Running {
+        STREAM_POLL_INTERVAL
+    } else {
+        HEARTBEAT_WAKE_INTERVAL
+    });
+    dirty
+}
+
+fn on_close_request(s: &mut AiState, _tx: &mut Tx) -> CloseResponse {
+    // The title-bar X dismisses the assistant to the tray, exactly like Esc.
+    // Keep the resident process and its Rune window alive so the hotkey can
+    // bring the same window and draft back.
+    if s.status == Status::Running {
+        s.cancel_generation();
+    }
+    s.show_window(false);
+    s.set_native_focus(None);
+    CloseResponse::Defer
+}
+
+fn on_field_focus(s: &mut AiState, field: AiTextField, focused: bool) {
+    if focused {
+        s.set_native_focus(Some(field));
+    } else if s.native_focus == Some(field) {
+        s.set_native_focus(None);
+    }
+}
+
+fn on_context_focus(s: &mut AiState, focused: bool, _tx: &mut Tx) {
+    on_field_focus(s, AiTextField::Context, focused);
+}
+
+fn on_instruction_focus(s: &mut AiState, focused: bool, _tx: &mut Tx) {
+    on_field_focus(s, AiTextField::Instruction, focused);
+}
+
+fn on_key_capture(s: &mut AiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.visible {
+        return false;
+    }
+    let running = s.status == Status::Running;
+    if ev.key == Key::Escape {
+        if running {
+            s.cancel_generation();
+        }
+        s.show_window(false);
+        s.reject_native_commits(CommitStatus::NotFocused);
+        s.set_native_focus(None);
+        return true;
+    }
+    if ev.key == Key::Enter && ev.mods.ctrl {
+        if running {
+            s.cancel_generation();
+            return true;
+        }
+        if s.is_command_mode() {
+            let pending = s.action.unwrap_or(Action::Custom);
+            s.start_generation(pending);
+            return true;
+        }
+    }
+    if s.status == Status::Done
+        && !running
+        && ev.key == Key::Enter
+        && !ev.mods.ctrl
+        && !ev.mods.shift
+        && !ev.mods.alt
+    {
+        let action = s.action.unwrap_or(Action::Custom);
+        if action.is_informational() {
+            tx.copy(s.result.clone());
+            s.status_text = "已复制到剪贴板，原文未被修改。".into();
+        } else {
+            let replace = !s.context.text.trim().is_empty() && !matches!(action, Action::Reply);
+            s.apply_result(replace);
+        }
+        return true;
+    }
+    if s.is_command_mode() && ev.is_command('v') {
+        let force_image = ev.mods.shift;
+        let has_text = clipboard::has_nonempty_text();
+        diagnostics::info(&format!(
+            "paste shortcut: force_image={force_image} clipboard_has_text={has_text}"
+        ));
+        if !force_image && has_text {
+            // Leave ordinary text paste to Rune's focused TextEdit.
+            return false;
+        }
+        if let Err(error) = s.attach_clipboard_image()
+            && force_image
+        {
+            s.status = Status::Notice;
+            s.status_text = error;
+        }
+        return true;
+    }
+    false
 }
 
 fn contains_cjk(text: &str) -> bool {
@@ -886,520 +1114,595 @@ fn build_messages_with_images(
     ]
 }
 
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    for (key, path) in [
-        ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
-        ("yahei-bold", r"C:\Windows\Fonts\msyhbd.ttc"),
+fn secondary_button(key: impl Into<String>, label: impl Into<String>) -> El {
+    let key: String = key.into();
+    row()
+        .key(key)
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .w_fit()
+        .px(13.0)
+        .py(7.0)
+        .radius(7.0)
+        .fill(action_bg())
+        .hover(action_hover())
+        .press(soft())
+        .child(
+            text(label.into())
+                .font(TextStyle::new(13.0, 500.0))
+                .color(ink()),
+        )
+}
+
+fn primary_button(key: &'static str, label: impl Into<String>) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .w_fit()
+        .self_start()
+        .px(13.0)
+        .py(7.0)
+        .radius(7.0)
+        .fill(accent())
+        .hover(color("#ffd08f"))
+        .press(color("#d89855"))
+        .child(
+            text(label.into())
+                .font(TextStyle::new(13.0, 650.0))
+                .color(bg()),
+        )
+}
+
+fn action_button(key: &'static str, label: &'static str, selected: bool) -> El {
+    let base = row()
+        .key(key)
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .px(13.0)
+        .py(7.0)
+        .radius(7.0);
+    let base = if selected {
+        base.fill(accent())
+            .hover(color("#ffd08f"))
+            .press(color("#d89855"))
+            .child(text(label).font(TextStyle::new(13.0, 600.0)).color(bg()))
+    } else {
+        base.fill(action_bg())
+            .hover(action_hover())
+            .press(soft())
+            .child(text(label).font(TextStyle::new(13.0, 500.0)).color(ink()))
+    };
+    base
+}
+
+fn status_color(status: Status) -> Color {
+    match status {
+        Status::Error => danger(),
+        Status::Done => ok(),
+        _ => muted(),
+    }
+}
+
+fn header(_s: &AiState) -> El {
+    let subtitle = text("按需写作助手 · 文字、图片与语音都是输入，确认后才会写入")
+        .font(TextStyle::new(13.0, 400.0))
+        .color(muted())
+        .grow(1.0)
+        .shrink()
+        .wrap();
+    row()
+        .key("ai-header")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            text("imee AI")
+                .font(TextStyle::new(27.0, 700.0))
+                .color(accent()),
+        )
+        .child(subtitle)
+        .child(
+            secondary_button("ai-hide", "隐藏 Esc").on_press(|s: &mut AiState, _tx: &mut Tx| {
+                if s.status == Status::Running {
+                    s.cancel_generation();
+                }
+                s.show_window(false);
+            }),
+        )
+        .child(text("").w(0.0).h(0.0))
+        .into()
+}
+
+fn provider_row(s: &AiState) -> El {
+    row()
+        .key("ai-provider")
+        .w_full()
+        .gap(9.0)
+        .items_center()
+        .child(
+            text(s.provider_badge())
+                .font(TextStyle::new(12.5, 650.0))
+                .color(accent())
+                .fill(soft())
+                .padding(4.0)
+                .radius(4.0),
+        )
+        .child(
+            text("结果只在你确认后经稳定提交协议写入，不会自动发送消息或联网搜索")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(muted())
+                .grow(1.0)
+                .shrink()
+                .wrap(),
+        )
+}
+
+fn attachments_view(s: &AiState) -> El {
+    let mut strip = row().key("ai-attachments").w_full().gap(8.0).flex_wrap();
+    for (index, attachment) in s.attachments.iter().enumerate() {
+        let id = attachment.id;
+        let pixels = attachment.pixels.clone();
+        let scale = (150.0 / attachment.width.max(1) as f32)
+            .min(96.0 / attachment.height.max(1) as f32)
+            .min(1.0);
+        let width = (attachment.width as f32 * scale).max(1.0);
+        let height = (attachment.height as f32 * scale).max(1.0);
+        let caption = format!(
+            "图片 {} · {}×{} · {:.0} KiB",
+            index + 1,
+            attachment.width,
+            attachment.height,
+            attachment.png.len() as f64 / 1024.0
+        );
+        strip = strip.child(
+            col()
+                .key(format!("attachment-{id}"))
+                .gap(4.0)
+                .padding(7.0)
+                .radius(8.0)
+                .fill(color("#181d28"))
+                .child(
+                    el().key(format!("attachment-preview-{id}"))
+                        .w(width)
+                        .h(height)
+                        .radius(6.0)
+                        .pixels(&pixels),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(caption)
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(muted()),
+                        )
+                        .child(
+                            secondary_button(format!("attachment-remove-{id}"), "移除")
+                                .px(9.0)
+                                .py(3.0)
+                                .on_press(move |s: &mut AiState, _tx: &mut Tx| {
+                                    if index >= s.attachments.len() {
+                                        return;
+                                    }
+                                    s.attachments.remove(index);
+                                    s.status = Status::Idle;
+                                    s.status_text = if s.attachments.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            "已移除图片 {}；当前仍附加 {} 张。",
+                                            index + 1,
+                                            s.attachments.len()
+                                        )
+                                    };
+                                }),
+                        ),
+                ),
+        );
+    }
+    strip
+}
+
+fn command_view(s: &AiState) -> El {
+    let mut card_col = col()
+        .key("ai-command-card")
+        .w_full()
+        .padding(15.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(card());
+    let context_hint = if s.context.text.is_empty() {
+        "可在下面粘贴原文，或直接在 AI 指令框输入内容"
+    } else {
+        "捕获原文，可在这里修改或粘贴；下方 AI 指令框是另一项输入"
+    };
+    card_col = card_col.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                text("原文 / 上下文")
+                    .font(TextStyle::new(14.0, 650.0))
+                    .color(ink()),
+            )
+            .child(
+                text(context_hint)
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(muted())
+                    .grow(1.0)
+                    .shrink()
+                    .wrap(),
+            ),
+    );
+    if let Some(capture) = &s.last_capture {
+        let capture_ok = capture.result.is_some();
+        card_col = card_col.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    text(capture.status_line())
+                        .font(TextStyle::new(11.5, 450.0))
+                        .color(if capture_ok { ok() } else { danger() })
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                )
+                .child(
+                    secondary_button("ai-recapture", "重新读取选区")
+                        .on_press(|s: &mut AiState, _tx: &mut Tx| s.recapture_selection()),
+                ),
+        );
+    }
+    card_col = card_col.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .flex_wrap()
+            .child(
+                text("图片附件")
+                    .font(TextStyle::new(13.0, 650.0))
+                    .color(ink()),
+            )
+            .child(
+                secondary_button("ai-paste-image", "粘贴剪贴板图片").on_press(
+                    |s: &mut AiState, _tx: &mut Tx| {
+                        if let Err(error) = s.attach_clipboard_image() {
+                            s.status = Status::Notice;
+                            s.status_text = error;
+                        }
+                    },
+                ),
+            )
+            .child(
+                text(
+                    "Ctrl+V：有文字时粘贴文字，只有图片时自动附加；Ctrl+Shift+V 始终尝试粘贴图片。",
+                )
+                .font(TextStyle::new(11.0, 400.0))
+                .color(muted())
+                .grow(1.0)
+                .shrink()
+                .wrap(),
+            ),
+    );
+    if !s.attachments.is_empty() {
+        card_col = card_col.child(attachments_view(s)).child(
+            text(format!(
+                "图片只会在你确认执行后随本次请求发送给 {}；需要该模型支持视觉输入，不支持时供应商会返回错误。",
+                s.provider_badge()
+            ))
+            .font(TextStyle::new(11.0, 400.0))
+            .color(muted())
+            .wrap(),
+        );
+    }
+    let context_rows = if s.attachments.is_empty() {
+        132.0
+    } else {
+        84.0
+    };
+    let context_field = text_input(&s.context, TextStyle::new(15.0, 400.0))
+        .key(AiTextField::Context.key())
+        .label("原文／上下文，可粘贴并编辑")
+        .w_full()
+        .min_h(context_rows)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(input_bg())
+        .color(ink())
+        .placeholder("原文、邮件、对话或笔记…（可粘贴）", muted())
+        .caret_color(accent())
+        .selection_color(color("#694d30"))
+        .return_inserts_newline(true)
+        .on_edit(|s: &mut AiState| &mut s.context)
+        .on_focus_change(on_context_focus);
+    let instruction_field = text_input(&s.instruction, TextStyle::new(15.0, 400.0))
+        .key(AiTextField::Instruction.key())
+        .label("AI 指令，可选")
+        .w_full()
+        .min_h(76.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(input_bg())
+        .color(ink())
+        .placeholder(
+            "例如：把这段改成给客户的正式英文邮件，保留日期；或者直接输入你要翻译、解释的内容…",
+            muted(),
+        )
+        .caret_color(accent())
+        .selection_color(color("#694d30"))
+        .return_inserts_newline(true)
+        .on_edit(|s: &mut AiState| &mut s.instruction)
+        .on_focus_change(on_instruction_focus);
+    let mut actions = row().key("ai-actions").w_full().gap(8.0).flex_wrap();
+    for action in [
+        Action::Polish,
+        Action::Concise,
+        Action::Formal,
+        Action::TranslateEn,
+        Action::TranslateZh,
+        Action::Reply,
+        Action::Explain,
+        Action::Structure,
+        Action::Continue,
     ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(key.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push(key.into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push(key.into());
-        }
+        let selected = s.action == Some(action);
+        actions = actions.child(
+            action_button(action.key(), action.label(), selected)
+                .on_press(move |s: &mut AiState, _tx: &mut Tx| s.start_generation(action)),
+        );
     }
-    ctx.set_fonts(fonts);
-    let mut style = (*ctx.global_style()).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = BG;
-    style.visuals.window_fill = BG;
-    style.visuals.extreme_bg_color = Color32::from_rgb(14, 17, 25);
-    style.visuals.override_text_color = Some(INK);
-    style.visuals.widgets.inactive.bg_fill = CARD;
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(47, 55, 73);
-    style.visuals.widgets.active.bg_fill = SOFT;
-    style.visuals.selection.bg_fill = Color32::from_rgb(105, 77, 48);
-    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-    style.spacing.button_padding = egui::vec2(13.0, 7.0);
-    ctx.set_global_style(style);
+    card_col
+        .child(context_field)
+        .child(
+            text("AI 指令（可选）：可以直接输入自然语言，也可以点下面的明确动作")
+                .font(TextStyle::new(14.0, 650.0))
+                .color(ink()),
+        )
+        .child(instruction_field)
+        .child(
+            text("明确动作（无需写提示词）")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(muted()),
+        )
+        .child(actions)
+        .child(
+            primary_button("ai-run-custom", "执行自定义指令  Ctrl+Enter").on_press(
+                |s: &mut AiState, _tx: &mut Tx| {
+                    let pending = s.action.unwrap_or(Action::Custom);
+                    s.start_generation(pending);
+                },
+            ),
+        )
+        .child(
+            text(format!(
+                "翻译快捷键 {} 会直接进入中英翻译。润色、翻译、整理等改写动作默认替换原文；生成回复只插入草稿；解释默认作为信息卡。",
+                s.settings.ai.translate_hotkey
+            ))
+            .font(TextStyle::new(11.0, 400.0))
+            .color(muted())
+            .wrap(),
+        )
 }
 
-impl eframe::App for AiApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Liveness is stamped by the UI thread itself. This timer is handled
-        // by the eframe/winit event loop and cannot be replaced by a detached
-        // background heartbeat: if the UI thread is genuinely blocked, no
-        // logic pass runs and the supervisor still observes stale health.
-        // eframe 0.38 runs `logic` for hidden, minimized and occluded windows
-        // too, so an ordinary minimized window is not mistaken for a hang.
-        ctx.request_repaint_after(HEARTBEAT_WAKE_INTERVAL);
-        self.write_health();
-        if self.hide_after_first_frame && !self.visible {
-            self.hide_after_first_frame = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            // The title-bar X dismisses the assistant to the tray, exactly
-            // like Esc. The resident host must survive so the global hotkey
-            // and the settings-page launch button can bring it back.
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.status == Status::Running {
-                self.cancel_generation();
-            }
-            self.show_window(ctx, false);
-            self.reject_native_commits(CommitStatus::NotFocused);
-            self.set_native_focus(None);
-            return;
-        }
-        // The settings app reveals an already-running host through
-        // ShowWindow. Adopt that external activation instead of leaving our
-        // logical visibility stuck at hidden.
-        if !self.visible && ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
-            self.visible = true;
-            self.hide_after_first_frame = false;
-            self.image_paste_key_down = false;
-        }
-        while let Ok(event) = self.hotkeys.try_recv() {
-            self.handle_hotkey(ctx, event);
-        }
-        self.poll_generation(ctx);
-        if self.last_settings_check.elapsed() > Duration::from_millis(650) {
-            self.last_settings_check = Instant::now();
-            if let Ok(fresh) = self.paths.load_settings() {
-                self.settings = fresh;
-            }
-        }
-        // eframe skips `ui` while minimized or fully occluded. Reject native
-        // commits promptly in that state rather than leaving a sink request
-        // waiting for a repaint that cannot happen yet.
-        let paintable = ctx.input(|i| i.viewport().visible().unwrap_or(true));
-        if !self.visible || !paintable {
-            self.reject_native_commits(CommitStatus::NotFocused);
-            self.set_native_focus(None);
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        if !self.visible {
-            return;
-        }
-        let running = self.status == Status::Running;
-        if running {
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if running {
-                self.cancel_generation();
-            }
-            self.show_window(ctx, false);
-            self.reject_native_commits(CommitStatus::NotFocused);
-            self.set_native_focus(None);
-            return;
-        }
-        if running && ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl) {
-            self.cancel_generation();
-        }
-        let command_mode = self.is_command_mode();
-        if command_mode {
-            // egui-winit consumes Ctrl+V before apps see a Key::V event. For
-            // clipboard text it synthesizes Event::Paste (handled natively by
-            // TextEdit); for an image-only clipboard it synthesizes nothing,
-            // so inspect the physical key state on the update that Ctrl+V
-            // wakes up. V down-edge makes this fire once per press.
-            let v_down = key_is_down(VK_V);
-            let pressed = v_down && !self.image_paste_key_down;
-            self.image_paste_key_down = v_down;
-            // Ordinary Ctrl+V keeps pasting text into the focused editor.
-            // An image-only clipboard becomes an attachment automatically;
-            // Ctrl+Shift+V explicitly prefers the clipboard image even when
-            // text is also present.
-            if pressed && key_is_down(VK_CONTROL) {
-                let force_image = key_is_down(VK_SHIFT);
-                let has_text = clipboard::has_nonempty_text();
-                diagnostics::info(&format!(
-                    "paste shortcut: force_image={force_image} clipboard_has_text={has_text}"
+fn result_view(s: &AiState) -> El {
+    let running = s.status == Status::Running;
+    let action = s.action.unwrap_or(Action::Custom);
+    let informational = action.is_informational();
+    let has_selection = !s.context.text.trim().is_empty();
+    let replace = has_selection && !informational && !matches!(action, Action::Reply);
+    let mode = if running && s.reasoning_chars > 0 && s.result.is_empty() {
+        "模型正在思考…正式答案尚未开始输出"
+    } else if running {
+        "正在流式生成…"
+    } else if informational {
+        "信息卡：默认不替换原文"
+    } else if replace {
+        "预览：确认后替换选区"
+    } else {
+        "预览：确认后插入当前光标"
+    };
+    let result_text = text(s.result.clone())
+        .key("ai-result")
+        .w_full()
+        .font(TextStyle::new(16.0, 400.0))
+        .color(ink())
+        .wrap()
+        .selectable(true);
+    let mut buttons = row().key("ai-result-actions").w_full().gap(8.0).flex_wrap();
+    if running {
+        buttons = buttons.child(
+            row()
+                .key("ai-stop")
+                .role("button")
+                .focusable(true)
+                .press_on_return()
+                .px(13.0)
+                .py(7.0)
+                .radius(7.0)
+                .fill(color("#4c3030"))
+                .hover(color("#643c3c"))
+                .press(color("#382424"))
+                .child(
+                    text("停止生成  Ctrl+Enter")
+                        .font(TextStyle::new(13.0, 550.0))
+                        .color(ink()),
+                )
+                .on_press(|s: &mut AiState, _tx: &mut Tx| s.cancel_generation()),
+        );
+    } else if s.status == Status::Done {
+        if informational {
+            buttons = buttons
+                .child(primary_button("ai-copy", "复制结果  Enter").on_press(
+                    |s: &mut AiState, tx: &mut Tx| {
+                        tx.copy(s.result.clone());
+                        s.status_text = "已复制到剪贴板，原文未被修改。".into();
+                    },
+                ))
+                .child(
+                    secondary_button("ai-insert-after", "插入到原文之后")
+                        .on_press(|s: &mut AiState, _tx: &mut Tx| s.apply_result(false)),
+                );
+        } else if replace {
+            buttons = buttons
+                .child(
+                    primary_button("ai-replace", "替换选中原文  Enter")
+                        .on_press(|s: &mut AiState, _tx: &mut Tx| s.apply_result(true)),
+                )
+                .child(secondary_button("ai-copy", "复制结果").on_press(
+                    |s: &mut AiState, tx: &mut Tx| {
+                        tx.copy(s.result.clone());
+                        s.status_text = "已复制，原文未改动。".into();
+                    },
                 ));
-                if !force_image && has_text {
-                    // Leave this paste to the focused egui text editor.
-                } else if let Err(error) = self.attach_clipboard_image(ctx)
-                    && force_image
-                {
-                    self.status = Status::Notice;
-                    self.status_text = error;
-                }
-            }
         } else {
-            self.image_paste_key_down = false;
+            buttons = buttons
+                .child(
+                    primary_button("ai-insert", "插入到当前光标  Enter")
+                        .on_press(|s: &mut AiState, _tx: &mut Tx| s.apply_result(false)),
+                )
+                .child(secondary_button("ai-copy", "复制结果").on_press(
+                    |s: &mut AiState, tx: &mut Tx| {
+                        tx.copy(s.result.clone());
+                        s.status_text = "已复制。".into();
+                    },
+                ));
         }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(26)))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("imee AI")
-                            .font(FontId::proportional(27.0))
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.label(
-                        RichText::new("按需写作助手 · 文字、图片与语音都是输入，确认后才会写入")
-                            .color(MUTED)
-                            .size(13.0),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("隐藏 Esc").clicked() {
-                            if self.status == Status::Running {
-                                self.cancel_generation();
-                            }
-                            self.show_window(ctx, false);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(self.provider_badge())
-                            .color(ACCENT)
-                            .size(12.5)
-                            .strong()
-                            .background_color(SOFT),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "结果只在你确认后经稳定提交协议写入，不会自动发送消息或联网搜索",
-                        )
-                        .color(MUTED)
-                        .size(12.0),
-                    );
-                });
-                ui.add_space(10.0);
-                if self.status == Status::Running
-                    || self.status == Status::Done
-                    || self.status == Status::Error && !self.result.is_empty()
-                {
-                    self.result_view(ui, ctx, running);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.command_view(ui, ctx));
-                }
-                if !self.status_text.is_empty() {
-                    ui.add_space(8.0);
-                    let color = match self.status {
-                        Status::Error => DANGER,
-                        Status::Done => OK,
-                        _ => MUTED,
-                    };
-                    ui.label(RichText::new(&self.status_text).color(color).size(12.5));
-                }
-            });
-        if self.visible && self.is_command_mode() {
-            self.poll_native_commits(ctx);
-        } else {
-            self.reject_native_commits(CommitStatus::NotFocused);
-            self.set_native_focus(None);
-        }
+        buttons = buttons
+            .child(
+                secondary_button("ai-regenerate", "重新生成")
+                    .on_press(move |s: &mut AiState, _tx: &mut Tx| s.start_generation(action)),
+            )
+            .child(secondary_button("ai-back", "返回修改").on_press(
+                |s: &mut AiState, tx: &mut Tx| {
+                    s.status = Status::Idle;
+                    s.result.clear();
+                    s.status_text.clear();
+                    s.focus_input = true;
+                    tx.request_poll();
+                },
+            ));
+    } else {
+        buttons = buttons
+            .child(
+                secondary_button("ai-regenerate-error", "重新生成")
+                    .on_press(move |s: &mut AiState, _tx: &mut Tx| s.start_generation(action)),
+            )
+            .child(
+                secondary_button("ai-copy-partial", "复制已有结果").on_press(
+                    |s: &mut AiState, tx: &mut Tx| {
+                        tx.copy(s.result.clone());
+                        s.status_text = "已复制当前结果。".into();
+                    },
+                ),
+            );
     }
+    col()
+        .key("ai-result-card")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(15.0)
+        .gap(9.0)
+        .radius(10.0)
+        .fill(card())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(action.label())
+                        .font(TextStyle::new(15.0, 650.0))
+                        .color(accent()),
+                )
+                .child(
+                    text(mode)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(muted())
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                ),
+        )
+        .child(
+            col()
+                .key("ai-result-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(150.0)
+                .max_h(360.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(input_bg())
+                .scroll(ScrollSpec::stick_bottom())
+                .child(result_text),
+        )
+        .child(buttons)
 }
 
-impl AiApp {
-    fn command_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut native_focus = None;
-        let capture_line = self
-            .last_capture
-            .as_ref()
-            .map(|capture| capture.status_line());
-        let capture_ok = self
-            .last_capture
-            .as_ref()
-            .is_some_and(|capture| capture.result.is_some());
-        egui::Frame::new().fill(CARD).corner_radius(10.0).inner_margin(Margin::same(15)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("原文 / 上下文").color(INK).strong().size(14.0));
-                ui.label(RichText::new(if self.context_text.is_empty() { "可在下面粘贴原文，或直接在 AI 指令框输入内容" } else { "捕获原文，可在这里修改或粘贴；下方 AI 指令框是另一项输入" }).color(MUTED).size(11.5));
-            });
-            if let Some(line) = capture_line {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(line).color(if capture_ok { OK } else { DANGER }).size(11.5));
-                    if ui.button("重新读取选区").clicked() {
-                        self.recapture_selection(ctx);
-                    }
-                });
-            }
-            ui.add_space(5.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("图片附件").color(INK).strong().size(13.0));
-                if ui.button("粘贴剪贴板图片").clicked()
-                    && let Err(error) = self.attach_clipboard_image(ctx)
-                {
-                    self.status = Status::Notice;
-                    self.status_text = error;
-                }
-                ui.label(
-                    RichText::new("Ctrl+V：有文字时粘贴文字，只有图片时自动附加；Ctrl+Shift+V 始终尝试粘贴图片。")
-                        .color(MUTED)
-                        .size(11.0),
-                );
-            });
-            if !self.attachments.is_empty() {
-                let mut remove = None;
-                ui.horizontal_wrapped(|ui| {
-                    for (index, attachment) in self.attachments.iter().enumerate() {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(24, 29, 40))
-                            .corner_radius(8.0)
-                            .inner_margin(Margin::same(7))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    let scale = (150.0 / attachment.width.max(1) as f32)
-                                        .min(96.0 / attachment.height.max(1) as f32)
-                                        .min(1.0);
-                                    let size = egui::vec2(
-                                        (attachment.width as f32 * scale).max(1.0),
-                                        (attachment.height as f32 * scale).max(1.0),
-                                    );
-                                    ui.add(egui::Image::new((attachment.texture.id(), size)));
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "图片 {} · {}×{} · {:.0} KiB",
-                                                index + 1,
-                                                attachment.width,
-                                                attachment.height,
-                                                attachment.png.len() as f64 / 1024.0
-                                            ))
-                                            .color(MUTED)
-                                            .size(10.5),
-                                        );
-                                        if ui.small_button("移除").clicked() {
-                                            remove = Some(index);
-                                        }
-                                    });
-                                });
-                            });
-                    }
-                });
-                if let Some(index) = remove {
-                    self.attachments.remove(index);
-                    self.status = Status::Idle;
-                    self.status_text = if self.attachments.is_empty() {
-                        String::new()
-                    } else {
-                        format!("已移除图片 {}；当前仍附加 {} 张。", index + 1, self.attachments.len())
-                    };
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "图片只会在你确认执行后随本次请求发送给 {}；需要该模型支持视觉输入，不支持时供应商会返回错误。",
-                        self.provider_badge()
-                    ))
-                    .color(MUTED)
-                    .size(11.0),
-                );
-            }
-            let context_response = ui.add(egui::TextEdit::multiline(&mut self.context_text).id(AiTextField::Context.id()).desired_rows(if self.attachments.is_empty() { 5 } else { 3 }).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("原文、邮件、对话或笔记…（可粘贴）"));
-            ui.add_space(8.0);
-            ui.label(RichText::new("AI 指令（可选）：可以直接输入自然语言，也可以点下面的明确动作").color(INK).strong().size(14.0));
-            let response = ui.add(egui::TextEdit::multiline(&mut self.instruction).id(AiTextField::Instruction.id()).desired_rows(2).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).text_color(INK).background_color(Color32::from_rgb(14, 17, 25)).hint_text("例如：把这段改成给客户的正式英文邮件，保留日期；或者直接输入你要翻译、解释的内容…"));
-            if response.has_focus() {
-                native_focus = Some(AiTextField::Instruction);
-            } else if context_response.has_focus() {
-                native_focus = Some(AiTextField::Context);
-            }
-            if self.focus_input {
-                response.request_focus();
-                self.focus_input = false;
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new("明确动作（无需写提示词）").color(MUTED).size(12.0));
-            ui.horizontal_wrapped(|ui| {
-                for action in [Action::Polish, Action::Concise, Action::Formal, Action::TranslateEn, Action::TranslateZh, Action::Reply, Action::Explain, Action::Structure, Action::Continue] {
-                    let selected = self.action == Some(action);
-                    if ui.add(egui::Button::new(RichText::new(action.label()).color(if selected { Color32::BLACK } else { INK })).fill(if selected { ACCENT } else { Color32::from_rgb(45, 53, 70) })).clicked() {
-                        self.start_generation(ctx, action);
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            let custom = ui.add(egui::Button::new(RichText::new("执行自定义指令  Ctrl+Enter").color(Color32::BLACK).strong()).fill(ACCENT));
-            if custom.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl) {
-                let pending = self.action.unwrap_or(Action::Custom);
-                self.start_generation(ctx, pending);
-            }
-            ui.label(RichText::new(format!("翻译快捷键 {} 会直接进入中英翻译。润色、翻译、整理等改写动作默认替换原文；生成回复只插入草稿；解释默认作为信息卡。", self.settings.ai.translate_hotkey)).color(MUTED).size(11.0));
-        });
-        self.set_native_focus(native_focus);
+fn view(s: &AiState, _cx: &mut Cx<AiState>) -> El {
+    let showing_result = s.status == Status::Running
+        || s.status == Status::Done
+        || s.status == Status::Error && !s.result.is_empty();
+    let body = if showing_result {
+        result_view(s)
+    } else {
+        col()
+            .key("ai-command-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(command_view(s))
+    };
+    let mut root = col()
+        .key("imee-ai-root")
+        .w_full()
+        .h_full()
+        .padding(26.0)
+        .gap(8.0)
+        .fill(bg())
+        .child(header(s))
+        .child(provider_row(s))
+        .child(body);
+    if !s.status_text.is_empty() {
+        root = root.child(
+            text(s.status_text.clone())
+                .key("ai-status")
+                .w_full()
+                .font(TextStyle::new(12.5, 450.0))
+                .color(status_color(s.status))
+                .wrap(),
+        );
     }
-
-    fn result_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, running: bool) {
-        self.set_native_focus(None);
-        let action = self.action.unwrap_or(Action::Custom);
-        let informational = action.is_informational();
-        let has_selection = !self.context_text.trim().is_empty();
-        let replace = has_selection && !informational && !matches!(action, Action::Reply);
-        egui::Frame::new()
-            .fill(CARD)
-            .corner_radius(10.0)
-            .inner_margin(Margin::same(15))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(action.label())
-                            .color(ACCENT)
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.label(
-                        RichText::new(
-                            if running && self.reasoning_chars > 0 && self.result.is_empty() {
-                                "模型正在思考…正式答案尚未开始输出"
-                            } else if running {
-                                "正在流式生成…"
-                            } else if informational {
-                                "信息卡：默认不替换原文"
-                            } else if replace {
-                                "预览：确认后替换选区"
-                            } else {
-                                "预览：确认后插入当前光标"
-                            },
-                        )
-                        .color(MUTED)
-                        .size(12.0),
-                    );
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.result)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(8)
-                                .font(FontId::proportional(16.0))
-                                .text_color(INK)
-                                .background_color(Color32::from_rgb(14, 17, 25))
-                                .interactive(false),
-                        );
-                    });
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if running {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("停止生成  Ctrl+Enter").color(INK))
-                                    .fill(Color32::from_rgb(76, 48, 48)),
-                            )
-                            .clicked()
-                        {
-                            self.cancel_generation();
-                        }
-                    } else if self.status == Status::Done {
-                        if informational {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("复制结果  Enter")
-                                            .color(Color32::BLACK)
-                                            .strong(),
-                                    )
-                                    .fill(ACCENT),
-                                )
-                                .clicked()
-                            {
-                                ctx.copy_text(self.result.clone());
-                                self.status_text = "已复制到剪贴板，原文未被修改。".into();
-                            }
-                            if ui.button("插入到原文之后").clicked() {
-                                self.apply_result(ctx, false);
-                            }
-                        } else if replace {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("替换选中原文  Enter")
-                                            .color(Color32::BLACK)
-                                            .strong(),
-                                    )
-                                    .fill(ACCENT),
-                                )
-                                .clicked()
-                            {
-                                self.apply_result(ctx, true);
-                            }
-                            if ui.button("复制结果").clicked() {
-                                ctx.copy_text(self.result.clone());
-                                self.status_text = "已复制，原文未改动。".into();
-                            }
-                        } else {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("插入到当前光标  Enter")
-                                            .color(Color32::BLACK)
-                                            .strong(),
-                                    )
-                                    .fill(ACCENT),
-                                )
-                                .clicked()
-                            {
-                                self.apply_result(ctx, false);
-                            }
-                            if ui.button("复制结果").clicked() {
-                                ctx.copy_text(self.result.clone());
-                                self.status_text = "已复制。".into();
-                            }
-                        }
-                        if ui.button("重新生成").clicked() {
-                            self.start_generation(ctx, action);
-                        }
-                        if ui.button("返回修改").clicked() {
-                            self.status = Status::Idle;
-                            self.result.clear();
-                            self.status_text.clear();
-                            self.focus_input = true;
-                        }
-                    } else {
-                        if ui.button("重新生成").clicked() {
-                            self.start_generation(ctx, action);
-                        }
-                        if ui.button("复制已有结果").clicked() {
-                            ctx.copy_text(self.result.clone());
-                            self.status_text = "已复制当前结果。".into();
-                        }
-                    }
-                });
-                if self.status == Status::Done
-                    && !running
-                    && ctx.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && !i.modifiers.ctrl && !i.modifiers.shift
-                    })
-                {
-                    if informational {
-                        ctx.copy_text(self.result.clone());
-                        self.status_text = "已复制到剪贴板，原文未被修改。".into();
-                    } else {
-                        self.apply_result(ctx, replace);
-                    }
-                }
-            });
-    }
+    root
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     let paths = AppPaths::discover();
     diagnostics::init(&paths.logs);
     diagnostics::info(&format!(
-        "starting pid={} version={} home=[{}]",
+        "starting pid={} version={} home=[{}] ui=rune",
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
         paths.home.display()
     ));
     let settings = paths.load_settings().unwrap_or_default();
     let show_now = std::env::args().any(|a| a == "--show");
-    // One resident UI per Imee home. The mutex handle stays alive for process lifetime.
+    // One resident UI per Imee home. The mutex handle stays alive for the
+    // process lifetime.
     let name =
         imee_core::voice_service::service_mutex_name(&paths.home).replace("VoiceService", "AiHost");
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1415,60 +1718,44 @@ fn main() -> eframe::Result<()> {
                 == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
             {
                 diagnostics::info("second AI host instance ignored (per-home mutex already held)");
-                return Ok(());
+                return;
             }
             h
         }
-        Err(_) => return Ok(()),
+        Err(_) => return,
     };
     let (tx, rx) = mpsc::channel();
     let hotkey_health = Arc::new(hotkeys::HotkeyHealth::default());
+    let mut spec = AppSpec::<AiState>::without_init("Imee AI", (790.0, 620.0), view);
+    spec.min_size = Some((620.0, 460.0));
+    spec.poll = Some(poll_app);
+    let app = App::new(spec)
+        .keep_running()
+        .srgb_blend(true)
+        .on_close_request(on_close_request)
+        .on_key_capture(on_key_capture);
+    let handle = app.handle();
+    let hotkey_wake = handle.clone();
     hotkeys::spawn(
         paths.clone(),
         settings.ai.clone(),
         tx,
         Arc::clone(&hotkey_health),
+        Arc::new(move || hotkey_wake.wake()),
     );
-    let width = 790.0;
-    let height = 620.0;
-    // This is an ordinary desktop window, not a centered always-on-top HUD.
-    // It deliberately has no forced position: Windows cascades the initial
-    // placement, and afterwards the user owns its position, size and z-order.
-    // Title-bar dragging, minimize, maximize and resize all come from the
-    // native frame provided by winit/Windows, just like the settings window.
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([width, height])
-            .with_min_inner_size([620.0, 460.0])
-            .with_title("Imee AI")
-            .with_decorations(true)
-            .with_resizable(true)
-            .with_taskbar(true)
-            .with_minimize_button(true)
-            .with_maximize_button(true)
-            .with_close_button(true)
-            .with_visible(show_now),
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        "Imee AI",
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(AiApp::new(
-                cc,
-                paths,
-                settings,
-                rx,
-                hotkey_health,
-                show_now,
-            )))
-        }),
-    );
-    diagnostics::info(&format!(
-        "AI host event loop exiting result_ok={}",
-        result.is_ok()
-    ));
-    result
+    let ready = handle.clone();
+    let init_handle = handle.clone();
+    app.on_ready(move |_| {
+        ready.update(|s: &mut AiState, _tx: &mut Tx| {
+            s.native_ready = true;
+            if !s.visible {
+                s.handle.hide();
+            }
+        });
+    })
+    .init(move || AiState::new(init_handle, paths, settings, rx, hotkey_health, show_now))
+    .run();
+    diagnostics::info("AI host event loop exiting");
 }
 
 #[cfg(test)]
@@ -1526,45 +1813,34 @@ mod tests {
     }
 
     #[test]
-    fn native_edit_inserts_at_unicode_character_caret() {
-        use egui::text::{CCursor, CCursorRange};
-        let mut text = "你好世界".to_string();
-        let caret = edit_text_in_place(
-            &mut text,
-            CCursorRange::one(CCursor::new(2)),
-            "，",
-            CommitIntent::Insert,
-        )
-        .unwrap();
-        assert_eq!(text, "你好，世界");
-        assert_eq!(caret, 3);
+    fn native_edit_inserts_at_unicode_byte_caret() {
+        let mut edit = TextEdit::new("你好世界");
+        edit.set_caret("你好".len());
+        let caret = edit_text_in_place(&mut edit, "，", CommitIntent::Insert).unwrap();
+        assert_eq!(edit.text, "你好，世界");
+        assert_eq!(caret, "你好，".len());
     }
 
     #[test]
     fn native_edit_replaces_selection_in_either_direction() {
-        use egui::text::{CCursor, CCursorRange};
-        let mut text = "hello 世界".to_string();
-        let range = CCursorRange::two(CCursor::new(8), CCursor::new(6));
-        let caret =
-            edit_text_in_place(&mut text, range, "Imee", CommitIntent::ReplaceSelection).unwrap();
-        assert_eq!(text, "hello Imee");
+        let mut edit = TextEdit::new("hello 世界");
+        // Rune's selection model uses UTF-8 byte offsets: 6..12 is "世界".
+        // A backward selection (anchor after focus) must replace identically.
+        edit.set_selection(12, 6);
+        let caret = edit_text_in_place(&mut edit, "Imee", CommitIntent::ReplaceSelection).unwrap();
+        assert_eq!(edit.text, "hello Imee");
         assert_eq!(caret, 10);
     }
 
     #[test]
     fn native_replace_without_selection_is_rejected_without_mutating_text() {
-        use egui::text::{CCursor, CCursorRange};
-        let mut text = "原文".to_string();
+        let mut edit = TextEdit::new("原文");
+        edit.set_caret("原".len());
         assert_eq!(
-            edit_text_in_place(
-                &mut text,
-                CCursorRange::one(CCursor::new(1)),
-                "新",
-                CommitIntent::ReplaceSelection
-            ),
+            edit_text_in_place(&mut edit, "新", CommitIntent::ReplaceSelection),
             Err(CommitStatus::UnsupportedIntent)
         );
-        assert_eq!(text, "原文");
+        assert_eq!(edit.text, "原文");
     }
 
     #[test]
