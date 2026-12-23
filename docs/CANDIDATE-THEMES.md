@@ -97,6 +97,15 @@
 
 ## 验证与人工验收
 
+### 已完成的视觉冒烟
+
+- Rune 无窗口确定性快照（1280 宽）：[主题画廊与实时预览](assets/candidate-themes/settings-theme-center.png)。15 套主题色卡都带主题自身背景上的“1. 万象”样例，深色主题近白文字不再直接画在浅色卡片上而显得空白。
+- Rune 自定义编辑态快照（1280 宽）：[高级主题编辑器](assets/candidate-themes/custom-editor.png)。可见已持久化的自定义主题、10 个颜色字段、实时预览（双行/紧凑/Outline 选中/Inline 注释/底部提示与分页）及圆角/边框/字号滑块。
+- 原生 GDI 宿主实窗截图：
+  - [宣纸 · 双行 · Outline · Inline 注释](assets/candidate-themes/smoke-ink-tworow.png)（384×186）
+  - [像素夜 · 竖排 · LeftBar · 隐藏序号/品牌 · Below 注释 · 第 2 页](assets/candidate-themes/smoke-pixel-vertical.png)（146×416）
+  - [柔光玻璃 · 紧凑 · Minimal · 操作提示](assets/candidate-themes/smoke-frosted-compact.png)（418×116）
+
 自动化：
 
 - `cargo test --offline -p imee-core appearance::tests`：15 套主题唯一性、正文/次要/强调文字对比度下限、自动配对、高对比覆盖、系统强调色、玻璃降级、导入校验、旧配置迁移。

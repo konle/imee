@@ -10,7 +10,7 @@ use rune::{
     text, text_input,
 };
 
-mod theme_ui;
+pub(crate) mod theme_ui;
 
 fn c(hex: &str) -> Color {
     rune::hex(hex).expect("static GUI color")

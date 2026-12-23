@@ -80,6 +80,18 @@ fn sync_editor(s: &mut App, spec: &ThemeSpec) {
         .collect();
 }
 
+/// Restore the advanced editor when the app reopens on a persisted custom
+/// theme, so fields are populated before the first frame is rendered.
+pub(crate) fn initialize(app: &mut App) {
+    let theme = state(app);
+    if theme.id.starts_with("custom-") {
+        if let Some(spec) = theme.custom_themes.iter().find(|t| t.id == theme.id) {
+            sync_editor(app, spec);
+            app.theme_editor_open = true;
+        }
+    }
+}
+
 fn create_custom(s: &mut App) {
     let theme = state(s);
     if theme.id.starts_with("custom-") {
@@ -281,17 +293,32 @@ fn theme_card(theme: &ThemeSpec, selected: bool, resolved_accent: Rgb) -> El {
             .fill(rgb_color(rgb))
             .border(1.0, rgb_color(p.border))
     };
+    // Paint the sample word on the theme's own background. Putting a dark
+    // theme's near-white text directly on the light settings card made it
+    // appear empty; a mini candidate pill proves the actual text contrast.
     let samples = row()
         .gap(4.0)
         .items_center()
-        .child(swatch(p.bg, 38.0))
-        .child(swatch(p.surface, 24.0))
-        .child(swatch(p.highlight, 24.0))
-        .child(swatch(p.accent, 24.0))
+        .child(swatch(p.bg, 26.0))
+        .child(swatch(p.surface, 20.0))
+        .child(swatch(p.highlight, 20.0))
+        .child(swatch(p.accent, 20.0))
         .child(
-            text("1. 万象")
-                .font(label_style(13.5, 600.0))
-                .color(rgb_color(p.text)),
+            row()
+                .px(6.0)
+                .py(3.0)
+                .radius(if theme.style == ThemeStyle::Pixel {
+                    0.0
+                } else {
+                    4.0
+                })
+                .fill(rgb_color(p.bg))
+                .border(1.0, rgb_color(p.border))
+                .child(
+                    text("1. 万象")
+                        .font(label_style(12.0, 600.0))
+                        .color(rgb_color(p.text)),
+                ),
         );
     let mut tag = if theme.dark { "深色" } else { "浅色" }.to_string();
     match theme.style {

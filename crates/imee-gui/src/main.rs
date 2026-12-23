@@ -250,6 +250,7 @@ impl App {
             ai_remote_model_edit: TextEdit::new(ai_remote_model),
             voice_input_device_edit: TextEdit::new(voice_input_device),
         };
+        rune_ui::theme_ui::initialize(&mut app);
         app.refresh();
         app
     }
