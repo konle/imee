@@ -1,175 +1,154 @@
-# 用 Rune 替换 egui：Imee 设置页与 AI 面板移植体验报告
+# Rune 对齐 egui：Imee 设置与 AI 面板交付报告
 
 > 日期：2026-12-23（Asia/Shanghai）
 >
-> 实验分支：`feat/rune-ui`（基于已推送的 `main` 提交 `0c20ec8`）
->
-> 性质：**技术预研 / 可运行移植**，不是建议直接合并发布的最终交付。
+> 分支：`feat/rune-ui`（已推送；`main` 保留成熟的 egui 发布线）
+> 基线：`main` / `0c20ec8`；对齐参照是 `main` 的 egui 设置 GUI 与 egui AI host（`0c20ec8`），最终实现以该基线的交互/持久化语义为准。
 
-![Rune 渲染的 Imee 设置页 · 通用设置](assets/rune-settings-general.png)
+## 1. 结论
 
-## 1. 先给结论
+设置应用的 **7 个页面**和独立 **AI host** 已在 Rune 上恢复 egui 的交互功能：不只是初版 PoC 的静态外观。原先报告的缺口——三段快捷键录制、真实字体加载/导入、完整字体列表、数值滑块、语音全套调音、AI 自动保存与掩码凭据、方案离线预览与待应用列表、官方源版本/基础方案选择、GitHub PAT 状态、部署/检查详情、诊断与目录操作——都已实现并由可重复的 headless 测试覆盖。
 
-| 问题 | 实测答案 |
-| --- | --- |
-| 能不能把 Imee 两个 egui 表面都换成 Rune？ | **能。** `imee.exe`（设置）和 `imee-ai-host.exe`（AI 面板）现在都直接依赖并运行 `rune`；两个 crate 的 `Cargo.toml` 不再声明 `eframe`/`egui`，锁文件中 `eframe`、`egui`、`egui-winit`、`egui_glow`、`winit` 条目均为 0。候选窗、托盘、语音胶囊仍保持原生 Win32/GDI，本来就不是 egui。 |
-| 用的是哪个 Rune？ | **`anomalyco/rune` 的原生 GPU UI 框架**，不是 crates.io 上同名的 `rune` 脚本语言。锁定最新 `dev` 提交 `080b6271e3f0d3e15b2d7c0a718265217a6a8084`（提交时间 2026-12-22 22:57 UTC；调研时 GitHub 无 release、无 tag、crates.io 无 `rune-ui*`）。 |
-| 是否提升 UI 开发/验证效率？ | **对“写视图 → 看渲染 → 驱动交互 → 断言状态”的闭环提升非常明显。** 7 个设置页无窗口渲染每个进程退出码 0，冷进程约 0.7–2.0 秒；40 帧含点击、切页、写回配置的脚本墙钟约 0.94 秒。不再需要抢前台或等待异步 AI 输出后猜截图时机。 |
-| 是否意味着 egui 已无优势、可立刻删掉 production 分支？ | **还不能。** egui 版本的功能成熟度和控件覆盖仍更高；本次 Rune 设置页是功能可用的移植，但有几项旧控件没有一比一搬完（见 §5）。此外 Rune 的 `AppHandle::focus()` 在本机对隐藏/最小化普通窗口不够可靠，AI 面板需要我们自己补 Win32 恢复/置前逻辑。Rune 适合保留为实验分支继续验证，不宜仅凭这次体验直接替换稳定发布栈。 |
+同时，Rune 的验证方式已沉淀为仓库里的普通 `cargo test`：不需要启动桌面、抢焦点、等 GPU 截图或用肉眼判断 UI 是否工作。测试直接运行生产视图和事件处理器，合成真实指针/键盘事件，再断言内存状态、磁盘设置、安全模型及无障碍树。
 
-![Rune 无窗口渲染的 AI 指挥面板](assets/rune-ai-panel.png)
+这不是“两个实现逐像素相同”的声明。功能对齐范围、验证证据与仍需真人/发布环境验收的边界在 §6、§7 单独列明。
 
-上图是 Rune 在无显示窗口的 headless 模式下，以真实布局/文字/绘制管线导出的 1580×1240 PNG；不包含系统标题栏。实际桌面版的普通标题栏、最小化/最大化/尺寸样式由另一组 Win32 探针实测，见 §4。
+![Rune 实际绘制的语音设置：快捷键录制入口、引擎、模型目录、完整调音滑块](assets/rune-voice-controls.png)
 
-## 2. 版本与“别弄错 crate”
+![Rune 实际绘制的 AI 设置：两条快捷键、供应商/模型自动保存、凭据与滑块](assets/rune-ai-controls.png)
+
+以上是最终 debug 二进制在隔离 `IMEE_HOME` 下用 Rune `--script` 点击导航、渲染后导出的真实 PNG（1100×900），不是对照 egui 拼接截图。
+
+## 2. 版本与构建
 
 ```toml
-# Cargo.toml（workspace）
+# workspace Cargo.toml — anomalyco/rune，不是 crates.io 的 rune 脚本语言
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
-
-# crates/imee-gui/Cargo.toml 和 crates/imee-ai-host/Cargo.toml
-rune.workspace = true
 ```
 
-- **正确 crate**：仓库 `https://github.com/anomalyco/rune`，包名 `rune`，Rust 导入名也是 `rune`。调研时最新提交即上述 rev；实验期间上游 `dev` HEAD 未变化。
-- **错误但容易误装的 crate**：crates.io 的 `rune 0.14.2` 是 `rune-rs/rune` 嵌入式脚本语言，和本报告无关；`rune-gui`、`rune-cli` 等名称也有同名歧义。
-- 上游无正式 release，所以只能钉 git rev。`Cargo.lock` 现在记录了官方 git URL 和 57 条同一 rev 的 Rune workspace 包来源，`cargo build --offline` 可复现实验环境。
-- 本机获取上游 git pack 的 HTTPS 通道很慢；验证时用现有 SSH 凭据通过临时 `url.ssh://git@github.com/.insteadOf=https://github.com/` 完成 `cargo fetch`，**仓库里的依赖 URL 仍是官方 HTTPS 写法**，未提交本机路径或凭据。
+- `imee-gui`、`imee-ai-host` 及锁定文件已无 eframe/egui/egui-winit/egui_glow/winit 依赖；Rune 代码直接使用 pinned `rune` facade 的 core 组件，没有引入 `rune-kit` 或额外 UI 依赖。
+- `rfd` 继续只负责原生文件/文件夹选择。候选窗、托盘、语音胶囊保持原生 Win32/GDI，不在本次 UI 框架替换范围。
+- 最终本地验证：`cargo fmt --all`、`cargo build --offline -p imee-ai-host -p imee-gui` 成功；两个测试目标共 **32 项通过**（设置 11、AI host 21）。这是 debug 构建，不是 release/LTO 体积、启动或性能基准。
 
-## 3. 改了什么
+## 3. 已推送的小步提交
 
-### 3.1 先完成并推送的 main：AI 窗口“正规化”（`0c20ec8`）
+| 提交 | 内容 |
+| --- | --- |
+| `39e08fa` | 初始 Rune 替换：两套 UI 运行在 Rune，保留业务/provider 代码；附早期体验报告。 |
+| `d45b308` | 引入 `App::new_for(AppPaths)` 注入隔离 home 的 headless 测试；真实系统/私有字体加载、完整过滤选择器、第三方字体导入、配色/缩放/注释/真实字体预览。 |
+| `4923bd3` | AI host 修复：poll 对原生编辑/设置刷新正确返回 dirty；隐藏/最小化/遮挡时撤回 sink 焦点；收紧外部唤醒采纳；Enter 自动重复防重入；Ctrl+V / Ctrl+Shift+V 边沿触发且不重复附图；保留 Alt+Enter 确认。 |
+| `a65844d` | 语音、AI、外观可拖动且键盘/AT 可操作的 Rune 滑块；完整语音参数、模型目录/默认目录/浏览、麦克风；AI 字段即时保存、口令掩码、保存/删除语义；三条快捷键录制器；7 项新增交互测试。 |
+| `bcfda06` | 词库/官方源/PAT 完整控制与详情卡；YAML 驱动离线菜单预览、组件方案、排序/移除/待应用状态；详细诊断与 Explorer/TSF 操作；三态引擎页眉、按 egui 语义显示 toast；4 项新增测试。 |
 
-- 放弃另一会话遗留的 5 个已跟踪文件改动，`main` 从干净基线开始。
-- `imee-ai-host` 由无边框、固定尺寸、不在任务栏、始终置顶、每次居中定位的工具窗，改成带原生标题栏的普通可调整大小窗口：有最小化/最大化/关闭，任务栏有图标，不置顶，由 Windows 首次层叠摆放，记住用户拖动/缩放后的位置。
-- 关闭按钮（或 Esc）隐藏到托盘而不是杀进程；全局热键再次呼出同一个窗口。最小化时热键恢复而不是隐藏。
-- eframe 0.38 在隐藏/最小化时只跑 `logic` 不跑 `ui`。心跳、热键、流式结果轮询移到 `logic`，避免“最小化后被 supervisor 误判卡死并重启”。
-- 桌面隔离 QA 实测：普通态 `visible=True topmost=False toolwindow=False caption/thickframe/minbox/maxbox=True`；最小化 6.5 秒内 UI 心跳序号持续增长、进程存活；WM_CLOSE 后进程存活且窗口隐藏；再次热键恢复同一 HWND 和原几何位置。17 项 AI host 单元测试通过，已推送到 `origin/main`。
+最终报告与小幅外观清理随后单独提交，不把文档混入功能提交。
 
-### 3.2 新分支：Rune 替换
+## 4. 功能对齐清单
 
-- **AI host**：保留 provider、UIA 选区捕获、剪贴板图片读取/编码、稳定提交协议；把整个视图、状态模型、输入/快捷键与窗口生命周期移植到 Rune `El` / `TextEdit` / `AppSpec::poll`。
-  - Rune headless 测试与 Win32 实际窗口测试互补：前者快速看界面/状态，后者专门验证 `IsIconic`、前台、隐藏、心跳等 OS 行为。
-  - 原生语音文字写入从 egui 字符索引改为 Rune `TextEdit` 的 UTF-8 字节选区；新增/改写反向选区、Unicode 插入、无选区拒绝替换等测试。
-  - Ctrl+V 文本、Ctrl+Shift+V 强制图片、Ctrl+Enter 执行/中止、Enter 确认结果、Esc 隐藏等走 Rune `on_key_capture`；实际剪贴板图片粘贴未在本次中做真人级端到端验收。
-- **设置 GUI**：保留并复用 `main.rs` 中配置/部署/引擎/语音/更新/认证等业务代码，新增 `crates/imee-gui/src/rune_ui.rs` 作为纯 Rune 视图层。大文件被拆为“逻辑 + 视图”，比原来近 4000 行的 egui 单文件更容易按功能定位。
-  - 仅使用 `rune` facade 的 core 组件；没有引入 `rune-kit`，因此复选框、分段选择、步进按钮、卡片等由本应用自己组合，不把另一套未经验证的组件库风险叠加进来。
-  - `rfd` 仍用于系统文件夹选择对话框；它是原生文件对话框库，不是 egui 的一部分。
+### 4.1 全局与通用设置
 
-## 4. 验证证据
+- 三态页眉：在线绿、未就绪琥珀、未启动灰；引擎侧栏状态保持。
+- 保留 egui 行为边界：撤回 Rune 初版额外的 Ctrl+1..7 切页、无对应主题控件；toast 仅在原版显示它的页面出现。
+- CapsLock 开关写设置、广播、重新部署；快捷键总览、唤醒语音、显示 AI、AI 状态与任务标签。
 
-### 4.1 编译与测试
+### 4.2 万象词库与官方源
+
+- 路径实时编辑/重新检测/文件夹选择（保持 egui 的父目录起点与 toast 清理）；手动/自动来源提示。
+- 有效来源详情：已识别徽标、kind/edition、方案数、词典/Lua/语法模型 KPI、方案 chips、原生 Rime/递归 include/Lua/语法模型兼容性、逐条警告、词库保护说明。
+- 错误、空目录首次安装、没有记录等专用状态卡；部署按钮只在来源有效且不忙时可用，文案随忙碌切换。
+- 成功部署卡：耗时、librime 版本、真实试打候选 chip、Lua 状态、镜像复用/硬链接/复制统计、实时菜单入口提示。
+- 官方更新：12 个发行版详情、基础方案全部选项、小鹤 `flypy` 显示映射；`scheme_touched` 保护手动方案，切换发行版不误清错误。默认托管目录、检查版本、下载/安装、仅应用基础方案（含已安装/未安装标签）全部可达；保留 SHA/语法模型/已安装行、方案不匹配提示、更新可用原因或已是最新、官方源错误、任务状态。
+- GitHub PAT：掩码输入、Enter 提交、未保存/验证中/失败/已启用状态、仅保存后出现重新验证/删除、非空且空闲才可保存、内联成功红绿状态、配额/DPAPI/权限说明与令牌管理链接。业务仍复用原 `github_auth`。
+
+### 4.3 方案与菜单
+
+- 无目录时显示原版错误卡；有目录时未连引擎先按 `preview_menu` 的同一规则生成样式预览：启用列表首方案、开关标签/默认 reset/快捷键、方案行、开关 id/快捷键、页脚与离线提示。
+- 离线开关只展示，不发送动作；实时模型仍然点击非当前状态才发送 `SetSwitch`。
+- 列表包含所有组件方案；显示主/组件角色、名称/ID、开关数、编译来源；本地启用/上移/移除，等待应用标记，部署按钮需非空且空闲。只有应用部署时才写回，不在每次点击时偷偷持久化。
+
+### 4.4 外观与交互
+
+- 三套配色卡保留；候选大小是真正可拖动/键盘步进/可取消的 Rune slider，范围 80%–140%、步进 5%。
+- 预览跟随所选配色、缩放、注释开关；初始四候选、高亮首候选、实际字体族。系统字体通过 `Family::try_intern` 使用；导入私有字体通过 `Tx::add_font` 真实加载，错误/缺失文件有琥珀回退说明。
+- 字体选择器默认收起、可展开并过滤全部已安装字体（不再截断前 14 个）；恢复默认项、当前私有字体标记；导入按钮复制到安装目录并即时选中、广播。另保留菜单快捷键提示。
+
+### 4.5 语音输入
+
+- 启用、全局快捷键录制器（按钮显示实时配置；录制提示、Esc 取消、归一化保存/广播）。
+- 引擎自动/流式/SenseVoice、实际引擎说明、唤醒服务（忙禁用）、模型目录实时写入当前实际引擎字段、默认值恢复、原生目录选择。
+- 模型下载按引擎显示原版约 128/155 MiB 文案；麦克风测试仅启用且模型就绪且空闲时可用；模型状态卡显示真实 `status.message`、模型大小、词表、双引擎链路说明、任务与测试结果。
+- 识别语言、ITN；CPU 线程 1–16；等待开口 4–60 秒；软停顿 200–3000 ms；硬停顿 500–5000 ms（软停顿变化时保持至少 +250 ms）；单段上限 20–300 秒；RMS 0.002–0.08 **对数滑块**，步进 0.001；麦克风设备名去空白、空值存 `None`。全部变更即时保存/广播。
+
+### 4.6 AI 输入设置
+
+- 两条独立快捷键录制器；启用、兼容捕获、说明与安全文案、启动面板/唤醒语音。
+- 供应商/路由及本地与远程分支完整字段；URL/模型/API Key 标签、示例、指引、即时自动保存。
+- API Key 使用 Rune `TextEdit::secure()`：输入掩码、a11y 不暴露明文、不写设置；DPAPI 保存成功后清空但保留安全模式，删除按钮仅已保存时出现。错误/成功内联状态与 egui 一致。
+- 温度 0.0–1.2、步进 0.01；最大 Token 256–8192、步进 256；两者可拖动/键盘调整。恢复“统一入口与明确动作”动态说明卡与原状态条。
+
+### 4.7 运行诊断
+
+- 引擎启动/停止/刷新按 egui 条件禁用；任务就地显示；在线 pid/ready 与离线说明。
+- 配置/来源/运行库/共享数据；运行库失败为红色错误。最近部署显示耗时、方案、真实试打、选项组数、Lua、逐条警告/错误、日志文件提示；无记录专用文案。
+- TSF 独立卡片、HKCU 状态和安装脚本说明、按用户注册；打开配置/日志/万象源目录三个 Explorer 操作。撤回 Rune 初版额外的“复制诊断摘要”。
+
+### 4.8 AI host
+
+- 原有全部控件与业务动作保留：隐藏、重读选区、图片粘贴/缩略附件/移除、上下文/指令编辑、9 个明确动作 + 自定义、停止、复制/替换/插入/插入到光标后/重新生成、返回修改、复制部分结果。
+- 按键路由恢复边沿语义，避免按住 Ctrl+V 重复附图；普通 Ctrl+V 有文本时让 Rune 编辑器处理；强制 Ctrl+Shift+V 才在图文并存时优先图片。Enter 确认只在 Done；Alt+Enter 仍确认；长按 Enter/Ctrl+Enter 不重复确认或重启；Ctrl+Enter 运行中只取消一次，确保“停止生成”仍然是停止。这是对 egui 原实现自动重复边界的有意加固。
+- 原生 sink 的 Applied 与设置热刷新返回 dirty，保证隐藏/后台变更真正重绘；`Tx::window_visible()` 控制是否接受原生写入；隐藏请求后的短暂自身前台状态不会把逻辑 visibility 翻回。
+- 原生 Win32 恢复/置前桥保留，用于 Rune `focus` 不稳定及最小化情形。
+
+## 5. Agent 测试闭环：已提交、可直接复用
+
+### 5.1 进程内 headless Runtime（推荐）
 
 ```powershell
-cargo build --offline -p imee-ai-host -p imee-gui
-cargo test --offline -p imee-ai-host
+cargo test --offline -p imee-gui -p imee-ai-host
+cargo test --offline -p imee-gui rune_headless_tests -- --nocapture
 ```
 
-- 两个 Rune 二进制从官方 git 锁定的源码构建成功；最终增量构建重链约 9.2 秒。
-- `imee-ai-host` **17/17** 单元测试通过，包括文本/视觉多模态请求序列化、本地模拟 HTTP 流、剪贴板 DIB、PNG、原生写入等。
-- `cargo fmt --all` 通过；`git diff --check` 无空白错误。
-- 本次没有做 release/LTO 构建、完整设置 GUI 业务集成测试、真实 Rune IME 长句测试或全新空 Cargo 缓存冷构建的严格计时；下面的时间都应读作本机 debug 实验观测。
+- 设置测试通过 `App::new_for(AppPaths::new(tempdir))` 使用独立 home、设置、DPAPI 文件与命名管道；`App::new(spec).init(move || state).headless_runtime(...)` 运行生产 `view`、`rune_poll`、`on_key_capture`、`on_key_up_capture`。不读取/写入正式 `%LOCALAPPDATA%\Imee`，不启动真实部署或网络下载。
+- 普通 `rt.find("key")` 可测布局是否存在；`presented()` 得几何；`pointer_move/down/up`、`rt.key`、`rt.key_up`、`rt.paste`、`rt.click` 产生真实 Rune 输入；`rt.state` 与临时 home 的 `settings.json` 用于断言结果；`rt.accessibility_json()` 用于 UI 文案/掩码检查。
+- 测试视口高 2600 pt，专门让整套长页面控件无需滚动就逐个输入；这是测试操作便利，不声称生产窗口无需滚动。
+- 当前覆盖：七页与导航、真实系统字体加载/过滤/私有文件注册与回退；滑块指针跳转/拖动/Esc 取消/方向键步进/边界；真实 `TextEdit` 输入同步/持久化；AI 安全凭据保存删除；全部语音滑块与耦合约束；三条热键录制防重复；菜单离线 YAML 预览/组件/排序/待应用不落盘；官方源选择与手动方案保护；词库完整成功卡/诊断失败卡与 TSF 控件；AI 文本/视觉请求、DIB/PNG、原生编辑、按键边沿和刷新重绘。
+- AI host 的纯路由测试使用合成轮廓图像/DIB，不需要碰系统剪贴板；控制台无桌面依赖。
 
-### 4.2 Rune 的“零窗口”UI 验证闭环
-
-设置页逐个无窗口渲染：
+### 5.2 Rune CLI 脚本与截图/树（黑盒）
 
 ```powershell
-$env:IMEE_HOME = "$PWD\target\tmp\rune-gui-finalqa"   # 隔离配置，不写正式用户设置
-.\target\debug\imee.exe --snap target\tmp\general.png --size 1100x720 --scale 1 --page general
+$env:IMEE_HOME = "$PWD\target\tmp\my-isolated-qa"
+.\target\debug\imee.exe --script .\my-script.json --frames 40 --size 1100x900 --scale 1 `
+  --snap .\voice.png --tree .\voice.json
 ```
 
-| 页面 | 结果 | 观测墙钟（debug） |
-| --- | --- | --- |
-| 通用设置 | 退出 0，PNG/中文/布局正常 | 新进程首次约 2.04 s |
-| 万象词库 / 方案与菜单 / 外观与交互 / 语音输入 / AI 输入 / 运行诊断 | 全部退出 0，七页均成功产出 PNG | 每进程约 0.62–0.70 s |
+脚本格式来自 pinned Rune tooling，可通过导航节点点击后观察真实页面/持久化：
 
-再用纯数据脚本测试真实交互，而不是只看静态图：
-
-```powershell
-# 从通用设置启动，点击导航键 nav-06，渲染 40 帧并同时导出元素树
-.\target\debug\imee.exe --size 1100x720 --scale 1 --page general `
-  --script target\tmp\rune-script-nav.json --frames 40 `
-  --snap target\tmp\scripted.png --tree target\tmp\scripted-tree.json
+```json
+{"events":[{"t":0.10,"type":"tap","key":"nav-05","hold":0.03}]}
 ```
 
-- 最终截图确实从“通用设置”切到了“AI 输入”，树文件可机器检查。
-- 另一个脚本依次点击 `ai-temp-up` 两次和 `ai-provider-remote`，运行后隔离目录的 `settings.json` 真正变为 `provider=openai, temperature=0.45`，截图显示远程 API 表单与“OpenAI 兼容官方 API”选中态。
-- 该 40 帧脚本（含点击、切页、重绘、PNG、JSON 树）整进程墙钟 **0.94 s**；Rune 自报 GPU 初始化 132.8 ms、首帧 166.5 ms、其余帧 CPU p50 3.9 ms、p95 34.96 ms（debug）。这是框架诊断值，不是 release 性能基准。
-- AI host 的干净初始界面 headless PNG 一次成功，冷进程约 2.2 s；输出是 1580×1240 的真实 Rune 像素，而不是拼接的旧截图。
+Rune tooling 还支持 `click`、`move/down/up`、`drag {"key":"scale-slider","dx":...}`、`type {"text":"..."}`、`key {"name":"Enter","cmd":true}` 与 `focus_key`；`type` 写到当前焦点，须先 tap 输入框或 `focus_key`。本轮用它导出了本报告的语音、AI、诊断真实 PNG；所有脚本均退出 0。旧的 `ai-temp-up` 临时脚本已被真实滑块上的新键取代，不应继续引用。
 
-这正击中了之前的痛点：egui 时代需要“启动/恢复窗口 → 操作真实焦点/鼠标 → 等渲染 → 截图 → 肉眼看图/猜 AI 是否已完成”；Rune 把绝大多数 UI 回归变成**一个退出码 + 一张可 diff 的 PNG + 一棵可查询的树 + 脚本后的持久状态**，且完全可以在隔离 home 中跑，不抢用户桌面。虚拟时钟还能明确等待 40 帧或某个 mark，不存在“结果还没出来就截了上一帧”的竞态。
+### 5.3 原生 Windows 冒烟（不能由 headless 替代）
 
-### 4.3 实际桌面窗口没有被 headless 结论替代
+最终重编的 `imee-ai-host.exe` 用隔离 home、`--show` 启动后由 Win32 探针观察：
 
-对最终 Rune AI host 的 Win32 实测：
+- 类 `RuneWindow`，标题 `Imee AI`；`visible=True foreground=True`，普通非置顶窗口（`topmost=False toolwindow=False appwindow=True`，caption/thickframe/minbox/maxbox/sysmenu 均存在），外框 `(38,38)-(1245,1024)`。
+- 发 `WM_CLOSE` 后同一进程存活，同一 HWND `visible=False foreground=False`。
+- 再向隐藏热键线程发送打开消息后，同一 HWND `visible=True foreground=True`；进程存活并持续写健康文件；测试结束只终止本轮创建的自有 PID。
+- 这证明新 dirty/visibility/边沿改动没有破坏 Rune 原生窗口隐藏、热键重现和心跳。
 
-- 窗口类 `RuneWindow`；普通态 `visible=True, topmost=False, toolwindow=False, appwindow=True`，样式含 `caption/thickframe/minbox/maxbox/sysmenu`，前景正常。
-- 无 `--show` 预热时窗口不可见但心跳持续推进；热键后显示并取得前台；隐藏再呼出约 100 ms 内可见且在前台。
-- 最小化后 `iconic=True`，6.5 秒内健康序号从 42 增到 64，心跳年龄约 143 ms；热键从最小化恢复为 `iconic=False` 且取得前台。
-- 标题栏关闭走 WM_CLOSE 后窗口隐藏、进程仍存活；重开仍是同一窗口和几何位置。
-- **发现的真实问题**：Rune 自带的 focus 路径主要依赖 `AllowSetForegroundWindow+SetForegroundWindow`，而且对最小化窗口直接跳过。开始 Rune 版时热键只能把窗口变可见/恢复，不能可靠置前。我们在 AI host 内补了 `EnumWindows` 找自身 HWND、`ShowWindow(SW_RESTORE)`、`AttachThreadInput` 后置前/聚焦的 Windows 专属桥；这也说明“Rune 能画普通窗口”和“托盘常驻应用的热键激活体验与 egui 一样可靠”不是同一件事，必须实机测。
+## 6. 对齐边界（诚实声明）
 
-## 5. 诚实的功能边界
+1. **功能行为对齐，不是像素级复刻。** Rune 的字体回退、圆角、间距、自绘控件和滚动容器与 egui 不同；长下拉用可折叠/过滤的 Rune 列表、枚举用分段按钮，保留选项/行为但不追求逐控件相同绘制。截图是 Rune 真实渲染，不是 egui 对照图。
+2. **真实服务未在 Rune UI 上全链路人工验收。** 自动化真实执行了：本地构建/无窗口渲染/状态持久化/DPAPI/字体/按键/原生窗口生命周期；没有替用户实际下载 100+ MiB 模型、调用真实远程或 LM Studio 模型生成、用麦克风说话上屏、在真实 TSF 文档里插入 AI 结果或实战粘贴系统剪贴板图片。这些底层协议/逻辑已有原仓库单测，但替换 UI 后的最终端到端仍需在有人、有模型、有目标应用的环境做一次验收。
+3. **Rune 上游仍年轻且钉住 git rev。** 本次按源码实现并回归锁定 rev；未来更新 Rune 可能改变 API/字体/焦点/无障碍行为。未做 release/LTO 体积、冷缓存 CI 时间、RDP/WARP、多显示器混合 DPI、高对比度/Narrator 的完整发布验证。
+4. **保留 `main` 的 egui 稳定线。** `feat/rune-ui` 已具备完整功能对齐的替换候选；是否合并/发布应另行决定，不能把测试通过等同于可以删除回滚路径。
 
-### AI host
+## 7. 关键入口
 
-- 视图、布局、按钮、文本编辑、动作画面、流式预览轮询已转到 Rune；业务/provider 逻辑复用。
-- **没有在 Rune 版上重新用真实 LM Studio 模型完成端到端流式写作、真实语音口述写入、真实图片剪贴板粘贴/上屏。** 对应纯逻辑/协议单测通过，但替代 UI 框架后的完整人工验收仍需做。
-- 控件观感延续原来深色琥珀主题，字号/留白用 Rune 排版重建，不是逐像素相同。
-
-### 设置 GUI
-
-这是一个可用、可继续迭代的 Rune 移植，不是与旧 egui 3979 行逐控件完全等价：
-
-| 页面 | Rune 版已可用 | 相对旧版未搬完/不同之处 |
-| --- | --- | --- |
-| 通用设置 | CapsLock 开关、保存/广播/重新部署、快捷键总览、唤醒服务、启动 AI、状态提示 | 核心已对齐 |
-| 万象词库 | 路径编辑/系统文件夹选择、来源检查摘要、部署、引擎启停、TSF 注册、最近部署报告、官方版本列表/检查/下载安装入口、GitHub PAT 保存/校验/删除 | 官方“基础方案”目前只显示推导值，没有旧版完整方案选择器/专门应用方案按钮；来源错误/警告详情做了摘要化 |
-| 方案与菜单 | 实时模型方案选择、各开关具体状态点击并写回、方案启用切换、保存并部署、快捷键说明 | 无旧版离线样式预览动画/逐项菜单外观动画细节 |
-| 外观与交互 | 三套配色卡片、应用外观、候选大小 5% 步进调节、注释开关、字体过滤与选择、默认恢复、实时配色/字号预览 | 没有旧版第三方字体文件导入复制流程；预览用 Rune 界面字体示意，未真正把所选自定义字体加载进 Rune 预览；系统字体列表只展示前 14 个匹配项 |
-| 语音输入 | 启用开关、引擎选择、模型状态/目录、下载、唤醒服务、麦克风测试、语言提示、ITN、推理线程步进 | 没有旧版快捷键录制器（只显示当前配置值），没有全套数值滑块（软/硬停顿、最长音频、RMS、设备选择等由配置文件保持，Rune 页未逐项提供） |
-| AI 输入 | 启用/回退捕获开关、供应商切换、本地/远程 URL/模型可编辑、API Key 加密保存/删除、温度与最大 Token 步进、启动面板 | 没有旧版快捷键录制 UI、模型列表自动发现等高级交互；供应商设置需点“保存”落盘，部分 UI 配置在隔离环境验证 |
-| 运行诊断 | TSF/引擎状态、启动/停止/刷新、路径/运行库/最近部署摘要、复制诊断文本 | 信息做了精简，不包含旧版所有底层诊断字段的完整可视化 |
-
-因此“彻底替代 egui”在当前分支的准确含义是：**两个 UI 二进制的运行时和源码依赖已彻底换成 Rune，并在 Rune 上重建了可用界面与主要交互；旧版全部细节的 100% 功能对齐尚未完成。**
-
-## 6. 开发效率：体感与可解释的原因
-
-### 6.1 Rune 明显更快的地方
-
-1. **反馈周期数量级缩短。** 过去一次 UI 小改需要编译链接桌面程序、启动窗口、等真实 GPU/字体/配置、截图；Rune headless 单页 0.7 秒量级，一次脚本点击+状态写回+40 帧+PNG+树不到 1 秒。开发小功能时省下的是“每次确认”的固定成本。
-2. **测试不再依赖前台桌面状态。** headless 没窗口，不会出现截图截到旧画面、AI 流式输出未完成、另一个置顶窗口遮住或焦点被抢。测试隔离 home 也不会动正式 `%LOCALAPPDATA%\Imee`。
-3. **保留式视图强迫状态边界清晰。** `fn view(&S, &mut Cx) -> El` 是纯视图，mutations 在 handlers/poll；每个可交互节点有稳定 key，树可查询，适合自动化。继续维护时比继续往单个 egui 大函数里塞闭包更可控。
-4. **原生排版/字体开箱即用。** 本机中文在 Rune 默认的微软雅黑回退、加权、基线、卡片/圆角/抗锯齿上都清晰；没有为截图额外安装字体或拼 bitmap。Rune 自带的调试输出（节点数、glyph、实例、帧 CPU）也直接可见。
-5. **代码组织更愿意拆模块。** 设置逻辑与 Rune 视图分开；AI 的窗口桥、输入路由与 provider/捕获逻辑职责更清楚。调试时按 key/场景定位比按像素猜控件位置更稳定。
-
-### 6.2 Rune 仍然更慢、更费力的地方
-
-1. **迁移不是“换个渲染器”。** egui 是立即模式，业务状态/线程/UI 全夹在绘制代码中；Rune 是状态 + 声明式树 + 排队闭包。旧设置页 3979 行里大量 UI 需要重写，复用业务逻辑还要处理 `String` 与 Rune `TextEdit` 的桥接。真正耗时的是控件、键盘、表单、文件对话框、后台任务完成后的同步，而不是把 `ui.label` 换成 `text()`。
-2. **生态年轻、文档漂移。** 上游没有 release，README/旧调研对文本栈、窗口后端的部分描述落后于源码；API 名、字段、时机必须以钉住 rev 的源码为准。泛型 `.key`、`.on_change`、`App::on_close_request` 返回 `Defer`、`AppSpec::poll` 这类细节第一次写几乎必然要编译几轮。
-3. **core 不是 egui-kit。** Rune 的 `El` 核心很强，但旧 egui 现成的 `Slider`、`ComboBox`、富文本 `RichText` 组合没有同名直接替代；`rune-kit` 有更全控件，本次未采用，于是设置页里的滑块先做成了加减步进、字体下拉做成过滤按钮。要做成精致的高频拖拽 Slider/虚拟化下拉，需要更多组件层工作。
-4. **上游调试构建更重。** 本机 AI host debug 可执行文件从 egui 版约 39.9 MB 增到 Rune 版约 115.1 MB；首次 Rune 测试链接约 3 分 14 秒、设置程序首次链接约 2 分 17 秒（均有增量/缓存条件影响），而后续重链可降至数秒到三十秒量级。debug 体积不能代表 release（Rune 开启 devtools/headless/embedded fonts 等，release 应裁剪特性），但 CI 冷构建、链接内存和分发体积必须另行测。
-5. **OS 集成仍需少量平台专属工作。** 这次热键置前/最小化恢复就是具体例子。Rune 的自绘窗口和核心输入/渲染能力并不自动覆盖托盘常驻、无激活激活、后台心跳语义；这些部分最后仍是 Win32 探针抓出并修复。
-
-## 7. 建议
-
-1. **保留 `main` 的 egui 稳定线，保留 `feat/rune-ui` 为限时实验分支。** 不要因为 headless 截图快就在未补齐功能前直接发布替换。
-2. **把 Rune 的 headless 测试方式沉淀下来，哪怕最终不换 UI 框架。** 新业务视图先写可脚本驱动的状态、关键节点 key、隔离 home、稳定树/截图检查点；这比多截几张桌面图更有价值。
-3. 如果继续 Rune 分支，优先顺序：
-   - 补齐设置页的快捷键录制、候选字体真实加载/导入、完整语音数值项和方案选择；补相应 headless 交互测试进 CI。
-   - 在 Rune 版 AI 面板真实跑通 LM Studio 流式写作、语音上屏、图片粘贴；验证微软拼音/搜狗在 Rune `TextEdit` 中的组合、候选定位、Ctrl+Enter 不误触。
-   - 测 release 构建时间、二进增量、空闲/运行内存、DX12/WARP/RDP、多显示器 DPI、高对比度与 Narrator；建立升级 rev 的回归门槛。
-   - 把这次热键/窗口激活补丁做成有单元/集成测试的窄适配层，不散落在业务代码。
-4. **现在如何回答“开发效率有没有变快”：** 对于可 headless 的 UI 开发、修样式和验证状态，**明显更快、更可重复**；对于从零补齐一整套成熟桌面控件与生产特性，Rune 仍需要更多自研/组件层投入。它值得继续试用，但本次证据支持“更先进的 agent 开发闭环”，还不足以支持“立刻无条件废弃成熟的 egui 发布线”。
-
-## 8. 复现实验的关键入口
-
-- Rune 设置视图：`crates/imee-gui/src/rune_ui.rs`
-- 复用并保留的设置业务：`crates/imee-gui/src/main.rs`
-- Rune AI 面板：`crates/imee-ai-host/src/main.rs`
-- 全局热键 wake：`crates/imee-ai-host/src/hotkeys.rs`
-- 版本锁定：根 `Cargo.toml` 与 `Cargo.lock`
-- 图像证据：`assets/rune-settings-general.png`、`assets/rune-ai-panel.png`
-
-所有运行截图/脚本都使用本机隔离 `IMEE_HOME` 或 Rune 的 offscreen 模式；未改动用户正式设置、词库或已安装输入法。
+- 设置视图、控件、headless 测试：`crates/imee-gui/src/rune_ui.rs`
+- 设置业务/配置/平台调用与可注入构造：`crates/imee-gui/src/main.rs`
+- Rune AI host、路由与测试：`crates/imee-ai-host/src/main.rs`、`src/hotkeys.rs`
+- 版本锁：根 `Cargo.toml`、`Cargo.lock`
+- 最新截图：`assets/rune-voice-controls.png`、`assets/rune-ai-controls.png`、`assets/rune-library-parity.png`、`assets/rune-diagnostics-parity.png`；`rune-settings-general.png` 与 `rune-ai-panel.png` 是早期 PoC 证据，保留作历史对照。

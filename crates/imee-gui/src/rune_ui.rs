@@ -880,7 +880,7 @@ fn general_page(s: &App) -> El {
                         s.save_broadcast_and_deploy();
                     }),
                 )
-                .child(hint("开启（推荐）：每次按 CapsLock 在中文和英文直输间切换，对应 Rime 的 good_old_caps_lock: false。关闭：CapsLock 只控制大写，Shift 负责中英文切换。修改后由 Imee 生成托管补丁并重新部署。"))
+                .child(hint("开启（推荐）：每次按 CapsLock 在中文和英文直输间切换，对应 Rime 的 good_old_caps_lock: false。关闭：CapsLock 只控制大写，Shift 负责中英文切换。修改后由 Imee 自己生成托管补丁并重新部署，已打开的应用由引擎热加载，无需重装或重开应用。"))
                 .child(
                     text(format!(
                         "当前托管补丁：ascii_composer/good_old_caps_lock = {}",
@@ -927,8 +927,8 @@ fn general_page(s: &App) -> El {
     }
     if busy {
         body = body.child(
-            text(s.task_label.clone())
-                .font(label_style(12.0, 500.0))
+            text(format!("◌ {}", s.task_label))
+                .font(label_style(12.5, 500.0))
                 .color(accent()),
         );
     }
@@ -2433,21 +2433,10 @@ fn appearance_page(s: &App) -> El {
             c("#18322b"),
             palette == "jade",
         ));
-    let mut theme_choices = row().w_full().gap(7.0).flex_wrap();
-    for (id, label) in [("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
-        let selected = s.settings.appearance == id;
-        theme_choices =
-            theme_choices.child(choice(format!("theme-{id}"), label, selected).on_press(
-                move |s: &mut App, _tx: &mut Tx| {
-                    s.settings.appearance = id.to_string();
-                    s.save_and_broadcast();
-                },
-            ));
-    }
     let scale = s.settings.candidate_scale;
     let scale_row = slider_control(
         "scale-slider",
-        "候选窗大小（所有窗口统一） · 80%–140%，步进 5%",
+        "拖动或使用方向键调整 · 80%–140%，步进 5%",
         scale,
         0.8,
         1.4,
@@ -2738,9 +2727,6 @@ fn appearance_page(s: &App) -> El {
                 .gap(10.0)
                 .child(section("候选窗配色"))
                 .child(palettes)
-                .child(section("设置应用外观"))
-                .child(theme_choices)
-                .child(el().h(4.0))
                 .child(section("候选窗大小（所有窗口统一）"))
                 .child(scale_row)
                 .child(hint("100% 为统一的紧凑物理像素基准（正文 22px、注释 12.5px）；这里只使用你的全局缩放，不再因某个窗口是 150% DPI 而隐性放大。调整保存后，正在显示的独立候选窗会立即按相同比例重排，其余已迁移窗口共享同一设置。"))
