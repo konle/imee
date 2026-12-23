@@ -292,12 +292,6 @@ impl App {
         self.start_deploy();
     }
 
-    fn inspect_current_path(&mut self) {
-        self.path_text = self.path_edit.text.clone();
-        self.inspection = inspect_source(&PathBuf::from(self.path_text.trim().trim_matches('"')))
-            .map_err(|e| e.to_string());
-    }
-
     pub(super) fn launch_ai_panel(&mut self) {
         unsafe {
             if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
@@ -690,11 +684,15 @@ fn banner(msg: &str, ok: bool, soft: bool) -> El {
         )
 }
 
-fn page_header(title: &'static str, subtitle: &'static str, running: bool) -> El {
-    let (status, bgc, fg) = if running {
-        ("● 引擎在线", green_soft(), green())
-    } else {
-        ("● 引擎未启动", amber_soft(), amber())
+fn page_header(
+    title: &'static str,
+    subtitle: &'static str,
+    ping: Option<&(u32, bool, String)>,
+) -> El {
+    let (status, bgc, fg) = match ping {
+        Some((_, true, _)) => ("● 引擎在线", green_soft(), green()),
+        Some((_, false, _)) => ("● 引擎未就绪", amber_soft(), amber()),
+        None => ("○ 引擎未启动", secondary_bg(), muted()),
     };
     row()
         .w_full()
@@ -863,7 +861,7 @@ fn general_page(s: &App) -> El {
         .child(page_header(
             "通用设置",
             "跨模块行为集中管理：每个设置项都有稳定标识、默认值与明确的生效方式。",
-            s.ping.is_some(),
+            s.ping.as_ref(),
         ))
         .child(panel(
             col()
@@ -937,490 +935,1419 @@ fn general_page(s: &App) -> El {
     body
 }
 
-fn library_page(s: &App) -> El {
-    let running = s.ping.is_some();
-    let busy = s.task_rx.is_some();
-    let mut body = col()
+fn library_path_changed(s: &mut App, _tx: &mut Tx) {
+    s.path_text = s.path_edit.text.clone();
+    s.toast = None;
+    if !s.path_text.is_empty() {
+        s.need_inspect = false;
+        s.inspection =
+            inspect_source(&PathBuf::from(s.path_text.trim())).map_err(|error| error.to_string());
+    } else {
+        s.need_inspect = true;
+    }
+}
+
+fn library_path_submitted(s: &mut App, _tx: &mut Tx) {
+    s.path_text = s.path_edit.text.clone();
+    s.need_inspect = false;
+    s.inspection =
+        inspect_source(&PathBuf::from(s.path_text.trim())).map_err(|error| error.to_string());
+}
+
+fn library_default_hint() -> String {
+    std::env::var("APPDATA")
+        .map(|path| PathBuf::from(path).join("Rime").display().to_string())
+        .unwrap_or_default()
+}
+
+fn upstream_option(key: String, title: String, subtitle: String, selected: bool) -> El {
+    let base = col()
+        .key(key)
+        .role("button")
+        .label(format!("{title} — {subtitle}"))
+        .focusable(true)
+        .press_on_return()
         .w_full()
-        .gap(14.0)
-        .child(page_header(
-            "万象词库",
-            "只读检查词库来源，部署到 Imee 自己的隔离镜像，再用真实 Rime 试打验证。源目录永不修改。",
-            running,
-        ))
-        .child(panel(
-            col()
+        .gap(2.0)
+        .padding(9.0)
+        .radius(7.0)
+        .fill(if selected {
+            accent_soft()
+        } else {
+            c("#fbf8f3")
+        })
+        .border(1.0, if selected { accent() } else { line() });
+    base.child(
+        text(title)
+            .font(label_style(12.5, if selected { 650.0 } else { 500.0 }))
+            .color(if selected { accent() } else { ink() }),
+    )
+    .child(
+        text(subtitle)
+            .font(label_style(11.0, 400.0))
+            .color(muted())
+            .w_full()
+            .wrap(),
+    )
+}
+
+fn stat_tile(title: &'static str, value: String, subtitle: String, accent_color: Color) -> El {
+    col()
+        .grow(1.0)
+        .min_w(150.0)
+        .gap(3.0)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(bg())
+        .border(1.0, line())
+        .child(text(title).font(label_style(11.5, 500.0)).color(muted()))
+        .child(
+            text(value)
+                .font(label_style(23.0, 700.0))
+                .color(accent_color),
+        )
+        .child(
+            text(subtitle)
+                .font(label_style(11.0, 400.0))
+                .color(muted())
+                .wrap(),
+        )
+}
+
+fn inspection_panel(info: &SourceInspection) -> El {
+    let counts = &info.counts;
+    let mut card_el = col()
+        .key("library-inspection-card")
+        .w_full()
+        .gap(11.0)
+        .child(
+            row()
                 .w_full()
-                .gap(9.0)
-                .child(section("万象来源目录"))
-                .child(
-                    text_input(&s.path_edit, label_style(14.0, 400.0))
-                        .key("library-path")
-                        .label("万象词库目录")
-                        .w_full()
-                        .h(40.0)
-                        .single_line()
-                        .padding(10.0)
-                        .radius(8.0)
-                        .fill(c("#fbf8f3"))
-                        .color(ink())
-                        .placeholder("选择或粘贴万象词库根目录…", muted())
-                        .caret_color(accent())
-                        .on_edit(|s: &mut App| &mut s.path_edit)
-                        .on_input_change(sync_input),
-                )
+                .gap(10.0)
+                .items_center()
+                .flex_wrap()
                 .child(
                     row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(button("library-browse", "选择文件夹…").on_press(
-                            |s: &mut App, _tx: &mut Tx| {
-                                let existing =
-                                    PathBuf::from(s.path_text.trim().trim_matches('"'));
-                                let mut dialog = rfd::FileDialog::new().set_title("选择万象词库目录");
-                                if existing.is_dir() {
-                                    dialog = dialog.set_directory(&existing);
-                                }
-                                if let Some(folder) = dialog.pick_folder() {
-                                    s.path_text = folder.display().to_string();
-                                    s.path_edit = TextEdit::new(s.path_text.clone());
-                                    s.inspect_current_path();
-                                }
-                            },
-                        ))
-                        .child(
-                            button("library-inspect", "重新检查来源").on_press(
-                                |s: &mut App, _tx: &mut Tx| {
-                                    s.inspect_current_path();
-                                    s.refresh();
-                                    s.toast = Some(("已重新检查来源与运行时。".into(), true));
-                                },
-                            ),
-                        ),
-                ),
-        ));
-    match &s.inspection {
-        Ok(info) if info.valid => {
-            let counts = &info.counts;
-            body = body.child(panel(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(section("来源检查"))
-                    .child(banner(
-                        &format!("已识别 {} · {}", info.kind, info.edition),
-                        info.ready,
-                        true,
+                        .w_fit()
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(green_soft())
+                        .child(text("已识别").font(label_style(12.0, 650.0)).color(green())),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        info.kind,
+                        if info.edition.is_empty() {
+                            "通用 Rime"
+                        } else {
+                            &info.edition
+                        }
                     ))
+                    .font(label_style(13.5, 600.0))
+                    .color(ink()),
+                )
+                .child(
+                    text(format!("{} 个 Rime 方案", counts.schema_files))
+                        .font(label_style(12.0, 500.0))
+                        .color(muted())
+                        .grow(1.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(9.0)
+                .flex_wrap()
+                .child(stat_tile(
+                    "方案文件",
+                    counts.schema_files.to_string(),
+                    "*.schema.yaml".into(),
+                    navy(),
+                ))
+                .child(stat_tile(
+                    "词典文件",
+                    counts.dict_files.to_string(),
+                    format!("{:.1} MiB · dicts/", counts.dict_bytes as f64 / 1048576.0),
+                    accent(),
+                ))
+                .child(stat_tile(
+                    "Lua 扩展",
+                    counts.lua_files.to_string(),
+                    if counts.has_lua_dir {
+                        "lua/ 已就绪".into()
+                    } else {
+                        "未发现 lua/".into()
+                    },
+                    if counts.has_lua_dir { green() } else { amber() },
+                ))
+                .child(stat_tile(
+                    "语法模型",
+                    counts.grammar_files.to_string(),
+                    if counts.grammar_files == 0 {
+                        "未发现 .gram".into()
+                    } else {
+                        format!(
+                            "{:.1} MiB · {}",
+                            counts.grammar_bytes as f64 / 1048576.0,
+                            counts
+                                .grammar_names
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| ".gram".into())
+                        )
+                    },
+                    if counts.grammar_files > 0 {
+                        green()
+                    } else {
+                        amber()
+                    },
+                )),
+        )
+        .child(
+            text("已发现方案")
+                .font(label_style(13.0, 650.0))
+                .color(ink()),
+        );
+    if info.schemas.is_empty() {
+        card_el = card_el.child(hint("未发现可列出的方案。"));
+    } else {
+        let mut chips = row().w_full().gap(7.0).flex_wrap();
+        for schema in &info.schemas {
+            let label = if schema.switches > 0 {
+                format!("{} · {} 组开关", schema.name, schema.switches)
+            } else {
+                schema.name.clone()
+            };
+            chips = chips.child(
+                row()
+                    .w_fit()
+                    .px(9.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(if schema.role == "primary" {
+                        accent_soft()
+                    } else {
+                        bg()
+                    })
+                    .border(1.0, line())
                     .child(
-                        text(format!(
-                            "方案 {} 个  ·  词库 {} 个（{:.1} MiB）  ·  Lua {} 个  ·  语法模型 {} 个{}  ·  总计 {:.1} MiB",
-                            info.schemas.len(),
-                            counts.dict_files,
-                            counts.dict_bytes as f64 / 1048576.0,
-                            counts.lua_files,
-                            counts.grammar_files,
-                            if counts.grammar_files > 0 { "（已就绪）" } else { "（未找到）" },
-                            counts.total_source_bytes as f64 / 1048576.0,
-                        ))
-                        .font(label_style(13.0, 450.0))
-                        .color(ink())
-                        .wrap(),
+                        text(label)
+                            .font(label_style(
+                                11.5,
+                                if schema.role == "primary" {
+                                    600.0
+                                } else {
+                                    450.0
+                                },
+                            ))
+                            .color(if schema.role == "primary" {
+                                accent()
+                            } else {
+                                muted()
+                            }),
+                    ),
+            );
+        }
+        card_el = card_el.child(chips);
+    }
+    if info.is_wanxiang {
+        let tags = [
+            ("原生 Rime 语法", true),
+            ("递归 __include / __patch", true),
+            ("Lua 扩展", counts.has_lua_dir),
+            ("语法模型", counts.grammar_files > 0),
+        ];
+        let mut compatibility = row().w_full().gap(7.0).flex_wrap();
+        for (label, ok) in tags {
+            compatibility = compatibility.child(
+                row()
+                    .w_fit()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(if ok { green_soft() } else { amber_soft() })
+                    .child(
+                        text(format!("{} {label}", if ok { "●" } else { "○" }))
+                            .font(label_style(11.0, 550.0))
+                            .color(if ok { green() } else { amber() }),
+                    ),
+            );
+        }
+        card_el = card_el.child(compatibility);
+    }
+    for warning in &info.warnings {
+        card_el = card_el.child(banner(warning, false, true));
+    }
+    card_el.child(hint("词库保护：万象源目录只读；Imee 在独立数据目录生成工作副本、写入方案菜单补丁并编译。大型词典、OpenCC 与语法模型在同盘时优先硬链接，不复制也不改动源文件。"))
+}
+
+fn library_success_card(report: &DeployReport, live_menu: Option<&MenuModel>) -> El {
+    let mut card_el = col().key("library-success-card").w_full().gap(9.0).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .flex_wrap()
+            .child(
+                row()
+                    .w_fit()
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(green_soft())
+                    .child(
+                        text("部署成功")
+                            .font(label_style(12.0, 650.0))
+                            .color(green()),
+                    ),
+            )
+            .child(
+                text(format!(
+                    "耗时 {:.1} 秒  ·  librime {}",
+                    report.duration_ms as f64 / 1000.0,
+                    report
+                        .probe
+                        .as_ref()
+                        .map(|probe| probe.version.as_str())
+                        .unwrap_or("-")
+                ))
+                .font(label_style(12.0, 450.0))
+                .color(muted()),
+            ),
+    );
+    if let Some(probe) = &report.probe {
+        let mut sample = row().w_full().gap(8.0).items_center().flex_wrap().child(
+            text(format!("实时试打  {}", probe.sample_input))
+                .font(label_style(12.0, 450.0))
+                .color(muted()),
+        );
+        for (index, candidate) in probe.candidates.iter().enumerate() {
+            let first = index == 0;
+            sample = sample.child(
+                row()
+                    .w_fit()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(if first { accent() } else { bg() })
+                    .child(
+                        text(format!("{}. {}", index + 1, candidate))
+                            .font(label_style(
+                                if first { 16.0 } else { 13.5 },
+                                if first { 700.0 } else { 450.0 },
+                            ))
+                            .color(if first { white() } else { ink() }),
+                    ),
+            );
+        }
+        sample = sample.child(
+            row()
+                .w_fit()
+                .px(9.0)
+                .py(5.0)
+                .radius(5.0)
+                .fill(if probe.lua_loaded {
+                    green_soft()
+                } else {
+                    amber_soft()
+                })
+                .child(
+                    text(if probe.lua_loaded {
+                        "Lua 正常 · /wx 有响应"
+                    } else {
+                        "Lua 未确认"
+                    })
+                    .font(label_style(11.5, 650.0))
+                    .color(if probe.lua_loaded { green() } else { amber() }),
+                ),
+        );
+        card_el = card_el.child(sample);
+    }
+    card_el = card_el.child(el().w_full().h(1.0).fill(line())).child(
+        text(format!(
+            "已启用：{}  ·  镜像 {} 个文件（复用 {}，硬链接 {}，复制 {}）",
+            report.enabled_schemas.join("、"),
+            report.mirror.total_files,
+            report.mirror.reused_files,
+            report.mirror.linked_files,
+            report.mirror.copied_files
+        ))
+        .font(label_style(12.0, 450.0))
+        .color(muted())
+        .w_full()
+        .wrap(),
+    );
+    if let Some(menu) = live_menu {
+        card_el = card_el.child(
+            text(format!(
+                "实时菜单：{} 个方案入口 · {} 组方案开关由 YAML 生成  ·  按 Ctrl+` 或右键候选窗呼出",
+                menu.schemas.len(),
+                menu.switches.len()
+            ))
+            .font(label_style(12.0, 500.0))
+            .color(green())
+            .w_full()
+            .wrap(),
+        );
+    }
+    card_el
+}
+
+fn library_upstream_card(s: &App) -> El {
+    let busy = s.task_rx.is_some();
+    let source_dir = PathBuf::from(s.path_text.trim().trim_matches('"'));
+    let managed = load_managed(&source_dir).ok().flatten();
+    let installed_scheme = managed.as_ref().and_then(|install| install.scheme.clone());
+    let scheme_mismatch = managed
+        .as_ref()
+        .is_some_and(|_| installed_scheme.as_deref() != Some(s.scheme.as_str()));
+    let edition_label = imee_core::upstream::edition(&s.edition)
+        .map(|edition| edition.label)
+        .unwrap_or("选择官方发行版本");
+    let edition_detail = imee_core::upstream::edition(&s.edition)
+        .map(|edition| edition.detail)
+        .unwrap_or("请选择一个官方版本以查看说明。");
+    let mut card_el = col()
+        .key("upstream-card")
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(9.0)
+                .items_center()
+                .flex_wrap()
+                .child(section("官方万象词库 · 下载与更新"))
+                .child(if managed.is_some() {
+                    row()
+                        .w_fit()
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(green_soft())
+                        .child(text("Imee 托管").font(label_style(11.5, 650.0)).color(green()))
+                } else {
+                    el().h(0.0)
+                }),
+        )
+        .child(hint("唯一上游：github.com/amzxyz/rime-wanxiang 的 GitHub Releases。方案包与必装 LTS 语法模型都会校验固定大小与 SHA-256；下载的发行包不执行任何脚本。"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(text("官方发行版本").font(label_style(12.5, 500.0)).color(ink()))
+                .child(
+                    button(
+                        "upstream-edition-toggle",
+                        format!("{edition_label}  {}", if s.edition_picker_open { "▴" } else { "▾" }),
                     )
-                    .child(hint(info.warnings.join(" · ")))
-                ,
-            ));
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.edition_picker_open = !s.edition_picker_open;
+                        s.scheme_picker_open = false;
+                    }),
+                )
+                .child(text("基础双拼方案").font(label_style(12.5, 500.0)).color(ink()))
+                .child(
+                    button(
+                        "upstream-scheme-toggle",
+                        format!(
+                            "{}  {}",
+                            if s.scheme == "小鹤双拼" { "小鹤双拼（flypy）" } else { s.scheme.as_str() },
+                            if s.scheme_picker_open { "▴" } else { "▾" }
+                        ),
+                    )
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.scheme_picker_open = !s.scheme_picker_open;
+                        s.edition_picker_open = false;
+                    }),
+                ),
+        );
+    if s.edition_picker_open {
+        let mut list = col()
+            .key("upstream-edition-list")
+            .w_full()
+            .max_h(250.0)
+            .gap(4.0)
+            .padding(7.0)
+            .radius(8.0)
+            .fill(c("#fbf6ee"))
+            .border(1.0, line())
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for (index, edition) in EDITIONS.iter().enumerate() {
+            let id = edition.id;
+            let suggested = suggested_scheme(id).to_string();
+            list = list.child(
+                upstream_option(
+                    format!("upstream-edition-choice-{index}"),
+                    edition.label.to_string(),
+                    edition.detail.to_string(),
+                    s.edition == id,
+                )
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.edition = id.to_string();
+                    // A manually chosen base scheme survives edition changes.
+                    if !s.scheme_touched {
+                        s.scheme = suggested.clone();
+                    }
+                    s.edition_picker_open = false;
+                }),
+            );
         }
-        Ok(info) => {
-            let mut details = info.errors.join("\n");
-            if details.is_empty() {
-                details = "目录尚未就绪，请检查路径或补充语法模型。".into();
-            }
-            body = body.child(panel(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(section("来源检查"))
-                    .child(banner(&format!("还不能部署：{}", details), false, true))
-                    .child(hint(format!("当前路径：{}", s.path_text))),
-            ));
+        card_el = card_el.child(list);
+    }
+    if s.scheme_picker_open {
+        let mut list = col()
+            .key("upstream-scheme-list")
+            .w_full()
+            .max_h(230.0)
+            .gap(4.0)
+            .padding(7.0)
+            .radius(8.0)
+            .fill(c("#fbf6ee"))
+            .border(1.0, line())
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for (index, scheme) in INPUT_SCHEMES.iter().enumerate() {
+            let chosen = *scheme;
+            let display = if chosen == "小鹤双拼" {
+                "小鹤双拼（flypy）"
+            } else {
+                chosen
+            };
+            list = list.child(
+                upstream_option(
+                    format!("upstream-scheme-choice-{index}"),
+                    display.to_string(),
+                    if chosen == "小鹤双拼" {
+                        "双拼基础方案（flypy）".into()
+                    } else {
+                        "双拼基础方案".into()
+                    },
+                    s.scheme == chosen,
+                )
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.scheme = chosen.to_string();
+                    s.scheme_touched = true;
+                    s.scheme_picker_open = false;
+                }),
+            );
         }
-        Err(error) => {
-            body = body.child(panel(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(section("来源检查"))
-                    .child(banner(error, false, true)),
-            ));
-        }
+        card_el = card_el.child(list);
     }
     let mut actions = row()
         .w_full()
         .gap(8.0)
         .flex_wrap()
+        .items_center()
         .child(
-            primary("library-deploy", "部署到隔离工作区并验证")
-                .on_press(|s: &mut App, _tx: &mut Tx| s.start_deploy()),
+            button("upstream-use-default", "使用默认托管目录")
+                .disabled(busy)
+                .opacity(if busy { 0.45 } else { 1.0 })
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    let directory = default_managed_dir(&s.paths.home);
+                    let text = directory.display().to_string();
+                    s.path_text = text.clone();
+                    s.path_edit.replace_text(text);
+                    s.need_inspect = false;
+                    s.inspection = inspect_source(&directory).map_err(|error| error.to_string());
+                    s.toast = Some((
+                        format!(
+                            "已选择默认托管目录 {}。可检查官方版本或直接下载安装。",
+                            directory.display()
+                        ),
+                        true,
+                    ));
+                }),
         )
         .child(
-            button("library-start", "启动引擎")
-                .on_press(|s: &mut App, _tx: &mut Tx| s.start_engine()),
-        )
-        .child(
-            button("library-stop", "停止引擎")
-                .on_press(|s: &mut App, _tx: &mut Tx| s.stop_engine()),
-        )
-        .child(
-            button("library-register", "注册 TSF 组件")
-                .on_press(|s: &mut App, _tx: &mut Tx| s.register_tsf()),
-        )
-        .child(
-            button("library-refresh", "刷新状态").on_press(|s: &mut App, _tx: &mut Tx| {
-                s.refresh();
-                s.toast = Some(("状态已刷新。".into(), true));
-            }),
-        );
-    body = body.child(panel(
-        col()
-            .w_full()
-            .gap(9.0)
-            .child(section("部署与引擎"))
-            .child(hint(format!(
-                "Rime 运行库：{} · {}",
-                if s.runtime.is_ok() {
-                    "已就绪"
-                } else {
-                    "不可用"
-                },
-                if running {
-                    "引擎在线"
-                } else {
-                    "引擎未运行"
-                }
-            )))
-            .child(actions),
-    ));
-    if busy {
-        body = body.child(banner(&s.task_label, true, true));
-    }
-    if let Some(report) = &s.report {
-        let probe = report
-            .probe
-            .as_ref()
-            .map(|p| format!("试打「{}」→ {}", p.sample_input, p.candidates.join(" / ")))
-            .unwrap_or_else(|| "未包含试打结果".into());
-        body = body.child(panel(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section("最近一次部署"))
-                .child(banner(
-                    &format!(
-                        "{} · {} ms · 方案 {}",
-                        if report.success {
-                            "部署成功"
-                        } else {
-                            "部署失败"
-                        },
-                        report.duration_ms,
-                        report.enabled_schemas.join(", ")
-                    ),
-                    report.success,
-                    false,
-                ))
-                .child(hint(probe)),
-        ));
-    }
-    // Official upstream management.
-    let mut upstream = col()
-        .w_full()
-        .gap(9.0)
-        .child(section("官方万象下载与更新"))
-        .child(hint(
-            "从万象官方 Release 校验并安装托管版本；保留用户修改，不覆盖只读原始目录。",
-        ));
-    let mut editions = row().w_full().gap(7.0).flex_wrap();
-    for edition in EDITIONS {
-        let id = edition.id.to_string();
-        let selected = s.edition == id;
-        editions = editions.child(
-            choice(format!("edition-{id}"), edition.label, selected).on_press(
-                move |s: &mut App, _tx: &mut Tx| {
-                    s.edition = id.clone();
-                    s.scheme_touched = false;
-                    s.scheme = suggested_scheme(&s.edition).to_string();
-                    s.upstream_error = None;
-                },
-            ),
-        );
-    }
-    upstream = upstream.child(editions).child(hint(format!(
-        "基础方案：{} · {}",
-        s.scheme,
-        INPUT_SCHEMES.join(" / ")
-    )));
-    let upstream_buttons = row()
-        .w_full()
-        .gap(8.0)
-        .flex_wrap()
-        .child(
-            button("upstream-check", "检查官方最新版")
+            button("upstream-check", "检查官方最新版本")
+                .disabled(busy)
+                .opacity(if busy { 0.45 } else { 1.0 })
                 .on_press(|s: &mut App, _tx: &mut Tx| s.start_upstream_check()),
         )
         .child(
-            primary("upstream-install", "下载 / 安装所选版本")
-                .on_press(|s: &mut App, _tx: &mut Tx| s.start_upstream_install()),
+            primary(
+                "upstream-install",
+                if managed.is_some() {
+                    "从官方下载更新"
+                } else {
+                    "从官方下载并安装"
+                },
+            )
+            .disabled(busy)
+            .opacity(if busy { 0.45 } else { 1.0 })
+            .on_press(|s: &mut App, _tx: &mut Tx| s.start_upstream_install()),
         );
-    upstream = upstream.child(upstream_buttons);
+    if managed.is_some() {
+        actions = actions.child(
+            button(
+                "upstream-apply-scheme",
+                if installed_scheme.as_deref() == Some(s.scheme.as_str()) {
+                    "重新应用基础方案"
+                } else {
+                    "仅应用基础方案到本地"
+                },
+            )
+            .disabled(busy)
+            .opacity(if busy { 0.45 } else { 1.0 })
+            .on_press(|s: &mut App, _tx: &mut Tx| s.start_apply_scheme()),
+        );
+    }
+    card_el = card_el.child(actions);
+    card_el = card_el.child(
+        text(format!("{edition_label}：{edition_detail}"))
+            .font(label_style(12.0, 500.0))
+            .color(ink())
+            .wrap(),
+    );
+    card_el = card_el.child(hint("建议选择默认托管目录或一个全新的目标目录。已有个人配置（例如 AppData\\Roaming\\Rime）不会被覆盖或改写；升级时保留你修改过的官方文件，其余文件按官方版本更新。"));
+    if let Some(install) = &managed {
+        card_el = card_el.child(
+            text(format!(
+                "已安装：{} · {} · 基础方案：{} · 发布于 {} · 语法模型 {}（{:.1} MiB）",
+                imee_core::upstream::edition(&install.edition)
+                    .map(|edition| edition.label)
+                    .unwrap_or(&install.edition),
+                install.release_tag,
+                install
+                    .scheme
+                    .as_deref()
+                    .unwrap_or("尚未初始化（0.1.9 旧配置）"),
+                install
+                    .published_at
+                    .get(..10)
+                    .unwrap_or(&install.published_at),
+                install.grammar_tag,
+                install.grammar_size as f64 / 1048576.0
+            ))
+            .font(label_style(12.0, 500.0))
+            .color(green())
+            .w_full()
+            .wrap(),
+        );
+    }
+    if scheme_mismatch {
+        card_el = card_el.child(
+            text(format!("基础方案「{}」尚未写入当前托管安装。点击「仅应用基础方案到本地」只会把基础映射写入自定义配置并重新部署，不会联网或重新下载；也可以直接下载官方更新。", s.scheme))
+                .font(label_style(12.0, 550.0))
+                .color(amber())
+                .w_full()
+                .wrap(),
+        );
+    }
+    card_el = card_el.child(hint("提示：官方 Pro 包名里的“自然码辅助码／小鹤辅助码”指辅助码词典；官方完整包默认基础映射为自然码。若你用的小鹤双拼，请在基础方案选择并应用小鹤：例如「给/gei = gw」「挂/gua = gx」；自然码下则为「给 = gz」「挂 = gw」。"));
     if let Some(release) = &s.upstream_release {
-        upstream = upstream.child(banner(
-            &format!(
-                "官方万象最新稳定版：{}（{}）",
+        card_el = card_el.child(
+            text(format!(
+                "官方最新稳定版：{} · 发布于 {} · 必装 LTS 语法模型 {:.1} MiB（已校验 SHA-256）",
                 release.tag,
                 release
                     .published_at
-                    .get(0..10)
-                    .unwrap_or(&release.published_at)
-            ),
-            true,
-            true,
-        ));
+                    .get(..10)
+                    .unwrap_or(&release.published_at),
+                release.grammar.size as f64 / 1048576.0
+            ))
+            .font(label_style(12.0, 550.0))
+            .color(navy())
+            .w_full()
+            .wrap(),
+        );
+        if managed.is_some() {
+            match imee_core::upstream::update_status(&source_dir, release) {
+                Ok(Some(status)) if status.update_available => {
+                    card_el = card_el.child(
+                        text(format!("发现更新：{}", status.reasons.join("；")))
+                            .font(label_style(12.0, 600.0))
+                            .color(accent())
+                            .w_full()
+                            .wrap(),
+                    );
+                }
+                Ok(Some(_)) => {
+                    card_el = card_el.child(
+                        text("已安装版本与官方最新版及语法模型摘要一致，无需更新。")
+                            .font(label_style(12.0, 550.0))
+                            .color(green())
+                            .w_full()
+                            .wrap(),
+                    );
+                }
+                _ => {}
+            }
+        }
     }
     if let Some(error) = &s.upstream_error {
-        upstream = upstream.child(banner(error, false, true));
-    }
-    upstream = upstream
-        .child(hint(
-            "GitHub 令牌（可选，DPAPI 加密保存在当前 Windows 用户下；不会写入设置或日志）",
-        ))
-        .child(
-            text_input(&s.github_token_edit, label_style(13.5, 400.0))
-                .key("github-token")
-                .label("GitHub Personal Access Token")
+        card_el = card_el.child(
+            text(format!("官方源：{error}"))
+                .key("upstream-error")
+                .font(label_style(12.0, 500.0))
+                .color(red())
                 .w_full()
-                .h(38.0)
-                .single_line()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(c("#fbf8f3"))
-                .color(ink())
-                .placeholder("github_pat_… 或 ghp_…（可选）", muted())
-                .caret_color(accent())
-                .on_edit(|s: &mut App| &mut s.github_token_edit)
-                .on_input_change(sync_input),
+                .wrap(),
+        );
+    }
+    let upstream_activity = busy
+        && (s.task_label.contains("官方")
+            || s.task_label.contains("基础方案")
+            || s.task_label.contains("托管目录"));
+    if upstream_activity {
+        card_el = card_el.child(
+            text(format!("◌ {}", s.task_label))
+                .font(label_style(12.0, 550.0))
+                .color(accent()),
+        );
+    }
+    panel(card_el)
+}
+
+fn github_token_panel(s: &App) -> El {
+    let busy = s.task_rx.is_some();
+    let saved = s.github_token_saved;
+    let verifying = busy && s.task_label.contains("GitHub PAT");
+    let verify_failed = matches!(&s.github_token_status, Some((_, false)));
+    let (state_text, state_color) = if saved && verifying {
+        ("● 令牌已保存 · 正在向 GitHub 验证…", accent())
+    } else if saved && verify_failed {
+        ("● 令牌已保存 · 上次在线验证未通过", amber())
+    } else if saved {
+        ("● 已启用 PAT 鉴权 · 加密已保存", green())
+    } else {
+        ("● 当前匿名访问 · 60 次/小时/IP，共享出口容易限流", amber())
+    };
+    let can_save = !busy && !s.github_token_input.trim().is_empty();
+    let mut panel_el = col()
+        .key("github-token-panel")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(state_text)
+                .key("github-token-state")
+                .font(label_style(12.0, 600.0))
+                .color(state_color),
         )
+        .child(hint("GitHub PAT 完全可选：匿名访问官方 Releases 为 60 次/小时/IP；保存细粒度或经典令牌后提升到 5,000 次/小时并可下载 Release 资产。令牌用 Windows DPAPI 按当前用户加密，不写入 settings.json、日志、命令行或安装包。"))
         .child(
             row()
                 .w_full()
                 .gap(8.0)
                 .flex_wrap()
-                .child(button("github-save", "保存并验证令牌").on_press(
-                    |s: &mut App, _tx: &mut Tx| {
-                        s.sync_backing_from_edits();
-                        s.save_github_token();
-                        s.sync_shadows_after_tasks();
-                    },
-                ))
+                .items_center()
                 .child(
-                    button("github-verify", "验证已保存令牌")
-                        .on_press(|s: &mut App, _tx: &mut Tx| s.start_github_token_verify()),
+                    text_input(&s.github_token_edit, label_style(12.5, 400.0).mono())
+                        .key("github-token-input")
+                        .label("GitHub 个人访问令牌（隐藏显示）")
+                        .w(330.0)
+                        .h(36.0)
+                        .single_line()
+                        .secure()
+                        .disabled(busy)
+                        .padding(9.0)
+                        .radius(8.0)
+                        .fill(c("#fbf8f3"))
+                        .color(ink())
+                        .placeholder(
+                            if saved {
+                                "已保存令牌；输入新 PAT 可替换（隐藏显示）"
+                            } else {
+                                "粘贴 ghp_… 或 github_pat_…（隐藏显示）"
+                            },
+                            muted(),
+                        )
+                        .on_edit(|s: &mut App| &mut s.github_token_edit)
+                        .on_input_change(sync_input)
+                        .on_submit(move |s: &mut App, _tx: &mut Tx| {
+                            if !s.task_rx.is_some() && !s.github_token_input.trim().is_empty() {
+                                s.save_github_token();
+                            }
+                        }),
                 )
-                .child(danger("github-delete", "删除令牌").on_press(
-                    |s: &mut App, _tx: &mut Tx| {
-                        s.delete_github_token();
-                        s.sync_shadows_after_tasks();
-                    },
-                )),
-        )
-        .child(hint(format!(
-            "凭据状态：{}",
-            if s.github_token_saved {
-                "已加密保存"
-            } else {
-                "未保存"
-            }
-        )));
-    if let Some((message, ok)) = &s.github_token_status {
-        upstream = upstream.child(banner(message, *ok, true));
+                .child(
+                    primary(
+                        "github-token-save",
+                        if saved { "保存新令牌并验证" } else { "加密保存并验证" },
+                    )
+                    .disabled(!can_save)
+                    .opacity(if can_save { 1.0 } else { 0.45 })
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.save_github_token()),
+                )
+                .child(if saved {
+                    button("github-token-verify", "重新验证")
+                        .disabled(busy)
+                        .opacity(if busy { 0.45 } else { 1.0 })
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.start_github_token_verify())
+                } else {
+                    el().h(0.0)
+                })
+                .child(if saved {
+                    danger("github-token-delete", "删除令牌")
+                        .disabled(busy)
+                        .opacity(if busy { 0.45 } else { 1.0 })
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.delete_github_token())
+                } else {
+                    el().h(0.0)
+                }),
+        );
+    if verifying {
+        panel_el = panel_el.child(
+            text("◌ 正在向 GitHub 验证令牌并读取认证配额（只读检查）…")
+                .font(label_style(12.0, 550.0))
+                .color(accent()),
+        );
     }
-    body.child(panel(upstream))
+    if let Some((message, ok)) = &s.github_token_status {
+        panel_el = panel_el.child(
+            text(message.clone())
+                .key("github-token-status")
+                .font(label_style(12.0, if *ok { 500.0 } else { 550.0 }))
+                .color(if *ok { green() } else { red() })
+                .w_full()
+                .wrap(),
+        );
+    }
+    panel_el = panel_el.child(hint("细粒度令牌只需要对官方仓库的公共只读访问（Public repositories: Read-only；或仅选该仓库的 Contents: Read-only）；经典 PAT 无需勾选任何 scope。仅用于读取版本信息、配额和下载 Release，不会写入你的 GitHub 账户。")).child(
+        row().w_fit().on_press(|_s: &mut App, tx: &mut Tx| {
+            let _ = tx.open_url("https://github.com/settings/personal-access-tokens");
+        }).child(
+            text("打开 GitHub 令牌管理 ↗")
+                .key("github-token-open")
+                .font(label_style(12.0, 600.0))
+                .color(accent()),
+        ),
+    );
+    panel(panel_el)
+}
+
+fn library_page(s: &App) -> El {
+    let busy = s.task_rx.is_some();
+    let mut body = col()
+        .key("library-page")
+        .w_full()
+        .gap(14.0)
+        .child(page_header(
+            "连接你的万象词库",
+            "使用本机已有方案（只读），或从万象官方仓库下载到指定目录并在这里检查更新。Imee 不会改动已有个人词库，也不会干扰官方小狼毫。",
+            s.ping.as_ref(),
+        ))
+        .child(panel(
+            col()
+                .w_full()
+                .gap(7.0)
+                .child(section("万象词库路径"))
+                .child(hint("指向直接包含 wanxiang_pro.schema.yaml、default.yaml、dicts/ 与 lua/ 的目录。"))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(9.0)
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            text_input(&s.path_edit, label_style(13.5, 400.0).mono())
+                                .key("library-path")
+                                .label("万象词库路径")
+                                .grow(1.0)
+                                .min_w(300.0)
+                                .h(38.0)
+                                .single_line()
+                                .padding(10.0)
+                                .radius(8.0)
+                                .fill(c("#fbf8f3"))
+                                .color(ink())
+                                .placeholder("例如 C:\\Users\\你的名字\\AppData\\Roaming\\Rime", muted())
+                                .on_edit(|s: &mut App| &mut s.path_edit)
+                                .on_input_change(library_path_changed)
+                                .on_submit(library_path_submitted),
+                        )
+                        .child(
+                            primary("library-browse", "浏览文件夹…").on_press(
+                                |s: &mut App, _tx: &mut Tx| {
+                                    let mut dialog =
+                                        rfd::FileDialog::new().set_title("选择万象词库根目录");
+                                    if let Some(parent) =
+                                        PathBuf::from(s.path_text.trim()).parent()
+                                    {
+                                        if parent.is_dir() {
+                                            dialog = dialog.set_directory(parent);
+                                        }
+                                    }
+                                    if let Some(folder) = dialog.pick_folder() {
+                                        s.path_text = folder.display().to_string();
+                                        s.path_edit.replace_text(s.path_text.clone());
+                                        s.need_inspect = false;
+                                        s.inspection = inspect_source(&folder)
+                                            .map_err(|error| error.to_string());
+                                        s.toast = None;
+                                    }
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            button("library-reinspect", "重新检测").on_press(
+                                |s: &mut App, _tx: &mut Tx| {
+                                    s.path_text = s.path_edit.text.clone();
+                                    s.inspection = inspect_source(&PathBuf::from(
+                                        s.path_text.trim(),
+                                    ))
+                                    .map_err(|error| error.to_string());
+                                    s.need_inspect = false;
+                                },
+                            ),
+                        )
+                        .child(if !s.path_text.is_empty()
+                            && s.path_text != library_default_hint()
+                        {
+                            text("● 手动指定")
+                                .font(label_style(11.5, 500.0))
+                                .color(accent())
+                        } else if !s.path_text.is_empty() {
+                            text("● 自动检测到本机万象配置")
+                                .font(label_style(11.5, 450.0))
+                                .color(muted())
+                        } else {
+                            el().h(0.0)
+                        }),
+                ),
+        ))
+        .child(library_upstream_card(s))
+        .child(github_token_panel(s));
+    let target_path = PathBuf::from(s.path_text.trim().trim_matches('"'));
+    let empty_target = target_path.is_dir()
+        && std::fs::read_dir(&target_path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+    match &s.inspection {
+        Ok(info) if info.valid => {
+            body = body.child(panel(inspection_panel(info)));
+        }
+        Ok(info) if empty_target => {
+            body = body.child(
+                col()
+                    .key("library-empty-dir")
+                    .w_full()
+                    .gap(6.0)
+                    .padding(18.0)
+                    .radius(10.0)
+                    .fill(amber_soft())
+                    .border(1.0, c("#efd5a1"))
+                    .child(
+                        text("○ 空目录，等待安装万象词库")
+                            .font(label_style(15.0, 700.0))
+                            .color(amber()),
+                    )
+                    .child(hint(format!(
+                        "{} 目前是空目录。点击上方「从官方下载并安装」后，Imee 会先下载并校验官方方案包及语法模型，全部通过后才写入这里并自动部署。",
+                        target_path.display()
+                    )))
+                    .child(hint("空目录是首次安装的正常状态，不是配置错误。若下载失败，这里会保持为空，不会留下半成品；修复网络后直接重试即可，无需更换目录。")),
+            );
+        }
+        Ok(info) => {
+            let mut problem = col()
+                .key("library-problem")
+                .w_full()
+                .gap(5.0)
+                .padding(18.0)
+                .radius(10.0)
+                .fill(red_soft())
+                .border(1.0, c("#e8b8b0"))
+                .child(
+                    text("× 无法使用这个目录")
+                        .font(label_style(15.0, 700.0))
+                        .color(red()),
+                );
+            for error in &info.errors {
+                problem = problem.child(
+                    text(format!("• {error}"))
+                        .font(label_style(12.5, 500.0))
+                        .color(red())
+                        .wrap(),
+                );
+            }
+            problem = problem.child(hint("请确认目录中直接解压了 amzxyz/rime-wanxiang 的 schemas、dicts/、lua/、opencc/ 与 .gram 等文件；不要只复制单个 YAML 或把多层压缩包留在目录里。"));
+            body = body.child(problem);
+        }
+        Err(error) => {
+            let problem = col()
+                .key("library-problem")
+                .w_full()
+                .gap(5.0)
+                .padding(18.0)
+                .radius(10.0)
+                .fill(red_soft())
+                .border(1.0, c("#e8b8b0"))
+                .child(text("× 尚未找到万象词库").font(label_style(15.0, 700.0)).color(red()))
+                .child(text(error.clone()).font(label_style(12.5, 500.0)).color(red()).wrap())
+                .child(hint("请确认目录中直接解压了 amzxyz/rime-wanxiang 的 schemas、dicts/、lua/、opencc/ 与 .gram 等文件；不要只复制单个 YAML 或把多层压缩包留在目录里。"));
+            body = body.child(problem);
+        }
+    }
+    let can_deploy = !busy && matches!(&s.inspection, Ok(info) if info.valid);
+    let deploying = busy && s.task_label.contains("部署");
+    body = body.child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .flex_wrap()
+            .items_center()
+            .child(
+                primary(
+                    "library-deploy",
+                    if deploying {
+                        "正在部署并验证…"
+                    } else {
+                        "部署并启用输入  →"
+                    },
+                )
+                .disabled(!can_deploy)
+                .opacity(if can_deploy { 1.0 } else { 0.45 })
+                .on_press(|s: &mut App, _tx: &mut Tx| s.start_deploy()),
+            )
+            .child(if busy {
+                text(format!("◌ {}", s.task_label))
+                    .font(label_style(12.5, 500.0))
+                    .color(muted())
+            } else if matches!(&s.inspection, Ok(info) if info.valid) {
+                text("部署 = 生成工作副本 → 写入方案菜单补丁 → librime 编译 → 真实试打")
+                    .font(label_style(12.0, 450.0))
+                    .color(muted())
+            } else {
+                el().h(0.0)
+            }),
+    );
+    if let Some((message, ok)) = &s.toast {
+        body = body.child(banner(message, *ok, false));
+    }
+    if let Some(report) = &s.report {
+        if report.success {
+            body = body.child(panel(library_success_card(report, s.live_menu.as_ref())));
+        }
+    }
+    body
+}
+
+/// Build the same style preview egui shows before a live engine is connected.
+fn preview_menu(s: &App, catalog: &Catalog) -> MenuModel {
+    let active = s
+        .enabled
+        .first()
+        .and_then(|id| catalog.find(id))
+        .or_else(|| catalog.schemas.first());
+    let (schema_id, schema_name) = active
+        .map(|schema| (schema.id.clone(), schema.name.clone()))
+        .unwrap_or_default();
+    let switches = active
+        .map(|schema| schema.switches.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .map(|switch| {
+            let labels = switch.labels();
+            let selected = switch
+                .reset
+                .unwrap_or(0)
+                .min(labels.len().saturating_sub(1));
+            imee_core::protocol::OptionState {
+                name: switch.name.clone(),
+                options: if switch.options.is_empty() {
+                    vec![switch.name.clone().unwrap_or_default()]
+                } else {
+                    switch.options.clone()
+                },
+                active_label: labels.get(selected).cloned().unwrap_or_default(),
+                values: (0..labels.len()).map(|i| i == selected).collect(),
+                shortcut: active
+                    .and_then(|schema| schema.shortcuts.get(&switch.id()))
+                    .cloned(),
+                labels,
+                active: selected,
+            }
+        })
+        .collect();
+    MenuModel {
+        title: "「万象状态面板」".into(),
+        caption: "「万象状态面板」".into(),
+        engine_ready: true,
+        schema_id,
+        schema_name,
+        schemas: s
+            .enabled
+            .iter()
+            .filter_map(|id| catalog.find(id))
+            .map(|schema| imee_core::protocol::SchemaMenuEntry {
+                id: schema.id.clone(),
+                name: schema.name.clone(),
+                description: schema.summary(),
+                role: schema.role.clone(),
+                active: schema.id == s.enabled.first().cloned().unwrap_or_default(),
+            })
+            .collect(),
+        switches,
+        hotkey: s.settings.menu_hotkey.clone(),
+        notice: String::new(),
+    }
+}
+
+fn menu_preview(model: &MenuModel, live: bool) -> El {
+    let paper = c("#faf7f1");
+    let border = c("#ded3c4");
+    let mut panel_el = col()
+        .key("menu-preview")
+        .w_full()
+        .gap(9.0)
+        .padding(18.0)
+        .radius(8.0)
+        .fill(paper)
+        .border(1.0, border)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    text(model.title.clone())
+                        .font(label_style(21.0, 700.0))
+                        .color(ink())
+                        .grow(1.0),
+                )
+                .child(
+                    text(format!(
+                        "{} 个方案 · {} 组开关",
+                        model.schemas.len(),
+                        model.switches.len()
+                    ))
+                    .font(label_style(12.0, 500.0))
+                    .color(muted()),
+                ),
+        )
+        .child(
+            text(format!(
+                "Imee · 由 Rime YAML 实时生成 · 状态自动保存 · {}",
+                model.hotkey
+            ))
+            .font(label_style(11.5, 400.0))
+            .color(muted()),
+        );
+    if !model.caption.is_empty() && model.caption != model.title {
+        panel_el = panel_el.child(
+            text(model.caption.clone())
+                .font(label_style(13.0, 550.0))
+                .color(accent()),
+        );
+    }
+    if !model.notice.is_empty() {
+        panel_el = panel_el.child(
+            text(model.notice.clone())
+                .font(label_style(12.0, 450.0))
+                .color(amber()),
+        );
+    }
+    panel_el = panel_el.child(text("输入方案").font(label_style(13.5, 650.0)).color(ink()));
+    for (index, schema) in model.schemas.iter().enumerate() {
+        panel_el = panel_el.child(
+            row()
+                .key(format!("menu-schema-{index}"))
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(if schema.active { "◉" } else { "○" })
+                        .font(label_style(15.0, 600.0))
+                        .color(if schema.active { accent() } else { muted() }),
+                )
+                .child(
+                    text(schema.name.clone())
+                        .font(label_style(13.5, if schema.active { 650.0 } else { 450.0 }))
+                        .color(if schema.active { accent() } else { ink() }),
+                )
+                .child(
+                    text(schema.id.clone())
+                        .font(label_style(11.5, 400.0).mono())
+                        .color(muted()),
+                ),
+        );
+    }
+    panel_el = panel_el.child(
+        text(format!(
+            "方案开关 · {} 组，来自 schema.yaml 的 switches",
+            model.switches.len()
+        ))
+        .font(label_style(13.5, 650.0))
+        .color(ink()),
+    );
+    for (index, switch) in model.switches.iter().enumerate() {
+        let mut buttons = row().w_full().gap(6.0).flex_wrap();
+        for (state, label) in switch.labels.iter().enumerate() {
+            let active = switch.active == state;
+            let mut control = choice(
+                format!("menu-switch-{index}-{state}"),
+                if label.is_empty() {
+                    format!("选项 {}", state + 1)
+                } else {
+                    label.clone()
+                },
+                active,
+            );
+            if active || !live {
+                control = control
+                    .disabled(true)
+                    .opacity(if active { 1.0 } else { 0.55 });
+            }
+            if live && !active {
+                control = control.on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.apply_menu_action(MenuAction::SetSwitch { index, state });
+                });
+            }
+            buttons = buttons.child(control);
+        }
+        let key_id = switch
+            .name
+            .clone()
+            .unwrap_or_else(|| switch.options.join("|"));
+        let mut line = row()
+            .key(format!("menu-switch-row-{index}"))
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .items_center()
+            .child(buttons)
+            .child(
+                text(key_id)
+                    .font(label_style(11.0, 400.0).mono())
+                    .color(muted())
+                    .grow(1.0),
+            );
+        if let Some(shortcut) = &switch.shortcut {
+            line = line.child(
+                text(shortcut.clone())
+                    .font(label_style(11.0, 600.0).mono())
+                    .color(accent()),
+            );
+        }
+        panel_el = panel_el.child(line);
+    }
+    panel_el = panel_el.child(
+        text("↑↓ 选择    Enter 切换    Esc 关闭")
+            .font(label_style(11.5, 500.0).mono())
+            .color(muted()),
+    );
+    if !live {
+        panel_el = panel_el.child(
+            text("这是未连接引擎时的样式示意；启动引擎后此处变为可点击的实时状态。")
+                .font(label_style(12.0, 500.0))
+                .color(amber())
+                .wrap(),
+        );
+    }
+    panel_el
 }
 
 fn menus_page(s: &App) -> El {
-    let mut body = col().w_full().gap(14.0).child(page_header(
-        "方案与菜单",
-        "启用输入方案，并直接操作 Imee 候选窗的实时状态面板。",
-        s.ping.is_some(),
+    let mut body = col().w_full().gap(14.0).key("menus-page").child(page_header(
+        "方案与菜单，由 YAML 驱动",
+        "读取当前方案的 switches 与 schema_list，离线时预览样式，连接引擎后直接操作真实 Rime 状态。",
+        s.ping.as_ref(),
     ));
-    if let Some(model) = &s.live_menu {
-        let mut live = col()
-            .w_full()
-            .gap(9.0)
-            .child(section("实时状态面板 · 可直接点击切换"))
-            .child(banner(
-                if model.engine_ready {
-                    "点击即写入固定状态，切回 Imee 后生效"
-                } else {
-                    "引擎尚未就绪"
-                },
-                model.engine_ready,
-                true,
-            ))
-            .child(
-                text(format!("{} · {}", model.title, model.schema_name))
-                    .font(label_style(14.0, 600.0))
-                    .color(ink()),
-            );
-        let mut schemas = row().w_full().gap(7.0).flex_wrap();
-        for entry in &model.schemas {
-            if entry.role == "component" {
-                continue;
-            }
-            let id = entry.id.clone();
-            schemas = schemas.child(
-                choice(
-                    format!("live-schema-{}", entry.id),
-                    entry.name.clone(),
-                    entry.active,
-                )
-                .on_press(move |s: &mut App, _tx: &mut Tx| {
-                    s.apply_menu_action(MenuAction::SelectSchema { id: id.clone() })
-                }),
-            );
-        }
-        live = live.child(schemas);
-        for (index, switch) in model.switches.iter().enumerate() {
-            let name = switch.active_label.clone();
-            let mut choices = row().w_full().gap(6.0).flex_wrap();
-            for (state, label) in switch.labels.iter().enumerate() {
-                let selected = switch.active == state;
-                choices = choices.child(
-                    choice(format!("switch-{index}-{state}"), label.clone(), selected).on_press(
-                        move |s: &mut App, _tx: &mut Tx| {
-                            s.apply_menu_action(MenuAction::SetSwitch { index, state })
-                        },
-                    ),
-                );
-            }
-            let mut line = row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .child(
-                    text(name)
-                        .font(label_style(13.0, 550.0))
-                        .color(ink())
-                        .w(140.0),
-                )
-                .child(choices);
-            if let Some(shortcut) = &switch.shortcut {
-                line = line.child(
-                    text(shortcut.clone())
-                        .font(label_style(11.5, 500.0).mono())
-                        .color(muted()),
-                );
-            }
-            live = live.child(line);
-        }
-        body = body.child(panel(live));
-    } else {
-        body = body.child(panel(
+    let Some(catalog) = &s.catalog else {
+        return body.child(panel(
             col()
                 .w_full()
                 .gap(8.0)
-                .child(section("实时状态面板"))
-                .child(banner("离线预览 · 启动引擎后显示实时状态", false, true))
-                .child(hint(
-                    "在下方选择要启用的输入方案；启动 Rime 后再回到本页即可直接切换状态。",
+                .child(section("方案目录"))
+                .child(banner(
+                    "还没有菜单目录。请先在「万象词库」中完成一次部署。",
+                    false,
+                    false,
                 )),
         ));
-    }
-    if let Some(catalog) = &s.catalog {
-        let mut list = col()
+    };
+    let live = s.live_menu.is_some();
+    let model = s
+        .live_menu
+        .clone()
+        .unwrap_or_else(|| preview_menu(s, catalog));
+    body = body.child(panel(menu_preview(&model, live)));
+    let busy = s.task_rx.is_some();
+    let mut list = col()
+        .w_full()
+        .gap(8.0)
+        .child(section("启用的输入方案"))
+        .child(hint("勾选要在 Imee 菜单中出现的方案，组件方案也可以独立启用；用 ↑ 调整顺序。修改只在点击底部按钮部署后生效。"));
+    for schema in &catalog.schemas {
+        let id = schema.id.clone();
+        let enabled = s.enabled.contains(&schema.id);
+        let enabled_position = s.enabled.iter().position(|known| known == &schema.id);
+        let toggle_id = id.clone();
+        let mut schema_row = row()
             .w_full()
             .gap(8.0)
-            .child(section("启用的输入方案"))
-            .child(hint(
-                "改变启用列表后，点击「保存并重新部署」生成新的 Rime 方案菜单。",
-            ));
-        for schema in &catalog.schemas {
-            if schema.role == "component" {
-                continue;
-            }
-            let id = schema.id.clone();
-            let enabled = s.enabled.contains(&schema.id);
-            let mut row_el = row()
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(
-                    el().w(150.0).child(
+            .items_center()
+            .flex_wrap()
+            .child(
+                check(format!("schema-toggle-{}", schema.id), "", enabled)
+                    .disabled(busy)
+                    .opacity(if busy { 0.5 } else { 1.0 })
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        if s.enabled.contains(&toggle_id) {
+                            s.enabled.retain(|item| item != &toggle_id);
+                        } else {
+                            s.enabled.push(toggle_id.clone());
+                        }
+                        // egui keeps edits pending until the apply/restart button.
+                        s.menu_dirty = true;
+                    }),
+            )
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
                         text(schema.name.clone())
-                            .font(label_style(13.5, 550.0))
+                            .font(label_style(13.5, 650.0))
                             .color(ink()),
+                    )
+                    .child(
+                        text(schema.id.clone())
+                            .font(label_style(11.0, 400.0).mono())
+                            .color(muted()),
+                    ),
+            )
+            .child(
+                text(if schema.role == "primary" {
+                    "主方案"
+                } else {
+                    "组件方案 · 可独立启用"
+                })
+                .font(label_style(11.0, 500.0))
+                .color(muted()),
+            );
+        if !schema.switches.is_empty() {
+            schema_row = schema_row.child(
+                text(format!(
+                    "{} 组开关 · {}",
+                    schema.switches.len(),
+                    if schema.source == "compiled" {
+                        "Rime 已编译"
+                    } else {
+                        "源 YAML"
+                    }
+                ))
+                .font(label_style(11.5, 500.0))
+                .color(if enabled { accent() } else { muted() }),
+            );
+        }
+        if let Some(position) = enabled_position {
+            schema_row = schema_row.child(
+                button(format!("schema-up-{id}"), "↑")
+                    .disabled(position == 0 || busy)
+                    .opacity(if position == 0 || busy { 0.4 } else { 1.0 })
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        if position > 0 && position < s.enabled.len() {
+                            s.enabled.swap(position - 1, position);
+                            s.menu_dirty = true;
+                        }
+                    }),
+            );
+            let remove_id = id.clone();
+            schema_row = schema_row.child(button(format!("schema-remove-{id}"), "移除").on_press(
+                move |s: &mut App, _tx: &mut Tx| {
+                    s.enabled.retain(|item| item != &remove_id);
+                    s.menu_dirty = true;
+                },
+            ));
+        }
+        list = list.child(schema_row);
+    }
+    if s.menu_dirty {
+        list = list.child(
+            text("有尚未应用的更改")
+                .key("menus-pending-changes")
+                .font(label_style(12.0, 600.0))
+                .color(amber()),
+        );
+    }
+    let can_apply = !busy && !s.enabled.is_empty();
+    list = list.child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .flex_wrap()
+            .items_center()
+            .child(
+                primary("menus-save-deploy", "应用方案并重启引擎")
+                    .disabled(!can_apply)
+                    .opacity(if can_apply { 1.0 } else { 0.45 })
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.settings.enabled_schemas = Some(s.enabled.clone());
+                        s.menu_dirty = false;
+                        s.start_deploy();
+                    }),
+            )
+            .child(if busy {
+                text(format!("◌ {}", s.task_label))
+                    .font(label_style(12.0, 550.0))
+                    .color(accent())
+            } else {
+                el().h(0.0)
+            }),
+    );
+    body = body.child(panel(list));
+    let mut usage = col()
+        .key("menus-usage")
+        .w_full()
+        .gap(8.0)
+        .child(section("在 Imee 输入法里使用菜单"));
+    for (keys, explanation) in [
+        (
+            "Ctrl + `",
+            "呼出 / 收起万象状态面板（由方案 switcher.hotkeys 与 Imee 接管）",
+        ),
+        ("右键候选窗", "在任意应用里打开同一份动态菜单"),
+        (
+            "Ctrl+T 等",
+            "菜单右侧标出的快捷键来自万象 YAML（如 Ctrl+T 提示、Ctrl+A 辅助、Ctrl+Shift+4 简繁），输入出现候选时由真实 Rime 切换并自动记住",
+        ),
+        ("↑ ↓  /  Enter", "选择方案或循环切换开关；左右键切换选项组"),
+        ("鼠标点击", "直接点选开关的具体状态，候选文字支持点击上屏"),
+        (
+            "自动固化",
+            "所选状态存入 state\\options.json；切换其他输入法或重启后自动恢复，即使方案为开关声明了 reset",
+        ),
+        ("Esc", "关闭菜单，回到输入状态"),
+    ] {
+        usage = usage.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .flex_wrap()
+                .child(
+                    row().w_fit().px(8.0).py(3.0).radius(4.0).fill(bg()).child(
+                        text(keys)
+                            .font(label_style(11.5, 650.0).mono())
+                            .color(accent()),
                     ),
                 )
                 .child(
-                    text(schema.description.clone())
+                    text(explanation)
                         .font(label_style(12.0, 400.0))
                         .color(muted())
                         .grow(1.0)
-                        .shrink()
                         .wrap(),
-                );
-            row_el = row_el.child(
-                choice(
-                    format!("schema-toggle-{}", schema.id),
-                    if enabled {
-                        "● 已启用"
-                    } else {
-                        "○ 未启用"
-                    },
-                    enabled,
-                )
-                .on_press(move |s: &mut App, _tx: &mut Tx| {
-                    if s.enabled.contains(&id) {
-                        s.enabled.retain(|item| item != &id);
-                    } else {
-                        s.enabled.push(id.clone());
-                    }
-                    s.settings.enabled_schemas = Some(s.enabled.clone());
-                    s.save_and_broadcast();
-                }),
-            );
-            list = list.child(row_el);
-        }
-        list = list.child(row().gap(8.0).child(
-            primary("menus-save-deploy", "保存并重新部署").on_press(|s: &mut App, _tx: &mut Tx| {
-                s.settings.enabled_schemas = Some(s.enabled.clone());
-                s.save_and_broadcast();
-                s.start_deploy();
-            }),
-        ));
-        body = body.child(panel(list));
-    } else {
-        body = body.child(panel(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section("输入方案目录"))
-                .child(banner(
-                    "尚未加载方案目录，请先在「万象词库」部署或刷新状态。",
-                    false,
-                    true,
-                )),
-        ));
+                ),
+        );
     }
-    body.child(panel(
-        col()
-            .key("menus-usage")
-            .w_full()
-            .gap(7.0)
-            .child(section("在 Imee 输入法里使用菜单"))
-            .child(hint(format!("Ctrl + ` 呼出 / 收起万象状态面板（当前绑定 {}）；右键候选窗或按 Ctrl+T 等方案快捷键由真实 Rime 切换并自动记住。↑ ↓ / Enter 选择，左右键切换选项组，Esc 关闭。所选状态存入 state/options.json，切换输入法或重启后自动恢复。", s.settings.menu_hotkey))),
-    ))
+    body.child(panel(usage))
 }
 
 fn palette_card(
@@ -1797,13 +2724,13 @@ fn appearance_page(s: &App) -> El {
                     .color(muted()),
             ),
     );
-    let mut content = col()
+    let content = col()
         .w_full()
         .gap(14.0)
         .child(page_header(
             "外观与交互",
             "候选窗与状态菜单使用同一套配色。设置会保存到当前用户的 Imee 配置中，并由独立宿主读取重绘。",
-            s.ping.is_some(),
+            s.ping.as_ref(),
         ))
         .child(panel(
             col()
@@ -2029,7 +2956,7 @@ fn voice_page(s: &App) -> El {
             ),
     );
     let voice = &s.settings.voice;
-    let mut parameters = col()
+    let parameters = col()
         .w_full()
         .gap(12.0)
         .child(section("识别与录音参数"))
@@ -2214,7 +3141,7 @@ fn voice_page(s: &App) -> El {
         .child(page_header(
             "本地离线语音输入",
             "常驻 Rust worker · X-ASR 流式 Zipformer（推荐）与 SenseVoice 双引擎 · 本地离线识别。",
-            s.ping.is_some(),
+            s.ping.as_ref(),
         ))
         .child(panel(
             col()
@@ -2537,7 +3464,7 @@ fn ai_page(s: &App) -> El {
         .child(page_header(
             "AI 写作助手",
             "统一 AI 面板 · 供应商中立 · 默认本地 LM Studio，也可明确配置 DeepSeek 等官方 API。AI 与本地语音识别彼此独立。",
-            s.ping.is_some(),
+            s.ping.as_ref(),
         ))
         .child(panel(
             col()
@@ -2639,15 +3566,25 @@ fn ai_page(s: &App) -> El {
     body
 }
 
+fn open_directory_in_explorer(path: &PathBuf) {
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn diagnostics_page(s: &App) -> El {
     let busy = s.task_rx.is_some();
+    let can_stop = !busy && s.ping.is_some();
     let mut body = col()
         .w_full()
         .gap(14.0)
         .child(page_header(
             "运行诊断",
             "检查词库来源、运行时、工作区、引擎和 TSF 注册。所有信息都来自真实文件与进程。",
-            s.ping.is_some(),
+            s.ping.as_ref(),
         ))
         .child(panel(
             col()
@@ -2659,20 +3596,35 @@ fn diagnostics_page(s: &App) -> El {
                         .w_full()
                         .gap(8.0)
                         .flex_wrap()
+                        .items_center()
                         .child(
                             primary("diag-start", "启动引擎")
+                                .disabled(busy)
+                                .opacity(if busy { 0.45 } else { 1.0 })
                                 .on_press(|s: &mut App, _tx: &mut Tx| s.start_engine()),
                         )
                         .child(
                             button("diag-stop", "停止引擎")
+                                .disabled(!can_stop)
+                                .opacity(if can_stop { 1.0 } else { 0.45 })
                                 .on_press(|s: &mut App, _tx: &mut Tx| s.stop_engine()),
                         )
-                        .child(button("diag-refresh", "刷新状态").on_press(
-                            |s: &mut App, _tx: &mut Tx| {
-                                s.refresh();
-                                s.toast = Some(("状态已刷新。".into(), true));
-                            },
-                        )),
+                        .child(
+                            button("diag-refresh", "刷新状态")
+                                .disabled(busy)
+                                .opacity(if busy { 0.45 } else { 1.0 })
+                                .on_press(|s: &mut App, _tx: &mut Tx| {
+                                    s.refresh();
+                                    s.toast = Some(("状态已刷新。".into(), true));
+                                }),
+                        )
+                        .child(if busy {
+                            text(format!("◌ {}", s.task_label))
+                                .font(label_style(12.5, 550.0))
+                                .color(accent())
+                        } else {
+                            el().h(0.0)
+                        }),
                 )
                 .child(match &s.ping {
                     Some((pid, ready, _)) => banner(
@@ -2688,100 +3640,181 @@ fn diagnostics_page(s: &App) -> El {
                         true,
                     ),
                     None => banner(
-                        "引擎服务未运行。部署成功后会自动启动，也可以点击「启动引擎」。",
+                        "引擎服务未运行。部署成功后会自动启动，也可以点击「启动引擎」。首次启动需要加载词典和模型，请稍候；若一直没有就绪，请打开日志目录检查部署报告。",
                         false,
                         true,
                     ),
                 }),
         ));
-    if busy {
-        body = body.child(banner(&format!("{} 正在处理…", s.task_label), true, true));
-    }
     if let Some((message, ok)) = &s.toast {
         body = body.child(banner(message, *ok, false));
     }
-    let mut info = col().w_full().gap(6.0).child(section("配置与运行时"));
+    let mut info = col().w_full().gap(7.0).child(section("配置与运行时"));
     for (name, value) in [
         ("配置目录", s.paths.home.display().to_string()),
         ("设置文件", s.paths.settings.display().to_string()),
         ("只读镜像 / 工作区", s.paths.workspace.display().to_string()),
         ("日志目录", s.paths.logs.display().to_string()),
         ("万象来源", s.path_text.clone()),
+        (
+            "Rime 共享数据",
+            s.runtime
+                .as_ref()
+                .map(|runtime| runtime.shared_data_dir.display().to_string())
+                .unwrap_or_else(|_| "不可用".into()),
+        ),
     ] {
         info = info.child(
-            text(format!("{name}：{value}"))
-                .font(label_style(12.0, 400.0).mono())
-                .color(ink())
+            row()
                 .w_full()
-                .wrap()
-                .selectable(true),
+                .gap(12.0)
+                .items_start()
+                .child(
+                    text(name)
+                        .font(label_style(12.0, 500.0))
+                        .color(muted())
+                        .w(122.0),
+                )
+                .child(
+                    text(value)
+                        .font(label_style(12.0, 400.0).mono())
+                        .color(ink())
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                ),
         );
     }
     info = match &s.runtime {
-        Ok(rt) => info
+        Ok(runtime) => info
             .child(
-                text(format!("rime.dll 正常 · {}", rt.dll.display()))
+                text(format!("rime.dll 正常 · {}", runtime.dll.display()))
                     .font(label_style(12.0, 500.0))
                     .color(green())
                     .wrap(),
             )
             .child(
-                text(format!("共享数据 · {}", rt.shared_data_dir.display()))
+                text(format!("共享数据 · {}", runtime.shared_data_dir.display()))
                     .font(label_style(12.0, 500.0))
                     .color(green())
                     .wrap(),
             ),
-        Err(error) => info.child(banner(&format!("Rime 运行库不可用：{error}"), false, true)),
+        Err(error) => info.child(
+            text(format!("× {error}"))
+                .font(label_style(12.0, 500.0))
+                .color(red())
+                .wrap(),
+        ),
     };
     body = body.child(panel(info));
-    let mut report = col().w_full().gap(8.0).child(section("最近一次部署"));
+    let mut report = col()
+        .key("diag-report")
+        .w_full()
+        .gap(8.0)
+        .child(section("最近一次部署"));
     report = match &s.report {
-        Some(r) => report
-            .child(banner(
+        Some(deployment) => {
+            report = report.child(banner(
                 &format!(
                     "{} · {} ms · 方案 {}",
-                    if r.success {
+                    if deployment.success {
                         "部署成功"
                     } else {
                         "部署失败"
                     },
-                    r.duration_ms,
-                    r.enabled_schemas.join(", ")
+                    deployment.duration_ms,
+                    deployment.enabled_schemas.join(", ")
                 ),
-                r.success,
+                deployment.success,
                 false,
-            ))
-            .child(hint(format!(
-                "运行库：{} · 日志 {} 个 · 警告 {} 条 · 错误 {} 条",
-                r.runtime,
-                r.log_files.len(),
-                r.warnings.len(),
-                r.errors.len()
-            ))),
-        None => report.child(banner(
-            "尚无部署记录。请先在「万象词库」部署。",
-            false,
-            true,
-        )),
+            ));
+            if let Some(probe) = &deployment.probe {
+                report = report.child(hint(format!(
+                    "试打「{}」→ {} · 选项 {} 组 · Lua {}",
+                    probe.sample_input,
+                    probe.candidates.join(" / "),
+                    probe.option_labels.len(),
+                    if probe.lua_loaded {
+                        "已加载"
+                    } else {
+                        "未确认"
+                    }
+                )));
+            }
+            for warning in &deployment.warnings {
+                report = report.child(
+                    text(format!("提示：{warning}"))
+                        .font(label_style(12.0, 500.0))
+                        .color(amber())
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            for error in &deployment.errors {
+                report = report.child(
+                    text(error.clone())
+                        .font(label_style(12.0, 500.0).mono())
+                        .color(red())
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            if !deployment.log_files.is_empty() {
+                report = report.child(hint(format!(
+                    "Rime 日志：{} 个文件已保存在日志目录。",
+                    deployment.log_files.len()
+                )));
+            }
+            report
+        }
+        None => report.child(hint("还没有部署记录。")),
     };
-    report = report
-        .child(hint(format!("TSF 组件：{}", if s.tsf_registered { "已注册到当前用户" } else { "尚未注册" })))
-        .child(row().gap(8.0).flex_wrap().child(button("diag-register", "注册 TSF 组件").on_press(|s: &mut App, _tx: &mut Tx| s.register_tsf())).child(button("diag-copy", "复制诊断摘要").on_press(|s: &mut App, tx: &mut Tx| {
-            let summary = format!(
-                "Imee v{} · {}\nhome={}\nwanxiang={}\nruntime={}\nengine={}\ntsf_registered={}\nreport={}",
-                imee_core::VERSION,
-                std::env::consts::OS,
-                s.paths.home.display(),
-                s.path_text,
-                if s.runtime.is_ok() { "ready" } else { "unavailable" },
-                if s.ping.is_some() { "online" } else { "stopped" },
-                s.tsf_registered,
-                s.report.as_ref().map(|r| format!("{} ms, success={}", r.duration_ms, r.success)).unwrap_or_else(|| "none".into()),
-            );
-            tx.copy(summary);
-            s.toast = Some(("诊断摘要已复制到剪贴板。".into(), true));
-        })));
-    body.child(panel(report))
+    body = body.child(panel(report));
+    let tsf = col()
+        .key("diag-tsf")
+        .w_full()
+        .gap(8.0)
+        .child(section("TSF 输入法组件与文件夹"))
+        .child(
+            text(if s.tsf_registered {
+                "● HKCU COM 注册存在 · 可用"
+            } else {
+                "○ 尚未注册 Imee TSF 组件"
+            })
+            .font(label_style(12.5, 600.0))
+            .color(if s.tsf_registered { green() } else { amber() }),
+        )
+        .child(hint("当前用户注册不写入 HKLM，不需要管理员权限；要加入系统托盘／语言栏并供其他用户使用，请使用管理员安装脚本。下方按钮只注册当前用户 COM 组件。"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    primary("diag-register", "注册当前用户 TSF 组件")
+                        .disabled(busy)
+                        .opacity(if busy { 0.45 } else { 1.0 })
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.register_tsf()),
+                )
+                .child(
+                    button("diag-open-config", "打开配置目录")
+                        .on_press(|s: &mut App, _tx: &mut Tx| open_directory_in_explorer(&s.paths.home)),
+                )
+                .child(
+                    button("diag-open-logs", "打开日志目录")
+                        .on_press(|s: &mut App, _tx: &mut Tx| open_directory_in_explorer(&s.paths.logs)),
+                )
+                .child(
+                    button("diag-open-source", "打开万象源目录").on_press(
+                        |s: &mut App, _tx: &mut Tx| {
+                            let path = PathBuf::from(s.path_text.trim().trim_matches('"'));
+                            open_directory_in_explorer(&path);
+                        },
+                    ),
+                ),
+        );
+    body.child(panel(tsf))
 }
 
 fn view(s: &App, _cx: &mut Cx<App>) -> El {
@@ -2802,11 +3835,6 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
         .padding(28.0)
         .gap(10.0)
         .fill(bg());
-    if let Some((message, ok)) = &s.toast {
-        if s.page != Page::Diagnostics {
-            main_col = main_col.child(banner(message, *ok, false));
-        }
-    }
     main_col = main_col.child(
         col()
             .key("settings-page-scroll")
@@ -2913,7 +3941,7 @@ mod rune_headless_tests {
         for (key, page, marker) in [
             ("nav-01", Page::General, "general-capslock"),
             ("nav-02", Page::Library, "library-path"),
-            ("nav-03", Page::Menus, "menus-usage"),
+            ("nav-03", Page::Menus, "menus-page"),
             ("nav-04", Page::Appearance, "candidate-preview"),
             ("nav-05", Page::Voice, "voice-enabled"),
             ("nav-06", Page::Ai, "ai-provider-local"),
@@ -3347,5 +4375,283 @@ mod rune_headless_tests {
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.page, Page::Ai);
+    }
+
+    fn test_catalog() -> Catalog {
+        use imee_core::catalog::{SchemaInfo, SwitchInfo};
+        let mut shortcuts = std::collections::BTreeMap::new();
+        shortcuts.insert("zh".to_string(), "Ctrl+T".to_string());
+        Catalog {
+            schemas: vec![
+                SchemaInfo {
+                    id: "primary".into(),
+                    name: "万象主方案".into(),
+                    description: "主输入方案说明".into(),
+                    role: "primary".into(),
+                    source: "compiled".into(),
+                    switches: vec![SwitchInfo {
+                        name: Some("zh".into()),
+                        options: vec![],
+                        states: vec!["简体".into(), "繁体".into()],
+                        reset: None,
+                    }],
+                    shortcuts,
+                    ..Default::default()
+                },
+                SchemaInfo {
+                    id: "comp".into(),
+                    name: "万象组件方案".into(),
+                    description: "组件方案说明".into(),
+                    role: "component".into(),
+                    source: "source".into(),
+                    ..Default::default()
+                },
+            ],
+            default_enabled: vec!["primary".into()],
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn menus_offline_preview_includes_component_schemas_and_edits_stay_pending() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Menus;
+        app.catalog = Some(test_catalog());
+        app.enabled = vec!["primary".into()];
+        app.settings.enabled_schemas = Some(vec!["primary".into()]);
+        app.paths.save_settings(&app.settings).unwrap();
+        let mut rt = runtime(app);
+        assert!(rt.find("menu-preview").is_some());
+        assert!(rt.find("menu-schema-0").is_some());
+        assert!(rt.find("menus-pending-changes").is_none());
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("「万象状态面板」"));
+        assert!(
+            tree.contains("万象组件方案"),
+            "component schemes must be listed"
+        );
+        assert!(tree.contains("组件方案 · 可独立启用"));
+        assert!(tree.contains("Ctrl+T"));
+        // Offline switches are a style preview, not a live action.
+        let _ = rt.try_click("menu-switch-0-1");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.live_menu.is_none());
+        // Enable a component: local list and dirty flag change, disk does not.
+        rt.click("schema-toggle-comp");
+        assert_eq!(rt.state.enabled, vec!["primary", "comp"]);
+        assert!(rt.state.menu_dirty);
+        assert!(rt.find("menus-pending-changes").is_some());
+        assert_eq!(persisted(&rt).enabled_schemas, Some(vec!["primary".into()]));
+        // Move it up, then remove the primary. Only the pending list changes.
+        rt.click("schema-up-comp");
+        assert_eq!(rt.state.enabled, vec!["comp", "primary"]);
+        rt.click("schema-remove-primary");
+        assert_eq!(rt.state.enabled, vec!["comp"]);
+        assert_eq!(persisted(&rt).enabled_schemas, Some(vec!["primary".into()]));
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("主方案"));
+        assert!(tree.contains("组件方案 · 可独立启用"));
+    }
+
+    #[test]
+    fn library_pickers_default_directory_and_saved_pat_controls_match_egui() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Library;
+        app.upstream_error = Some("offline test error".into());
+        app.github_token_saved = true;
+        app.github_token_status = None;
+        let mut rt = runtime(app);
+        assert!(rt.find("upstream-card").is_some());
+        assert!(rt.find("github-token-verify").is_some());
+        assert!(rt.find("github-token-delete").is_some());
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("已启用 PAT 鉴权"));
+        assert!(tree.contains("官方源：offline test error"));
+        rt.click("upstream-edition-toggle");
+        assert!(rt.state.edition_picker_open);
+        rt.click("upstream-edition-choice-1");
+        assert_eq!(rt.state.edition, "flypy-fuzhu");
+        assert_eq!(rt.state.scheme, "小鹤双拼");
+        assert_eq!(
+            rt.state.upstream_error.as_deref(),
+            Some("offline test error")
+        );
+        // Manual scheme survives later edition picks.
+        rt.click("upstream-scheme-toggle");
+        rt.click("upstream-scheme-choice-2");
+        assert_eq!(rt.state.scheme, INPUT_SCHEMES[2]);
+        assert!(rt.state.scheme_touched);
+        rt.click("upstream-edition-toggle");
+        rt.click("upstream-edition-choice-0");
+        assert_eq!(rt.state.edition, "zrm-fuzhu");
+        assert_eq!(rt.state.scheme, INPUT_SCHEMES[2]);
+        rt.click("upstream-use-default");
+        let expected = default_managed_dir(&rt.state.paths.home);
+        assert_eq!(rt.state.path_text, expected.display().to_string());
+        assert_eq!(rt.state.path_edit.text, expected.display().to_string());
+        assert_eq!(
+            rt.state.toast.as_ref().map(|toast| toast.0.as_str()),
+            Some(
+                format!(
+                    "已选择默认托管目录 {}。可检查官方版本或直接下载安装。",
+                    expected.display()
+                )
+                .as_str()
+            )
+        );
+        // PAT uses Rune's secure model and typed secrets never enter a11y text.
+        rt.click("github-token-input");
+        rt.paste("ghp_rune_secret_should_not_leak");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.github_token_edit.is_secure());
+        assert!(
+            !rt.accessibility_json()
+                .to_string()
+                .contains("ghp_rune_secret_should_not_leak")
+        );
+    }
+
+    #[test]
+    fn library_and_diagnostics_render_full_inspection_success_and_failure_details() {
+        let (_dir, mut app) = isolated_app();
+        let info = SourceInspection {
+            path: app.paths.home.clone(),
+            valid: true,
+            ready: true,
+            kind: "万象".into(),
+            edition: "Pro 测试版".into(),
+            is_wanxiang: true,
+            schemas: vec![imee_core::workspace::SchemaBrief {
+                id: "wanxiang".into(),
+                name: "万象拼音".into(),
+                switches: 3,
+                role: "primary".into(),
+            }],
+            default_enabled: vec!["wanxiang".into()],
+            warnings: vec!["示例警告：grammar 文件较旧".into()],
+            errors: vec![],
+            counts: imee_core::workspace::SourceCounts {
+                schema_files: 12,
+                dict_files: 9,
+                dict_bytes: 4 * 1024 * 1024,
+                lua_files: 7,
+                grammar_files: 2,
+                grammar_bytes: 64 * 1024 * 1024,
+                grammar_names: vec!["wanxiang.gram".into()],
+                has_opencc: true,
+                has_lua_dir: true,
+                total_source_bytes: 100 * 1024 * 1024,
+            },
+        };
+        let report = DeployReport {
+            success: true,
+            runtime: "rime 1.0".into(),
+            enabled_schemas: vec!["wanxiang".into()],
+            mirror: imee_core::workspace::MirrorReport {
+                total_files: 20,
+                reused_files: 8,
+                linked_files: 9,
+                copied_files: 3,
+                ..Default::default()
+            },
+            probe: Some(imee_core::deploy::ProbeResult {
+                schema_id: "wanxiang".into(),
+                schema_name: "万象拼音".into(),
+                sample_input: "nihao".into(),
+                candidates: vec!["你好".into(), "你号".into()],
+                comments: vec![],
+                option_labels: vec!["中英".into(), "简繁".into(), "全角".into()],
+                lua_loaded: true,
+                version: "1.11.4".into(),
+            }),
+            duration_ms: 1234,
+            ..Default::default()
+        };
+        app.page = Page::Library;
+        app.need_inspect = false;
+        app.inspection = Ok(info.clone());
+        app.report = Some(report.clone());
+        app.toast = Some(("部署已完成".into(), true));
+        let mut rt = runtime(app);
+        assert!(rt.find("library-inspection-card").is_some());
+        assert!(rt.find("library-success-card").is_some());
+        let tree = rt.accessibility_json().to_string();
+        for expected in [
+            "已识别",
+            "Pro 测试版",
+            "词典文件",
+            "Lua 扩展",
+            "语法模型",
+            "万象拼音 · 3 组开关",
+            "原生 Rime 语法",
+            "递归 __include / __patch",
+            "词库保护",
+            "示例警告：grammar 文件较旧",
+            "部署成功",
+            "耗时 1.2 秒",
+            "librime 1.11.4",
+            "实时试打",
+            "nihao",
+            "你好",
+            "Lua 正常 · /wx 有响应",
+            "镜像 20 个文件（复用 8，硬链接 9，复制 3）",
+            "部署已完成",
+        ] {
+            assert!(tree.contains(expected), "library tree missing {expected}");
+        }
+        // Diagnostics is a separate page and renders the full failure/TSF details.
+        rt.update(|state, _tx| {
+            state.page = Page::Diagnostics;
+            state.report = Some(DeployReport {
+                success: false,
+                enabled_schemas: vec!["wanxiang".into()],
+                duration_ms: 456,
+                warnings: vec!["诊断警告文本".into()],
+                errors: vec!["诊断错误文本".into()],
+                log_files: vec!["rime.INFO".into()],
+                probe: Some(report.probe.clone().unwrap()),
+                ..Default::default()
+            });
+            state.toast = Some(("状态已刷新。".into(), true));
+            state.tsf_registered = true;
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "diag-start",
+            "diag-stop",
+            "diag-refresh",
+            "diag-report",
+            "diag-tsf",
+            "diag-register",
+            "diag-open-config",
+            "diag-open-logs",
+            "diag-open-source",
+        ] {
+            assert!(rt.find(key).is_some(), "missing diagnostics control {key}");
+        }
+        let tree = rt.accessibility_json().to_string();
+        for expected in [
+            "部署失败",
+            "456 ms",
+            "试打「nihao」→ 你好 / 你号 · 选项 3 组 · Lua 已加载",
+            "提示：诊断警告文本",
+            "诊断错误文本",
+            "Rime 日志：1 个文件已保存在日志目录。",
+            "HKCU COM 注册存在 · 可用",
+            "注册当前用户 TSF 组件",
+            "打开配置目录",
+            "打开日志目录",
+            "打开万象源目录",
+            "状态已刷新。",
+        ] {
+            assert!(
+                tree.contains(expected),
+                "diagnostics tree missing {expected}"
+            );
+        }
+        assert!(
+            rt.find("diag-copy").is_none(),
+            "Rune-only copy-summary action removed"
+        );
     }
 }
