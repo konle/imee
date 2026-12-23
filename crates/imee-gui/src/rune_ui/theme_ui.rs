@@ -3,10 +3,15 @@
 
 use super::*;
 use imee_core::appearance::{
-    BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout, ResolvedTheme, Rgb,
-    SelectionStyle, ThemePalette, ThemeSettings, ThemeSpec, ThemeStyle, builtin_themes,
-    detect_system_appearance, resolve_theme,
+    BackgroundFit, BackgroundKind, BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout,
+    ResolvedTheme, Rgb, SelectionStyle, ThemeBackground, ThemePalette, ThemeSettings, ThemeSpec,
+    ThemeStyle, builtin_themes, detect_system_appearance, resolve_backdrop, resolve_theme,
 };
+use imee_core::background::{
+    current_wallpaper_path, export_theme_package, import_background, import_theme_package,
+    render_backdrop, render_preview_acrylic,
+};
+use std::sync::Arc;
 
 const COLOR_LABELS: [&str; 10] = [
     "背景 bg",
@@ -204,10 +209,7 @@ fn import(s: &mut App) {
     };
     let parsed = std::fs::read_to_string(&path)
         .map_err(|e| format!("读取失败：{e}"))
-        .and_then(|text| {
-            serde_json::from_str::<ThemeSpec>(&text).map_err(|e| format!("JSON 无效：{e}"))
-        })
-        .and_then(|spec| spec.validate_import());
+        .and_then(|text| import_theme_package(&text, &s.paths));
     match parsed {
         Ok(mut spec) => {
             let theme = state(s);
@@ -250,8 +252,7 @@ fn export(s: &mut App) {
     else {
         return;
     };
-    match serde_json::to_string_pretty(&resolved.spec)
-        .map_err(|e| e.to_string())
+    match export_theme_package(&resolved.spec, &s.paths)
         .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
     {
         Ok(()) => s.theme_editor_notice = Some((format!("已导出主题到 {}", path.display()), true)),
@@ -602,6 +603,422 @@ pub(super) fn controls(s: &App, settings: &ThemeSettings, res: &ResolvedTheme) -
         )
 }
 
+/// Re-render the background preview only when its composited token key changes.
+/// Decoding/blur runs in the poll hook, never while walking the element tree.
+pub(super) fn sync_preview_backdrop(s: &mut App) -> bool {
+    let res = resolved(s);
+    let backdrop = resolve_backdrop(&res, &s.paths);
+    let key = format!(
+        "{:?}|{:?}|{:.3}|{:.2}|{:.3}|{}|{}|{}|{}|{}|{}|{}",
+        backdrop.source,
+        backdrop.fit,
+        backdrop.opacity,
+        backdrop.blur,
+        backdrop.tint,
+        backdrop.tint_color.hex(),
+        backdrop.auto_readability,
+        res.spec.id,
+        res.spec.palette.bg.hex(),
+        res.spec.palette.text.hex(),
+        res.layout.as_str(),
+        backdrop.fallback_reason.clone().unwrap_or_default()
+    );
+    if key == s.preview_backdrop_key {
+        return false;
+    }
+    s.preview_backdrop_key = key;
+    s.preview_backdrop_pixels = None;
+    s.preview_backdrop_note = backdrop.fallback_reason.clone();
+    let target_w = 720u32;
+    // Match the content-like aspect so Rune's intrinsic image sizing does not
+    // make the preview card much taller than its text. Tall layouts expand the
+    // card to their content and SurfaceFit::Fill covers that space.
+    let target_h = match res.layout {
+        CandidateLayoutMode::TwoRow => 160u32,
+        CandidateLayoutMode::Vertical => 190u32,
+        CandidateLayoutMode::Horizontal => 112u32,
+    };
+    if backdrop.is_image_based() {
+        match render_backdrop(&backdrop, &res.spec, target_w, target_h, 1.0) {
+            Ok(rendered) => {
+                let cache = rune::ImageCache::new(Arc::new(|| {}) as rune::Waker);
+                let img = cache.rgba(rendered.width, rendered.height, rendered.rgba);
+                s.preview_backdrop_pixels = Some(img.pixels().clone());
+                s.preview_backdrop_note = Some(format!(
+                    "背景预览已合成：{}，自动蒙层 {:.0}%{})",
+                    match backdrop.source {
+                        imee_core::appearance::BackdropSource::Image(_) => "自定义图片",
+                        imee_core::appearance::BackdropSource::Wallpaper(_) => "当前桌面壁纸",
+                        _ => "背景",
+                    },
+                    rendered.effective_tint * 100.0,
+                    if backdrop.auto_readability {
+                        "（自动可读性保护）"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            Err(error) => {
+                s.preview_backdrop_note =
+                    Some(format!("背景渲染失败，预览已回退到主题底色：{error}"));
+            }
+        }
+    } else if backdrop.is_acrylic() {
+        match render_preview_acrylic(&backdrop, &res.spec, target_w, target_h, 1.0) {
+            Ok(rendered) => {
+                let cache = rune::ImageCache::new(Arc::new(|| {}) as rune::Waker);
+                let img = cache.rgba(rendered.width, rendered.height, rendered.rgba);
+                s.preview_backdrop_pixels = Some(img.pixels().clone());
+                s.preview_backdrop_note = Some(
+                    "毛玻璃预览以当前桌面壁纸虚化示意；真实候选窗由 Windows 合成效果绘制，不支持时安全降级。"
+                        .into(),
+                );
+            }
+            Err(note) => s.preview_backdrop_note = Some(note),
+        }
+    }
+    true
+}
+
+fn clone_for_background(s: &mut App) -> bool {
+    if state(s).id.starts_with("custom-") {
+        return false;
+    }
+    create_custom(s);
+    // Background edits should not force the large advanced editor open.
+    s.theme_editor_open = false;
+    s.theme_editor_notice = None;
+    true
+}
+
+fn update_custom_background(s: &mut App, f: impl FnOnce(&mut ThemeBackground)) {
+    clone_for_background(s);
+    let id = state(s).id;
+    mutate(s, move |t| {
+        if let Some(spec) = t.custom_themes.iter_mut().find(|x| x.id == id) {
+            f(&mut spec.background);
+            spec.background = spec.background.clone().normalized();
+        }
+    });
+}
+
+fn choose_background_image(s: &mut App) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("选择候选窗背景图片（PNG / JPG / BMP）")
+        .add_filter("背景图片", &["png", "jpg", "jpeg", "bmp"])
+        .pick_file()
+    else {
+        return;
+    };
+    match import_background(&path, &s.paths) {
+        Ok(info) => {
+            let initial = !matches!(
+                resolved(s).spec.background.kind,
+                BackgroundKind::Image | BackgroundKind::Wallpaper
+            );
+            update_custom_background(s, |background| {
+                if initial {
+                    *background = ThemeBackground {
+                        kind: BackgroundKind::Image,
+                        image: None,
+                        ..ThemeBackground::default()
+                    };
+                }
+                background.kind = BackgroundKind::Image;
+                background.image = Some(info.file_name.clone());
+            });
+            s.theme_editor_notice = Some((
+                format!(
+                    "已导入背景图 {}×{}（规范化 PNG {} KB，托管复制到 Imee 主题目录）；自动蒙层保护已开启。",
+                    info.width,
+                    info.height,
+                    (info.bytes / 1024).max(1)
+                ),
+                true,
+            ));
+        }
+        Err(error) => {
+            s.theme_editor_notice = Some((format!("导入背景图片失败：{error}"), false));
+        }
+    }
+}
+
+fn backdrop_set_kind(s: &mut App, kind: BackgroundKind) {
+    let current = resolved(s).spec.background.clone().normalized();
+    let custom = state(s).id.starts_with("custom-");
+    match kind {
+        BackgroundKind::Image => {
+            choose_background_image(s);
+            return;
+        }
+        BackgroundKind::Wallpaper => {
+            if current_wallpaper_path().is_none() {
+                s.theme_editor_notice = Some((
+                    "未找到当前 Windows 桌面壁纸文件（纯色桌面或壁纸路径不可用）".into(),
+                    false,
+                ));
+                return;
+            }
+            if custom && current.kind == BackgroundKind::Wallpaper {
+                return;
+            }
+            update_custom_background(s, |background| {
+                let keep = matches!(
+                    background.kind,
+                    BackgroundKind::Image | BackgroundKind::Wallpaper
+                );
+                background.kind = BackgroundKind::Wallpaper;
+                if !keep {
+                    background.fit = BackgroundFit::Cover;
+                    background.opacity = 0.78;
+                    background.blur = 0.0;
+                    background.tint = 0.62;
+                    background.auto_readability = true;
+                }
+            });
+            s.theme_editor_notice = Some((
+                "已跟随当前 Windows 桌面壁纸；背景仅在 Imee 候选窗内部裁切显示，不读取或修改你的原始图片。"
+                    .into(),
+                true,
+            ));
+        }
+        BackgroundKind::Acrylic => {
+            if !custom && current.kind == BackgroundKind::Acrylic {
+                return;
+            }
+            if custom && current.kind == BackgroundKind::Acrylic {
+                return;
+            }
+            update_custom_background(s, |background| {
+                *background = ThemeBackground::acrylic();
+            });
+            s.theme_editor_notice = Some((
+                "已切换为系统毛玻璃材质；在 Windows 支持时显示柔光透明，高对比/RDP/减透明环境自动回退实色。"
+                    .into(),
+                true,
+            ));
+        }
+        BackgroundKind::Solid => {
+            if current.kind == BackgroundKind::Solid && !custom {
+                return;
+            }
+            if current.kind == BackgroundKind::Solid && custom {
+                return;
+            }
+            update_custom_background(s, |background| {
+                background.kind = BackgroundKind::Solid;
+                background.image = None;
+            });
+            s.theme_editor_notice = Some(("已恢复主题纯色背景。".into(), true));
+        }
+    }
+}
+
+fn remove_background_image(s: &mut App) {
+    if !state(s).id.starts_with("custom-") {
+        return;
+    }
+    update_custom_background(s, |background| {
+        background.kind = BackgroundKind::Solid;
+        background.image = None;
+    });
+    s.theme_editor_notice = Some((
+        "已移除该主题的自定义背景图并恢复纯色；源图片未被修改。".into(),
+        true,
+    ));
+}
+
+fn backdrop_set_fit(s: &mut App, fit: BackgroundFit) {
+    update_custom_background(s, move |background| {
+        background.fit = fit;
+    });
+    s.theme_editor_notice = Some((format!("背景适配已切换为 {}", fit.as_str()), true));
+}
+
+fn set_backdrop_opacity(s: &mut App, v: f32) {
+    update_custom_background(s, move |background| background.opacity = v);
+}
+fn set_backdrop_blur(s: &mut App, v: f32) {
+    update_custom_background(s, move |background| background.blur = v);
+}
+fn set_backdrop_tint(s: &mut App, v: f32) {
+    update_custom_background(s, move |background| background.tint = v);
+}
+fn set_backdrop_auto_toggle(s: &mut App) {
+    let current = resolved(s).spec.background.auto_readability;
+    update_custom_background(s, move |background| {
+        background.auto_readability = !current;
+    });
+}
+
+/// "背景与质感" panel: local image/wallpaper/acrylic choice, fit, blur, scrim
+/// and readability protection. Editing a built-in theme clones it into a
+/// custom theme so the built-in catalogue stays curated and reproducible.
+pub(super) fn backdrop_panel(s: &App) -> El {
+    let res = resolved(s);
+    let backdrop = resolve_backdrop(&res, &s.paths);
+    let bg = res.spec.background.clone().normalized();
+    let kind = bg.kind;
+    let is_custom = state(s).id.starts_with("custom-");
+    let source_label = match &backdrop.source {
+        imee_core::appearance::BackdropSource::Solid => "主题纯色".to_string(),
+        imee_core::appearance::BackdropSource::Image(path) => format!(
+            "自定义图片 · {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("背景图")
+        ),
+        imee_core::appearance::BackdropSource::Wallpaper(_) => "当前 Windows 桌面壁纸".to_string(),
+        imee_core::appearance::BackdropSource::Acrylic => "系统毛玻璃".to_string(),
+    };
+    let kind_button = |key: &'static str, label: &'static str, target: BackgroundKind| {
+        let btn = if kind == target {
+            primary(key, label)
+        } else {
+            button(key, label)
+        };
+        btn.on_press(move |s: &mut App, _tx: &mut Tx| backdrop_set_kind(s, target))
+    };
+    let mut out = col()
+        .w_full()
+        .gap(9.0)
+        .child(section("背景与质感"))
+        .child(hint("每套主题可独立设置背景。图片只接受本地 PNG/JPG/BMP，校验后规范化复制到 Imee 托管目录；高对比模式自动禁用背景图与透明，RDP/减透明环境关闭毛玻璃和模糊。"))
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .flex_wrap()
+                .items_center()
+                .child(kind_button("backdrop-kind-solid", "主题纯色", BackgroundKind::Solid))
+                .child(kind_button("backdrop-kind-image", "本地图片…", BackgroundKind::Image))
+                .child(kind_button(
+                    "backdrop-kind-wallpaper",
+                    "跟随桌面壁纸",
+                    BackgroundKind::Wallpaper,
+                ))
+                .child(kind_button("backdrop-kind-acrylic", "系统毛玻璃", BackgroundKind::Acrylic))
+                .child(if kind == BackgroundKind::Image && is_custom {
+                    button("backdrop-remove-image", "移除图片").on_press(|s: &mut App, _tx: &mut Tx| remove_background_image(s))
+                } else {
+                    el().h(0.0)
+                })
+                .child(button("backdrop-import-image", "选择本地图片…").on_press(|s: &mut App, _tx: &mut Tx| choose_background_image(s))),
+        )
+        .child(
+            text(format!(
+                "当前材质：{}；{}",
+                source_label,
+                if backdrop.is_acrylic() {
+                    "由 Windows 合成透明，预览仅供参考".to_string()
+                } else if backdrop.is_image_based() {
+                    format!(
+                        "适配 {} · 图片贡献 {:.0}%{} · 模糊 {:.0}px · 主题蒙层 {:.0}%{}",
+                        bg.fit.as_str(),
+                        bg.opacity * 100.0,
+                        if bg.auto_readability { "（自动可读性）" } else { "" },
+                        bg.blur,
+                        bg.tint * 100.0,
+                        if bg.auto_readability { " + 自动提升" } else { "" }
+                    )
+                } else {
+                    "纯色".to_string()
+                }
+            ))
+            .font(label_style(11.5, 500.0))
+            .color(muted()),
+        );
+    if let Some(reason) = &backdrop.fallback_reason {
+        out = out.child(
+            text(format!("⚠ {reason}"))
+                .key("backdrop-fallback")
+                .font(label_style(11.5, 550.0))
+                .color(amber())
+                .wrap(),
+        );
+    }
+    if let Some((notice, ok)) = &s.theme_editor_notice {
+        out = out.child(
+            text(notice.clone())
+                .key("backdrop-notice")
+                .font(label_style(11.5, 500.0))
+                .color(if *ok { green() } else { amber() })
+                .wrap(),
+        );
+    }
+    if backdrop.is_image_based() && is_custom {
+        let fit_btn = |key: &'static str, label: &'static str, target: BackgroundFit| {
+            let btn = if bg.fit == target {
+                primary(key, label)
+            } else {
+                button(key, label)
+            };
+            btn.on_press(move |s: &mut App, _tx: &mut Tx| backdrop_set_fit(s, target))
+        };
+        out = out
+            .child(
+                row()
+                    .w_full()
+                    .gap(7.0)
+                    .flex_wrap()
+                    .items_center()
+                    .child(text("图片适配：").font(label_style(12.0, 550.0)).color(muted()))
+                    .child(fit_btn("backdrop-fit-cover", "填充裁切 Cover", BackgroundFit::Cover))
+                    .child(fit_btn("backdrop-fit-contain", "完整显示 Contain", BackgroundFit::Contain))
+                    .child(fit_btn("backdrop-fit-tile", "平铺 Tile", BackgroundFit::Tile)),
+            )
+            .child(slider_control(
+                "backdrop-opacity",
+                "图片贡献 · 0–100%（越低越接近主题底色）",
+                bg.opacity,
+                0.0,
+                1.0,
+                0.05,
+                false,
+                format!("{:.0}%", bg.opacity * 100.0),
+                set_backdrop_opacity,
+            ))
+            .child(slider_control(
+                "backdrop-blur",
+                "背景模糊 · 0–24px（渲染前预模糊并缓存）",
+                bg.blur,
+                0.0,
+                24.0,
+                1.0,
+                false,
+                format!("{:.0}px", bg.blur),
+                set_backdrop_blur,
+            ))
+            .child(slider_control(
+                "backdrop-tint",
+                "主题蒙层 · 0–95%（在图片上叠加主题底色以保护文字）",
+                bg.tint,
+                0.0,
+                0.95,
+                0.05,
+                false,
+                format!("{:.0}%", bg.tint * 100.0),
+                set_backdrop_tint,
+            ))
+            .child(
+                check(
+                    "backdrop-auto-readability",
+                    "自动可读性保护：按图片均值亮度自动提高主题蒙层，确保正文对比度目标（4.5:1，高对比 7:1）",
+                    bg.auto_readability,
+                )
+                .on_press(|s: &mut App, _tx: &mut Tx| set_backdrop_auto_toggle(s)),
+            );
+    }
+    if kind == BackgroundKind::Acrylic {
+        out = out.child(hint("系统毛玻璃会尝试 Windows 合成透明/模糊；无法支持的环境保持清晰实色。可在自定义主题的高级编辑器中调整玻璃不透明度。"));
+    }
+    if !is_custom && kind != BackgroundKind::Solid {
+        out = out.child(hint("内置主题经过调校；直接修改背景会自动创建一个可编辑的自定义主题副本，不改变内置主题本身。"));
+    }
+    out
+}
+
 pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     let p = &res.spec.palette;
     let shape = &res.spec.shape;
@@ -746,7 +1163,11 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
         .py((if compact { 8.0 } else { 12.0 } * scale).round())
         .radius(shape.radius.clamp(0.0, 16.0))
         .fill(rgb_color(p.bg))
-        .border(shape.border_width.max(0.0), rgb_color(p.border));
+        .border(shape.border_width.max(0.0), rgb_color(p.border))
+        .clip_rounded(shape.radius.clamp(0.0, 16.0));
+    if let Some(pixels) = &s.preview_backdrop_pixels {
+        out = out.pixels_fit(pixels, rune::SurfaceFit::Fill);
+    }
     let mut header = row().w_full().justify_between().items_center().child(
         text("wan xiang")
             .key("preview-composition")

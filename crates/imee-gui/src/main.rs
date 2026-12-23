@@ -26,7 +26,7 @@ use imee_core::voice_local::{
     parse_worker_reply,
 };
 use imee_core::workspace::{SourceInspection, inspect_source};
-use rune::TextEdit;
+use rune::{Pixels, TextEdit};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -111,6 +111,9 @@ struct App {
     theme_editor_desc: TextEdit,
     theme_editor_hex: Vec<TextEdit>,
     theme_editor_notice: Option<(String, bool)>,
+    preview_backdrop_pixels: Option<Pixels>,
+    preview_backdrop_key: String,
+    preview_backdrop_note: Option<String>,
     menu_dirty: bool,
     edition_picker_open: bool,
     scheme_picker_open: bool,
@@ -228,6 +231,9 @@ impl App {
             theme_editor_desc: TextEdit::new(""),
             theme_editor_hex: Vec::new(),
             theme_editor_notice: None,
+            preview_backdrop_pixels: None,
+            preview_backdrop_key: String::new(),
+            preview_backdrop_note: None,
             menu_dirty: false,
             edition_picker_open: false,
             scheme_picker_open: false,

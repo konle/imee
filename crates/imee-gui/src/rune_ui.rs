@@ -430,6 +430,7 @@ fn sync_preview_font(s: &mut App, tx: &mut Tx) -> bool {
 
 fn rune_poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     let mut dirty = sync_preview_font(s, tx);
+    dirty |= theme_ui::sync_preview_backdrop(s);
     let was_busy = s.task_rx.is_some();
     s.poll_task();
     s.sync_shadows_after_tasks();
@@ -2649,6 +2650,7 @@ fn appearance_page(s: &App) -> El {
                 .child(palettes),
         ))
         .child(panel(theme_ui::controls(s, &theme_settings, &theme_resolved)))
+        .child(panel(theme_ui::backdrop_panel(s)))
         .child(panel(
             col()
                 .w_full()
@@ -2669,6 +2671,16 @@ fn appearance_page(s: &App) -> El {
                 .gap(9.0)
                 .child(section("实时主题预览 · 与候选宿主共用同一 Token"))
                 .child(preview)
+                .child(if let Some(note) = &s.preview_backdrop_note {
+                    text(note.clone())
+                        .key("preview-backdrop-note")
+                        .font(label_style(11.5, 500.0))
+                        .color(muted())
+                        .w_full()
+                        .wrap()
+                } else {
+                    el().h(0.0)
+                })
                 .child(
                     text(s.preview_font_info.clone())
                         .key("preview-font-info")
@@ -3799,7 +3811,7 @@ mod rune_headless_tests {
     // Deliberately taller than any page so a test can synthesize clicks on
     // every control without coupling the test to scroll animation timing.
     // The production window (1100x720) scrolls normally.
-    const HEIGHT: f32 = 2600.0;
+    const HEIGHT: f32 = 3400.0;
 
     fn isolated_app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().expect("temp home");
@@ -4710,5 +4722,107 @@ mod rune_headless_tests {
         assert!(rt.find("preview-pagination").is_none());
         let (hints, _) = rt.presented("preview-hints").unwrap();
         assert!(hints[0] > center, "hints-only must remain right-anchored");
+    }
+
+    #[test]
+    fn background_image_preview_and_backdrop_controls_use_managed_asset() {
+        let (_dir, mut app) = isolated_app();
+        let source = app.paths.home.join("fixture-bg.png");
+        image::RgbaImage::from_pixel(160, 80, image::Rgba([30, 90, 170, 255]))
+            .save(&source)
+            .unwrap();
+        let info = imee_core::background::import_background(&source, &app.paths).unwrap();
+        let mut spec = imee_core::appearance::builtin_themes()
+            .into_iter()
+            .find(|theme| theme.id == "ink")
+            .unwrap();
+        spec.id = "custom-backdrop-1".into();
+        spec.name = "背景测试".into();
+        spec.background = imee_core::appearance::ThemeBackground {
+            kind: imee_core::appearance::BackgroundKind::Image,
+            image: Some(info.file_name.clone()),
+            ..Default::default()
+        };
+        let mut ts = imee_core::appearance::ThemeSettings::default();
+        ts.id = spec.id.clone();
+        ts.auto_scheme = false;
+        ts.custom_themes.push(spec);
+        app.settings.theme = Some(ts);
+        app.settings.palette = "custom-backdrop-1".into();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("preview-backdrop-note").is_some());
+        assert!(rt.find("backdrop-kind-image").is_some());
+        assert!(rt.find("backdrop-fit-tile").is_some());
+        assert!(rt.find("backdrop-opacity").is_some());
+        assert!(rt.find("backdrop-blur").is_some());
+        assert!(rt.find("backdrop-tint").is_some());
+        assert!(rt.find("backdrop-auto-readability").is_some());
+
+        rt.click("backdrop-fit-tile");
+        rt.click("backdrop-auto-readability");
+        rt.frame(1.0 / 60.0);
+        let saved = persisted(&rt).theme.unwrap();
+        let custom = saved
+            .custom_themes
+            .iter()
+            .find(|theme| theme.id == "custom-backdrop-1")
+            .unwrap();
+        assert_eq!(
+            custom.background.fit,
+            imee_core::appearance::BackgroundFit::Tile
+        );
+        assert!(!custom.background.auto_readability);
+        assert!(rt.state.preview_backdrop_pixels.is_some());
+
+        rt.click("backdrop-kind-solid");
+        rt.frame(1.0 / 60.0);
+        let saved = persisted(&rt).theme.unwrap();
+        let custom = saved
+            .custom_themes
+            .iter()
+            .find(|theme| theme.id == "custom-backdrop-1")
+            .unwrap();
+        assert_eq!(
+            custom.background.kind,
+            imee_core::appearance::BackgroundKind::Solid
+        );
+        assert!(custom.background.image.is_none());
+        assert!(rt.state.preview_backdrop_pixels.is_none());
+    }
+
+    #[test]
+    fn choosing_acrylic_from_builtin_clones_custom_theme_without_editing_catalog() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        rt.click("backdrop-kind-acrylic");
+        rt.frame(1.0 / 60.0);
+        let saved = persisted(&rt).theme.expect("theme persisted");
+        assert!(saved.id.starts_with("custom-"));
+        assert!(
+            !rt.state.theme_editor_open,
+            "background edits keep advanced editor closed"
+        );
+        let custom = saved
+            .custom_themes
+            .iter()
+            .find(|theme| theme.id == saved.id)
+            .unwrap();
+        assert_eq!(
+            custom.background.kind,
+            imee_core::appearance::BackgroundKind::Acrylic
+        );
+        assert!(
+            imee_core::appearance::builtin_themes()
+                .iter()
+                .find(|t| t.id == "ink")
+                .unwrap()
+                .background
+                .kind
+                == imee_core::appearance::BackgroundKind::Solid,
+            "built-in catalogue must stay unchanged"
+        );
     }
 }
