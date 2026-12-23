@@ -97,6 +97,36 @@
 
 ## 验证与人工验收
 
+## 背景与质感（图片 / 壁纸 / 毛玻璃）
+
+每套主题新增 `ThemeBackground` Token，随主题保存、导出和导入：
+
+- `kind`：`solid` 主题纯色、`image` 本地图片、`wallpaper` 跟随当前 Windows 桌面壁纸、`acrylic` 系统毛玻璃/柔光透明。
+- 图片：仅本地 PNG / JPG / JPEG / BMP；单文件 ≤12MB、单边 ≤8192、总像素 ≤4000 万；解码后按最长边 ≤4096 规范化成 PNG，按 SHA-256 截断命名存入 `<Imee home>/themes/backgrounds/bg-<hash>.png`。同一内容自动去重，不修改原始图片。
+- 适配：`cover` 填充裁切、`contain` 完整居中、`tile` 平铺（超过窗口时等比缩小到可容纳）。
+- 质感参数：图片贡献 `opacity` 0–100%、预渲染模糊 `blur` 0–24px、主题色蒙层 `tint` 0–95%、自定义蒙层颜色（高级 Tokens 暂用主题背景色）。
+- 可读性保护 `auto_readability`：对**每一个合成后的背景像素**检查最差对比度，从配置蒙层强度起逐步提高，直到所有像素相对主题正文色达到 4.5:1、次要文字达到 3:1（高对比 7:1）。不是只看均值，因此多色/深条纹背景上的单个候选标签也不会落到低对比区域。文字、选中态、分页始终绘制在背景与蒙层之上，文字本身不透明。
+- 高对比模式：强制实色，完全忽略图片/透明；RDP 或 `IMEE_REDUCE_EFFECTS=1`：关闭模糊与毛玻璃，回退实色；背景资源缺失/无法解码：回退主题纯色并显示警告。
+- 内置玻璃主题 `Frosted / Frosted Night` 的 `background.kind=acrylic`。宿主优先尝试系统合成；当前 Windows 11 build 26300 的 GDI 窗口在启用 native accent 时出现内容不可见，因此**默认安全策略**为：若当前桌面壁纸可读，就用 `render_preview_acrylic` 的模糊/着色壁纸样本作为**不透明**背景（不加 layered，避免真实桌面内容与样本双曝）；仅当无壁纸/样本失败时，才使用受控 `WS_EX_LAYERED` alpha + 纯色主题底。高对比/RDP 仍回退实色。native accent 仅保留为显式诊断 opt-in，绝不默认启用。
+- 为避免每次按键重复解码/模糊，GDI 宿主缓存按 `source path + modified + fit/opacity/blur/tint + theme colors + window size + scale` 计算 key 的已合成位图；缓存命中后仅做一次位图绘制。设置页预览在 `rune_poll` 中按同一 key 变更才重算，以 720×112/160/190 的布局近似尺寸生成，叠在候选内容下层。
+- 编辑内置主题的背景会自动创建一个自定义主题副本，内置画廊不变；移除图片恢复纯色。背景图与 `ThemeStyle::Glass` 解耦：自定义玻璃主题也可显式选择纯色（此时不启用透明）。
+
+### 主题包
+
+`导出当前主题` 生成自包含的 `.imeetheme.json`：`format: imee-theme-package`、`version: 1`、`theme` 与 `assets`（背景图 PNG 的 base64）。导入同时兼容旧版纯 `ThemeSpec` JSON：
+
+- 主题包：校验格式/版本、资源名、MIME、base64、大小与图片解码；重新规范化/哈希并写入本机受管目录再应用。
+- 纯主题 JSON：若引用图片但本机没有对应资源，明确报错而不是静默丢掉背景；不含图片的主题照常导入。
+- 导入冲突自动生成唯一 `custom-*` id；恶意路径如 `../evil.png` 不可能作为资源名（只接受单层安全文件名）。
+
+### 背景实拍
+
+- [Rune 设置页 · 本地图片背景预览](assets/candidate-themes/settings-background-preview.png)：可见“背景与质感”面板、托管文件名、适配/贡献/模糊/蒙层/可读性控制和实际合成在候选预览下层的渐变背景；分页左下、提示右下与真实候选一致。
+- [原生候选 · 自定义图片 Cover](assets/candidate-themes/smoke-background-image-cover.png)：逐像素最差对比度蒙层后，深蓝条纹区域上的文字和标签仍清晰可读。
+- [原生候选 · 当前桌面壁纸 Cover + 模糊](assets/candidate-themes/smoke-background-wallpaper-cover.png)。
+- [原生候选 · 柔光玻璃（模糊壁纸样本，不透明、无双曝）](assets/candidate-themes/smoke-background-frosted.png)。
+- [原生候选 · 减透明环境自动实色降级](assets/candidate-themes/smoke-background-frosted-reduced.png)。
+
 ### 已完成的视觉冒烟
 
 - Rune 无窗口确定性快照（1280 宽）：[主题画廊与实时预览](assets/candidate-themes/settings-theme-center.png)。15 套主题色卡都带主题自身背景上的“1. 万象”样例，深色主题近白文字不再直接画在浅色卡片上而显得空白。
