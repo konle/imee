@@ -28,7 +28,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7
 
 - `imee-gui`、`imee-ai-host` 及锁定文件已无 eframe/egui/egui-winit/egui_glow/winit 依赖；Rune 代码直接使用 pinned `rune` facade 的 core 组件，没有引入 `rune-kit` 或额外 UI 依赖。
 - `rfd` 继续只负责原生文件/文件夹选择。候选窗、托盘、语音胶囊保持原生 Win32/GDI，不在本次 UI 框架替换范围。
-- 最终本地验证：`cargo fmt --all`、`cargo build --offline -p imee-ai-host -p imee-gui` 成功；两个测试目标共 **32 项通过**（设置 11、AI host 21）。随后已构建可安装的 `0.14.2-rune.1` release 预览并做原生窗口冒烟，产物大小、校验值和体验说明见 [Rune Preview](../../RUNE-PREVIEW.md)；性能数字仍只作本机观测，不是跨机基准。
+- 最终本地验证：`cargo fmt --all`、`cargo build --offline -p imee-ai-host -p imee-gui` 成功；两个测试目标共 **32 项通过**（设置 11、AI host 21）。随后已构建可安装的 `0.14.3-rune.1` release 预览并做原生窗口冒烟，产物大小、校验值和体验说明见 [Rune Preview](../../RUNE-PREVIEW.md)；性能数字仍只作本机观测，不是跨机基准。
 
 ## 3. 已推送的小步提交
 
