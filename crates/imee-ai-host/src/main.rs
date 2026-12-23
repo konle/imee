@@ -182,7 +182,9 @@ struct AiApp {
     generation: u64,
     focus_input: bool,
     last_settings_check: Instant,
-    home_pos: egui::Pos2,
+    /// eframe reveals its window after painting the first frame. A host that
+    /// was pre-warmed without `--show` hides it again on that first logic pass.
+    hide_after_first_frame: bool,
 }
 
 impl AiApp {
@@ -193,7 +195,6 @@ impl AiApp {
         rx: Receiver<Hotkey>,
         hotkey_health: Arc<hotkeys::HotkeyHealth>,
         show_now: bool,
-        home_pos: egui::Pos2,
     ) -> Self {
         install_fonts(&cc.egui_ctx);
         let wake_ctx = cc.egui_ctx.clone();
@@ -235,7 +236,7 @@ impl AiApp {
             generation: 0,
             focus_input: true,
             last_settings_check: Instant::now(),
-            home_pos,
+            hide_after_first_frame: !show_now,
         }
     }
 
@@ -243,16 +244,17 @@ impl AiApp {
         self.visible = show;
         self.image_paste_key_down = false;
         if show {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(self.home_pos));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(790.0, 620.0)));
+            if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         } else {
-            // Keep the native viewport mapped but off-screen. Toggling native
-            // Visible(false/true) is unreliable across Winit backends; moving
-            // the always-topmost tool window is reversible and non-activating.
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                -20_000.0, -20_000.0,
-            )));
+            // Hide the ordinary taskbar window. eframe keeps invoking `logic`
+            // while hidden, so hotkeys, health and streaming keep working
+            // without parking the window off-screen or forcing it topmost.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             if self.last_external_target != 0 {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
@@ -444,8 +446,22 @@ impl AiApp {
             Hotkey::Translate { target } => ("translate", target),
         };
         if self.visible && kind == "open" {
-            self.cancel_generation();
-            self.show_window(ctx, false);
+            let (focused, minimized) = ctx.input(|i| {
+                let viewport = i.viewport();
+                (
+                    viewport.focused.unwrap_or(false),
+                    viewport.minimized.unwrap_or(false),
+                )
+            });
+            if focused && !minimized {
+                self.cancel_generation();
+                self.show_window(ctx, false);
+                return;
+            }
+            // An ordinary window can be minimized or covered by another app.
+            // The hotkey then behaves like taskbar activation: raise the
+            // existing window without discarding its draft or recapturing.
+            self.show_window(ctx, true);
             return;
         }
         self.settings = self.paths.load_settings().unwrap_or_default();
@@ -909,15 +925,40 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 impl eframe::App for AiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let ctx = &ctx;
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Liveness is stamped by the UI thread itself. This timer is handled
         // by the eframe/winit event loop and cannot be replaced by a detached
         // background heartbeat: if the UI thread is genuinely blocked, no
-        // update runs and the supervisor still observes stale health.
+        // logic pass runs and the supervisor still observes stale health.
+        // eframe 0.38 runs `logic` for hidden, minimized and occluded windows
+        // too, so an ordinary minimized window is not mistaken for a hang.
         ctx.request_repaint_after(HEARTBEAT_WAKE_INTERVAL);
         self.write_health();
+        if self.hide_after_first_frame && !self.visible {
+            self.hide_after_first_frame = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            // The title-bar X dismisses the assistant to the tray, exactly
+            // like Esc. The resident host must survive so the global hotkey
+            // and the settings-page launch button can bring it back.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.status == Status::Running {
+                self.cancel_generation();
+            }
+            self.show_window(ctx, false);
+            self.reject_native_commits(CommitStatus::NotFocused);
+            self.set_native_focus(None);
+            return;
+        }
+        // The settings app reveals an already-running host through
+        // ShowWindow. Adopt that external activation instead of leaving our
+        // logical visibility stuck at hidden.
+        if !self.visible && ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
+            self.visible = true;
+            self.hide_after_first_frame = false;
+            self.image_paste_key_down = false;
+        }
         while let Ok(event) = self.hotkeys.try_recv() {
             self.handle_hotkey(ctx, event);
         }
@@ -928,9 +969,20 @@ impl eframe::App for AiApp {
                 self.settings = fresh;
             }
         }
-        if !self.visible {
+        // eframe skips `ui` while minimized or fully occluded. Reject native
+        // commits promptly in that state rather than leaving a sink request
+        // waiting for a repaint that cannot happen yet.
+        let paintable = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+        if !self.visible || !paintable {
             self.reject_native_commits(CommitStatus::NotFocused);
             self.set_native_focus(None);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        if !self.visible {
             return;
         }
         let running = self.status == Status::Running;
@@ -997,7 +1049,7 @@ impl eframe::App for AiApp {
                             .size(13.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("关闭 Esc").clicked() {
+                        if ui.button("隐藏 Esc").clicked() {
                             if self.status == Status::Running {
                                 self.cancel_generation();
                             }
@@ -1377,34 +1429,25 @@ fn main() -> eframe::Result<()> {
         tx,
         Arc::clone(&hotkey_health),
     );
-    let screen_w = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-            windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
-        )
-    };
-    let screen_h = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-            windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
-        )
-    };
     let width = 790.0;
     let height = 620.0;
-    let x = ((screen_w as f32 - width) / 2.0).max(0.0);
-    let y = ((screen_h as f32 - height) / 2.0).max(0.0);
+    // This is an ordinary desktop window, not a centered always-on-top HUD.
+    // It deliberately has no forced position: Windows cascades the initial
+    // placement, and afterwards the user owns its position, size and z-order.
+    // Title-bar dragging, minimize, maximize and resize all come from the
+    // native frame provided by winit/Windows, just like the settings window.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([width, height])
-            .with_position(if show_now {
-                [x, y]
-            } else {
-                [-20_000.0, -20_000.0]
-            })
+            .with_min_inner_size([620.0, 460.0])
             .with_title("Imee AI")
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_visible(true),
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_taskbar(true)
+            .with_minimize_button(true)
+            .with_maximize_button(true)
+            .with_close_button(true)
+            .with_visible(show_now),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -1418,7 +1461,6 @@ fn main() -> eframe::Result<()> {
                 rx,
                 hotkey_health,
                 show_now,
-                egui::pos2(x, y),
             )))
         }),
     );
