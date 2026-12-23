@@ -145,6 +145,15 @@ fn present_own_window() {
     }
 }
 
+fn own_main_window_visible() -> bool {
+    own_main_window().is_some_and(|raw| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(windows::Win32::Foundation::HWND(
+            raw as *mut std::ffi::c_void,
+        ))
+        .as_bool()
+    })
+}
+
 /// Apply one native commit to Rune's `TextEdit` byte caret model. Returns the
 /// new caret byte offset. `ReplaceSelection` without a non-empty selection is
 /// rejected without touching the document.
@@ -289,6 +298,15 @@ struct AiState {
     generation: u64,
     focus_input: bool,
     last_settings_check: Instant,
+    /// Set on the press that handled a clipboard-image shortcut; released by
+    /// the window-wide key-up hook so auto-repeat cannot attach duplicates.
+    image_paste_key_down: bool,
+    /// Same edge guard for Enter chords that submit/confirm/stop. Without it a
+    /// held Ctrl+Enter could cancel generation and then restart it.
+    submit_key_down: bool,
+    /// When we ask Rune to hide, ignore this process's still-foreground window
+    /// until the hide has landed, so logical visibility cannot flip back.
+    hide_adoption_suppressed: Option<Instant>,
 }
 
 impl AiState {
@@ -338,17 +356,24 @@ impl AiState {
             generation: 0,
             focus_input: true,
             last_settings_check: Instant::now(),
+            image_paste_key_down: false,
+            submit_key_down: false,
+            hide_adoption_suppressed: None,
         }
     }
 
     fn show_window(&mut self, show: bool) {
+        self.image_paste_key_down = false;
+        self.submit_key_down = false;
         self.visible = show;
         if show {
+            self.hide_adoption_suppressed = None;
             self.handle.show();
             self.handle.focus();
             present_own_window();
             self.handle.wake();
         } else {
+            self.hide_adoption_suppressed = Some(Instant::now());
             self.handle.hide();
             if self.last_external_target != 0 {
                 unsafe {
@@ -375,7 +400,8 @@ impl AiState {
         }
     }
 
-    fn poll_native_commits(&mut self) {
+    fn poll_native_commits(&mut self) -> bool {
+        let mut changed = false;
         loop {
             let Some(request) = self.native_sink.as_ref().and_then(|sink| sink.try_recv()) else {
                 break;
@@ -389,7 +415,11 @@ impl AiState {
             {
                 CommitStatus::TargetChanged
             } else if let Some(field) = self.native_focus {
-                self.apply_native_edit(field, &request.text, request.intent)
+                let result = self.apply_native_edit(field, &request.text, request.intent);
+                if result == CommitStatus::Applied {
+                    changed = true;
+                }
+                result
             } else {
                 CommitStatus::NotFocused
             };
@@ -402,6 +432,7 @@ impl AiState {
             }
             request.respond(status);
         }
+        changed
     }
 
     fn apply_native_edit(
@@ -610,13 +641,23 @@ impl AiState {
     }
 
     fn attach_clipboard_image(&mut self) -> Result<(), String> {
+        self.attach_clipboard_image_data(image_input::read_clipboard_image())
+    }
+
+    /// Apply one clipboard read result. Split from the Win32 clipboard call so
+    /// headless tests can exercise routing, limits and repeat suppression with
+    /// synthetic images without ever opening or replacing the user clipboard.
+    fn attach_clipboard_image_data(
+        &mut self,
+        image: Result<image_input::ClipboardImage, String>,
+    ) -> Result<(), String> {
         if self.attachments.len() >= image_input::MAX_ATTACHMENTS {
             return Err(format!(
                 "每次最多附加 {} 张图片；请先移除一张再粘贴。",
                 image_input::MAX_ATTACHMENTS
             ));
         }
-        let image = match image_input::read_clipboard_image() {
+        let image = match image {
             Ok(image) => image,
             Err(error) => {
                 diagnostics::info(&format!("clipboard image attach failed: {error}"));
@@ -654,6 +695,40 @@ impl AiState {
             self.provider_badge()
         );
         Ok(())
+    }
+
+    /// Decide and execute Ctrl+V / Ctrl+Shift+V in command mode. Ordinary
+    /// Ctrl+V with non-empty text is left entirely to Rune's focused editor.
+    /// Image attachment is edge-triggered; while the chord is held its repeats
+    /// are consumed without reading the clipboard again.
+    fn paste_shortcut(
+        &mut self,
+        force_image: bool,
+        has_text: bool,
+        read_image: impl FnOnce() -> Result<image_input::ClipboardImage, String>,
+    ) -> bool {
+        if !self.is_command_mode() {
+            self.image_paste_key_down = false;
+            return false;
+        }
+        diagnostics::info(&format!(
+            "paste shortcut: force_image={force_image} clipboard_has_text={has_text}"
+        ));
+        if !force_image && has_text {
+            // Leave ordinary text paste to Rune's focused TextEdit.
+            return false;
+        }
+        if self.image_paste_key_down {
+            return true;
+        }
+        self.image_paste_key_down = true;
+        if let Err(error) = self.attach_clipboard_image_data(read_image())
+            && force_image
+        {
+            self.status = Status::Notice;
+            self.status_text = error;
+        }
+        true
     }
 
     fn start_generation(&mut self, action: Action) {
@@ -872,13 +947,26 @@ impl AiState {
 fn poll_app(s: &mut AiState, _now: f64, tx: &mut Tx) -> bool {
     let mut dirty = false;
     s.write_health();
+    if let Some(requested) = s.hide_adoption_suppressed {
+        // Our own hide is asynchronous. Until Win32 reports the window hidden
+        // (or a short grace window elapses), an own-process foreground window
+        // is stale state from before the hide, not an external ShowWindow.
+        if !own_main_window_visible() || requested.elapsed() > Duration::from_millis(150) {
+            s.hide_adoption_suppressed = None;
+        }
+    }
     if s.native_ready && !s.visible {
         let foreground =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
         // The settings app reveals an already-running host with ShowWindow.
         // Adopt that activation instead of leaving our logical state hidden.
-        if AiState::own_window(foreground) {
+        if s.hide_adoption_suppressed.is_none()
+            && own_main_window_visible()
+            && AiState::own_window(foreground)
+        {
             s.visible = true;
+            s.image_paste_key_down = false;
+            s.submit_key_down = false;
             dirty = true;
         }
     }
@@ -892,14 +980,25 @@ fn poll_app(s: &mut AiState, _now: f64, tx: &mut Tx) -> bool {
     if s.last_settings_check.elapsed() > Duration::from_millis(650) {
         s.last_settings_check = Instant::now();
         if let Ok(fresh) = s.paths.load_settings() {
-            s.settings = fresh;
+            if fresh != s.settings {
+                s.settings = fresh;
+                dirty = true;
+            }
         }
     }
-    if s.visible && s.is_command_mode() {
-        s.poll_native_commits();
+    // Rune's `window_visible` is false while hidden, minimized or fully
+    // covered. As in egui, a window the user cannot see must not advertise
+    // editable native-sink targets.
+    if s.visible && tx.window_visible() && s.is_command_mode() {
+        if s.poll_native_commits() {
+            dirty = true;
+        }
     } else {
         s.reject_native_commits(CommitStatus::NotFocused);
         s.set_native_focus(None);
+    }
+    if !s.is_command_mode() {
+        s.image_paste_key_down = false;
     }
     if s.focus_input && s.visible {
         tx.focus_when_shown(AiTextField::Instruction.key(), false);
@@ -956,6 +1055,10 @@ fn on_key_capture(s: &mut AiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Enter && ev.mods.ctrl {
+        if s.submit_key_down {
+            return true;
+        }
+        s.submit_key_down = true;
         if running {
             s.cancel_generation();
             return true;
@@ -971,8 +1074,11 @@ fn on_key_capture(s: &mut AiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && ev.key == Key::Enter
         && !ev.mods.ctrl
         && !ev.mods.shift
-        && !ev.mods.alt
     {
+        if s.submit_key_down {
+            return true;
+        }
+        s.submit_key_down = true;
         let action = s.action.unwrap_or(Action::Custom);
         if action.is_informational() {
             tx.copy(s.result.clone());
@@ -984,23 +1090,18 @@ fn on_key_capture(s: &mut AiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.is_command_mode() && ev.is_command('v') {
-        let force_image = ev.mods.shift;
-        let has_text = clipboard::has_nonempty_text();
-        diagnostics::info(&format!(
-            "paste shortcut: force_image={force_image} clipboard_has_text={has_text}"
-        ));
-        if !force_image && has_text {
-            // Leave ordinary text paste to Rune's focused TextEdit.
-            return false;
-        }
-        if let Err(error) = s.attach_clipboard_image()
-            && force_image
-        {
-            s.status = Status::Notice;
-            s.status_text = error;
-        }
-        return true;
+        return s.paste_shortcut(ev.mods.shift, clipboard::has_nonempty_text(), || {
+            image_input::read_clipboard_image()
+        });
     }
+    false
+}
+
+/// Window-wide key release. It only clears our auto-repeat guards and never
+/// consumes the release from focused editors or default buttons.
+fn on_key_up_capture(s: &mut AiState, _ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    s.image_paste_key_down = false;
+    s.submit_key_down = false;
     false
 }
 
@@ -1733,7 +1834,8 @@ fn main() {
         .keep_running()
         .srgb_blend(true)
         .on_close_request(on_close_request)
-        .on_key_capture(on_key_capture);
+        .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up_capture);
     let handle = app.handle();
     let hotkey_wake = handle.clone();
     hotkeys::spawn(
@@ -1851,5 +1953,187 @@ mod tests {
         // Four consecutive wakeups may be missed before the supervisor's
         // three-second threshold is reached.
         assert!(wake_ms * 4 <= timeout_ms);
+    }
+
+    fn boot_host(settings: Settings) -> (tempfile::TempDir, rune::Runtime<AiState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().join("imee-home"));
+        paths.save_settings(&settings).unwrap();
+        let mut spec = AppSpec::<AiState>::without_init("Imee AI test", (790.0, 620.0), view);
+        spec.poll = Some(poll_app);
+        let app = App::new(spec)
+            .keep_running()
+            .on_close_request(on_close_request)
+            .on_key_capture(on_key_capture)
+            .on_key_up_capture(on_key_up_capture);
+        let handle = app.handle();
+        let (_hotkey_tx, hotkey_rx) = mpsc::channel();
+        let mut state = AiState::new(
+            handle,
+            paths,
+            settings,
+            hotkey_rx,
+            Arc::new(hotkeys::HotkeyHealth::default()),
+            true,
+        );
+        // Keep pure routing/poll tests off the machine-wide native transport.
+        state.native_sink = None;
+        let mut rt = app
+            .init(move || state)
+            .headless_runtime((790.0, 620.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        (dir, rt)
+    }
+
+    fn enter(mods: rune::Mods) -> KeyEvent {
+        KeyEvent {
+            key: Key::Enter,
+            mods,
+        }
+    }
+
+    #[test]
+    fn paste_shortcut_leaves_text_alone_and_attaches_images_once_per_press() {
+        use std::cell::Cell;
+
+        let (_dir, mut rt) = boot_host(Settings::default());
+        let s = &mut rt.state;
+        let reads = Cell::new(0usize);
+        let image = || {
+            reads.set(reads.get() + 1);
+            Ok(image_input::ClipboardImage {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+                png: vec![1, 2, 3],
+            })
+        };
+        // Ctrl+V with text present is ordinary text paste: not consumed, no image read.
+        assert!(!s.paste_shortcut(false, true, image));
+        assert_eq!((reads.get(), s.attachments.len()), (0, 0));
+        // Image-only Ctrl+V attaches once. Auto-repeat of the held chord is
+        // consumed, but never reads or attaches a second image.
+        assert!(s.paste_shortcut(false, false, image));
+        assert_eq!((reads.get(), s.attachments.len()), (1, 1));
+        assert!(s.paste_shortcut(false, false, image));
+        assert_eq!((reads.get(), s.attachments.len()), (1, 1));
+        // Releasing V permits the next discrete press to attach the next image.
+        s.image_paste_key_down = false;
+        assert!(s.paste_shortcut(false, false, image));
+        assert_eq!((reads.get(), s.attachments.len()), (2, 2));
+        s.image_paste_key_down = false;
+        // Ctrl+Shift+V explicitly prefers an image even when text is also present.
+        assert!(s.paste_shortcut(true, true, image));
+        assert_eq!((reads.get(), s.attachments.len()), (3, 3));
+        assert!(s.paste_shortcut(true, true, image));
+        assert_eq!((reads.get(), s.attachments.len()), (3, 3));
+        // Non-forced read failures stay silent. Forced failures become a notice
+        // once per held chord, not a stream of repeated errors.
+        s.image_paste_key_down = false;
+        s.status_text = "keep".into();
+        assert!(s.paste_shortcut(false, false, || Err("clipboard is not an image".into())));
+        assert_eq!(s.status_text, "keep");
+        s.image_paste_key_down = false;
+        assert!(s.paste_shortcut(true, true, || Err("forced image failure".into())));
+        assert_eq!(s.status, Status::Notice);
+        assert_eq!(s.status_text, "forced image failure");
+        s.status_text = "unchanged repeat".into();
+        assert!(s.paste_shortcut(true, true, || Err("must not read again".into())));
+        assert_eq!(s.status_text, "unchanged repeat");
+        // Result mode leaves the shortcut untouched.
+        s.image_paste_key_down = false;
+        s.status = Status::Done;
+        assert!(!s.paste_shortcut(true, true, image));
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn held_ctrl_enter_cancels_once_and_key_up_rearms_the_guard() {
+        let (_dir, mut rt) = boot_host(Settings::default());
+        rt.state.status = Status::Running;
+        rt.state.action = Some(Action::Polish);
+        let (_event_tx, event_rx) = mpsc::channel();
+        rt.state.events = Some(event_rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        rt.state.cancel = Some(Arc::clone(&cancel));
+        rt.state.generation = 41;
+        let ctrl = rune::Mods {
+            ctrl: true,
+            ..rune::Mods::NONE
+        };
+        rt.key(enter(ctrl));
+        rt.frame(1.0 / 60.0);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(rt.state.status, Status::Notice);
+        assert_eq!(rt.state.generation, 42);
+        assert!(rt.state.events.is_none());
+        // Synthetic auto-repeat: same key-down without an intervening key-up.
+        rt.key(enter(ctrl));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.generation, 42,
+            "repeat must not start a new request"
+        );
+        assert_eq!(rt.state.status, Status::Notice);
+        assert!(rt.state.events.is_none());
+        rt.key_up(enter(ctrl));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.submit_key_down, "key-up rearms the shortcut");
+        assert_eq!(rt.state.generation, 42);
+    }
+
+    #[test]
+    fn done_result_enter_copies_once_and_alt_enter_retains_original_binding() {
+        let (_dir, mut rt) = boot_host(Settings::default());
+        rt.state.status = Status::Done;
+        rt.state.action = Some(Action::Explain);
+        rt.state.result = "解释结果".into();
+        rt.key(enter(rune::Mods::NONE));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.status_text, "已复制到剪贴板，原文未被修改。");
+        assert_eq!(rt.state.result, "解释结果");
+        rt.state.status_text = "repeat sentinel".into();
+        rt.key(enter(rune::Mods::NONE));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.status_text, "repeat sentinel");
+        rt.key_up(enter(rune::Mods::NONE));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.submit_key_down);
+        // The egui handler only excluded Ctrl and Shift; Alt+Enter confirms.
+        rt.state.status = Status::Done;
+        rt.state.action = Some(Action::Explain);
+        rt.state.status_text.clear();
+        rt.key(enter(rune::Mods {
+            alt: true,
+            ..rune::Mods::NONE
+        }));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.status_text, "已复制到剪贴板，原文未被修改。");
+    }
+
+    #[test]
+    fn refreshed_settings_are_applied_and_reported_dirty_to_rune() {
+        let (_dir, mut rt) = boot_host(Settings::default());
+        let old_badge = rt.state.provider_badge();
+        let tree_before = rt.accessibility_json().to_string();
+        assert!(
+            tree_before.contains(&old_badge),
+            "initial provider badge is painted"
+        );
+        let mut fresh = rt.state.settings.clone();
+        fresh.ai.provider = "openai".into();
+        fresh.ai.remote_model = "fresh-model-for-render".into();
+        rt.state.paths.save_settings(&fresh).unwrap();
+        rt.state.last_settings_check = Instant::now() - Duration::from_secs(2);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.ai.provider, "openai");
+        assert_eq!(rt.state.settings.ai.remote_model, "fresh-model-for-render");
+        let new_badge = rt.state.provider_badge();
+        assert_ne!(old_badge, new_badge);
+        let tree_after = rt.accessibility_json().to_string();
+        assert!(
+            tree_after.contains(&new_badge),
+            "poll must dirty the frame so a background settings refresh is painted"
+        );
     }
 }
