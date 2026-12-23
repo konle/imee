@@ -961,6 +961,7 @@ namespace ImeeSetup
                     "检测到系统已经安装 Imee " + oldVersion + "：\r\n" + existingDir + "\r\n\r\n"
                     + "继续将先卸载旧版本：停止旧的引擎、托盘与助手进程，注销旧输入法注册，并移除旧程序文件。\r\n\r\n"
                     + "你的个人设置、词库、模型、日志和学习记录会保留，不会删除或改写万象词库；随后自动安装新版本并重新注册输入法。\r\n\r\n"
+                    + "安装器会先把新版本完整解压到临时目录并校验，再切换版本；若桌面 Explorer 加载了旧输入法组件，会短暂重启桌面（任务栏闪一下后自动恢复）。\r\n\r\n"
                     + "是否卸载旧版本并安装新版本？";
                 DialogResult answer = MessageBox.Show(this, message, "检测到旧版 Imee · 升级确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
                 if (answer != DialogResult.Yes)
@@ -1132,19 +1133,16 @@ namespace ImeeSetup
             string aiHost = Path.Combine(cfg.InstallDir, "imee-ai-host.exe");
             string uiHost = Path.Combine(cfg.InstallDir, "imee-ui-host.exe");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
-            // Upgrade path: first retire the previous installation's
-            // registration and supervisors, then replace its binaries. User
-            // data, settings, models and the Wanxiang source are preserved.
-            // Removing the TSF profile first also avoids leaving a stale
-            // registration if payload extraction or registration later fails.
-            string previousDir = DetectExistingInstallDir();
-            if (previousDir == null && HasExistingInstallation(cfg.InstallDir)) previousDir = NormalizeDir(cfg.InstallDir);
+            // Transactional upgrade: prepare and validate the entire new
+            // generation in a sibling staging directory before touching the
+            // working installation. User data lives in LocalAppData and is
+            // never part of this directory swap.
+            string previousDir = HasExistingInstallation(cfg.InstallDir) ? NormalizeDir(cfg.InstallDir) : DetectExistingInstallDir();
             if (previousDir != null)
             {
                 string previousVersion = ExistingInstallVersion(previousDir);
                 Report("检测到已安装的旧版本，准备升级", 3);
-                LogLine("检测到现有 Imee " + previousVersion + "（" + previousDir + "），先卸载旧程序并注销旧组件，再安装新版本；保留个人设置与词库。");
-                QuiesceExistingInstall(previousDir);
+                LogLine("检测到现有 Imee " + previousVersion + "（" + previousDir + "）。先校验新版本，再事务式切换；保留个人设置与词库。");
             }
 #if DEV_PREVIEW
             if (previewMode)
@@ -1156,16 +1154,41 @@ namespace ImeeSetup
                 return outcome;
             }
 #endif
-            Report("释放程序与运行时", 5);
-            ExtractPayload(cfg.InstallDir, delegate(string stage, int pct) { Report(stage, pct); });
-            // The plain imee_tsf.dll is the registration source. imee-cli
-            // deploys it to System32 under the versioned name derived from its
-            // own build version and finds the matching x86 payload file beside
-            // it. A 0.14.2+ CLI therefore never tries to overwrite a loaded
-            // imee_tsf_0_14_1.dll left behind by the previous installation.
-            if (!File.Exists(cli) || !File.Exists(dll) || !File.Exists(engine) || !File.Exists(gui) || !File.Exists(voice) || !File.Exists(aiHost)) throw new InvalidOperationException("组件释放不完整，请重新下载安装包。");
-            LogLine("✓ 程序、librime 运行时和共享数据已释放。");
-
+            string installParent = Path.GetDirectoryName(Path.GetFullPath(cfg.InstallDir).TrimEnd('\\'));
+            string staging = Path.Combine(installParent, "." + Path.GetFileName(cfg.InstallDir) + ".imee-staging-" + Guid.NewGuid().ToString("N"));
+            string backup = null;
+            try
+            {
+                Report("解压并校验新版本到临时目录", 5);
+                LogLine("准备新版本（不影响正在运行的旧版本）：" + staging);
+                ExtractPayload(staging, delegate(string stage, int pct) { Report("隔离解压校验：" + stage, pct); });
+                VerifyStagedInstall(staging);
+                LogLine("✓ 新版本已完整解压到隔离目录，必需组件与文件大小校验通过。");
+                if (previousDir != null)
+                {
+                    QuiesceExistingInstall(previousDir);
+                    if (String.Equals(NormalizeDir(previousDir), NormalizeDir(cfg.InstallDir), StringComparison.OrdinalIgnoreCase))
+                    {
+                        backup = cfg.InstallDir.TrimEnd('\\') + ".imee-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                        MoveDirectoryWithShellRelease(previousDir, backup);
+                        LogLine("✓ 旧版本已原子改名备份：" + backup);
+                    }
+                }
+                if (Directory.Exists(cfg.InstallDir)) throw new InvalidOperationException("目标安装目录仍然存在，无法原子切换新版本：" + cfg.InstallDir);
+                Directory.Move(staging, cfg.InstallDir);
+                LogLine("✓ 新版本目录已原子切换到安装位置。");
+            }
+            catch
+            {
+                try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
+                if (backup != null && Directory.Exists(backup) && !Directory.Exists(cfg.InstallDir))
+                {
+                    try { Directory.Move(backup, cfg.InstallDir); LogLine("已回滚目录切换，旧版本保持原样。"); } catch (Exception rollbackError) { LogLine("回滚目录失败，旧版本备份保留在 " + backup + "：" + rollbackError.Message); }
+                }
+                throw;
+            }
+            try
+            {
             Report("注册到 Windows 输入法列表", 28);
             LogLine("正在登记 TSF 语言配置与键盘分类…");
             CliResult reg = RunCli(cli, "register-tsf --dll " + Quote(dll), delegate(string s) { LogLine(s); }, 45000);
@@ -1244,7 +1267,18 @@ namespace ImeeSetup
                     ? "安装完成。请打开 Imee 设置 → 万象词库下载官方最新词库；完成前可继续使用原输入法。"
                     : "安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
             outcome.Success = true;
+            if (backup != null)
+            {
+                try { Directory.Delete(backup, true); LogLine("✓ 已验证新版本成功启动，旧版本备份已清理。"); }
+                catch (Exception cleanupError) { LogLine("提示：新版本已安装成功；旧版本备份暂时保留在 " + backup + "（" + cleanupError.Message + "），重启后可手动删除。"); }
+            }
             return outcome;
+            }
+            catch
+            {
+                RollbackFailedUpgrade(cfg.InstallDir, backup, home);
+                throw;
+            }
         }
 
         private static readonly string[] ManagedProcessNames = new string[] { "imee-tray", "imee-ai-host", "imee-voice-worker", "imee-ui-host", "imee", "imee-engine" };
@@ -1332,35 +1366,123 @@ namespace ImeeSetup
             if (HasManagedProcesses(target))
                 throw new InvalidOperationException("旧版 Imee 的后台进程仍在运行，无法安全替换程序文件。请关闭正在运行的 Imee 设置窗口后重试。");
             LogLine("已停止该目录下先前启动的全部旧进程。");
-            string uninstallScript = Path.Combine(target, "uninstall.ps1");
-            if (File.Exists(uninstallScript))
-            {
-                Report("卸载旧版本程序（保留个人数据）", 3);
-                LogLine("调用旧版本卸载脚本：" + uninstallScript);
-                string powershell = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe");
-                string scriptArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(uninstallScript) + " -InstallDir " + Quote(target);
-                CliResult uninstall = RunCli(powershell, scriptArgs, delegate(string line)
-                {
-                    if (!String.IsNullOrWhiteSpace(line)) LogLine("卸载：" + line.Trim());
-                }, 60000);
-                if (uninstall.TimedOut || uninstall.ExitCode != 0)
-                    throw new InvalidOperationException("旧版本卸载脚本没有成功完成，已停止安装以保护现有文件。" + Tail(uninstall.All, 500));
-                // uninstall.ps1 hands directory removal to a short-lived helper
-                // so it is not deleting the folder that contains itself. Wait
-                // for that helper to finish before extracting the new release.
-                for (int attempt = 0; attempt < 200 && Directory.Exists(target); attempt++) Thread.Sleep(100);
-                if (Directory.Exists(target))
-                    throw new InvalidOperationException("旧版本卸载脚本已返回，但旧安装目录仍未移除：" + target + "。请关闭仍占用旧目录的程序后重试。");
-                LogLine("旧版本程序与输入法注册已卸载；个人设置、词库、模型与日志均保留。");
-                return;
-            }
-            // Compatibility fallback for installations predating uninstall.ps1.
+            // The new installer owns cleanup so it can back up, verify and roll
+            // back; old self-deleting uninstall scripts are no longer executed.
             if (File.Exists(cli))
             {
                 Report("注销旧版输入法组件（保留个人数据）", 3);
                 CliResult removal = RunCli(cli, "unregister-tsf", null, 30000);
                 if (removal.ExitCode != 0) LogLine("旧版注销返回非零状态，将继续覆盖安装并重新登记。" + Tail(removal.All, 400));
                 else LogLine("已注销旧版 TSF 组件；个人设置、词库、模型与日志均保留。");
+            }
+        }
+
+        private static void VerifyStagedInstall(string stage)
+        {
+            string[] required = { "imee.exe", "imee-cli.exe", "imee-engine.exe", "imee-tray.exe", "imee-ui-host.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee_tsf.dll", "rime.dll", "data\\default.yaml" };
+            long total = 0;
+            foreach (string name in required)
+            {
+                string path = Path.Combine(stage, name);
+                if (!File.Exists(path)) throw new InvalidOperationException("临时目录校验失败，缺少组件：" + name);
+                long length = new FileInfo(path).Length;
+                if (length <= 0) throw new InvalidOperationException("临时目录校验失败，组件为空：" + name);
+                total += length;
+            }
+            string[] x86 = Directory.GetFiles(stage, "imee_tsf_*_x86.dll");
+            if (x86.Length != 1 || new FileInfo(x86[0]).Length <= 0) throw new InvalidOperationException("临时目录校验失败：缺少唯一的 x86 TSF 组件。");
+            if (!File.Exists(Path.Combine(stage, "RUNE-PREVIEW.txt"))) throw new InvalidOperationException("临时目录校验失败：缺少版本标记文件。");
+            if (total < 50L * 1024 * 1024) throw new InvalidOperationException("临时目录校验失败：载荷大小异常。");
+        }
+
+        /// <summary>Restart only Explorer processes that actually mapped a DLL from the old Imee directory.</summary>
+        private int ReleaseExplorerLocks(string directory)
+        {
+            string prefix = Path.GetFullPath(directory).TrimEnd('\\') + "\\";
+            int restarted = 0;
+            foreach (Process shell in Process.GetProcessesByName("explorer"))
+            {
+                bool holds = false;
+                try
+                {
+                    foreach (ProcessModule module in shell.Modules)
+                    {
+                        string file = module.FileName;
+                        if (!String.IsNullOrEmpty(file) && file.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { holds = true; break; }
+                    }
+                }
+                catch { continue; }
+                if (!holds) continue;
+                try
+                {
+                    LogLine("检测到 Explorer 正在加载旧目录组件，受控重启桌面以释放锁（任务栏会短暂消失后自动恢复）…");
+                    shell.Kill();
+                    shell.WaitForExit(3000);
+                    restarted++;
+                }
+                catch (Exception ex) { LogLine("重启 Explorer 失败：" + ex.Message); }
+            }
+            if (restarted > 0) Thread.Sleep(1800);
+            return restarted;
+        }
+
+        private void MoveDirectoryWithShellRelease(string source, string destination)
+        {
+            Exception last = null;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    Directory.Move(source, destination);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                    last = ex;
+                    if (attempt == 0 && ReleaseExplorerLocks(source) == 0) break;
+                    Thread.Sleep(700);
+                }
+            }
+            throw new InvalidOperationException("无法把旧版本目录改名为备份，可能仍有程序占用该目录：" + source + "。安装尚未替换旧版本；请关闭打开该目录的程序后重试。" + (last == null ? "" : " " + last.Message));
+        }
+
+        private void RollbackFailedUpgrade(string installDir, string backup, string home)
+        {
+            string target = Path.GetFullPath(installDir).TrimEnd('\\');
+            LogLine("新版本激活失败，开始回滚…");
+            try
+            {
+                foreach (string name in ManagedProcessNames) StopMatchingProcesses(target, name);
+            }
+            catch { }
+            if (backup == null || !Directory.Exists(backup))
+            {
+                LogLine("未找到旧版本备份；个人数据和原始词库未受影响，可重新运行安装器重试。");
+                return;
+            }
+            try
+            {
+                if (Directory.Exists(target))
+                {
+                    string failed = target + ".failed-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                    Directory.Move(target, failed);
+                }
+                Directory.Move(backup, target);
+                LogLine("✓ 已恢复旧版本程序目录。");
+                string oldCli = Path.Combine(target, "imee-cli.exe");
+                string oldDll = Path.Combine(target, "imee_tsf.dll");
+                string oldTray = Path.Combine(target, "imee-tray.exe");
+                if (File.Exists(oldCli) && File.Exists(oldDll))
+                {
+                    CliResult restore = RunCli(oldCli, "register-tsf --dll " + Quote(oldDll), delegate(string line) { if (!String.IsNullOrWhiteSpace(line)) LogLine("回滚注册：" + line.Trim()); }, 45000);
+                    if (restore.ExitCode == 0 && File.Exists(oldTray)) StartTrayAsUser(oldTray, home);
+                    LogLine(restore.ExitCode == 0 ? "✓ 已恢复旧版本输入法注册与托盘。" : "旧版本目录已恢复，但旧输入法注册返回失败；可重新运行安装器修复。");
+                }
+            }
+            catch (Exception rollbackError)
+            {
+                LogLine("自动回滚未完全成功：" + rollbackError.Message + "；旧版本备份保留在 " + backup);
             }
         }
 
