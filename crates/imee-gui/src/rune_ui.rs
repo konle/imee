@@ -633,6 +633,37 @@ fn check(key: impl Into<String>, label: impl Into<String>, checked: bool) -> El 
         )
 }
 
+/// A checkbox that only occupies its own tick (no full-width label row), so
+/// it can share a horizontal line with a schema name and its action buttons.
+fn compact_check(key: impl Into<String>, label: impl Into<String>, checked: bool) -> El {
+    let key: String = key.into();
+    let label: String = label.into();
+    let tick = if checked {
+        el().size(19.0, 19.0)
+            .radius(5.0)
+            .fill(accent())
+            .border(1.0, accent())
+            .center()
+            .child(text("✓").font(label_style(13.0, 700.0)).color(white()))
+    } else {
+        el().size(19.0, 19.0)
+            .radius(5.0)
+            .fill(card())
+            .border(1.5, c("#bfae9a"))
+    };
+    row()
+        .key(key)
+        .role("checkbox")
+        .label(label)
+        .checked(checked)
+        .focusable(true)
+        .w_fit()
+        .items_center()
+        .px(2.0)
+        .py(2.0)
+        .child(tick)
+}
+
 fn panel(inner: El) -> El {
     col()
         .w_full()
@@ -2195,21 +2226,26 @@ fn menus_page(s: &App) -> El {
             .items_center()
             .flex_wrap()
             .child(
-                check(format!("schema-toggle-{}", schema.id), "", enabled)
-                    .disabled(busy)
-                    .opacity(if busy { 0.5 } else { 1.0 })
-                    .on_press(move |s: &mut App, _tx: &mut Tx| {
-                        if s.enabled.contains(&toggle_id) {
-                            s.enabled.retain(|item| item != &toggle_id);
-                        } else {
-                            s.enabled.push(toggle_id.clone());
-                        }
-                        // egui keeps edits pending until the apply/restart button.
-                        s.menu_dirty = true;
-                    }),
+                compact_check(
+                    format!("schema-toggle-{}", schema.id),
+                    format!("启用 {}", schema.name),
+                    enabled,
+                )
+                .disabled(busy)
+                .opacity(if busy { 0.5 } else { 1.0 })
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    if s.enabled.contains(&toggle_id) {
+                        s.enabled.retain(|item| item != &toggle_id);
+                    } else {
+                        s.enabled.push(toggle_id.clone());
+                    }
+                    // egui keeps edits pending until the apply/restart button.
+                    s.menu_dirty = true;
+                }),
             )
             .child(
                 col()
+                    .key(format!("schema-name-{}", schema.id))
                     .gap(2.0)
                     .child(
                         text(schema.name.clone())
@@ -4410,6 +4446,24 @@ mod rune_headless_tests {
         assert!(rt.find("menu-preview").is_some());
         assert!(rt.find("menu-schema-0").is_some());
         assert!(rt.find("menus-pending-changes").is_none());
+        for id in ["primary", "comp"] {
+            let (tick, _) = rt
+                .presented(&format!("schema-toggle-{id}"))
+                .expect("schema checkbox is painted");
+            let (name, _) = rt
+                .presented(&format!("schema-name-{id}"))
+                .expect("schema name is painted");
+            let tick_center = tick[1] + tick[3] * 0.5;
+            let name_center = name[1] + name[3] * 0.5;
+            assert!(
+                (tick_center - name_center).abs() < 8.0,
+                "checkbox and schema {id} must be on the same line: tick={tick:?} name={name:?}"
+            );
+            assert!(
+                tick[0] + tick[2] <= name[0],
+                "checkbox must sit left of schema name"
+            );
+        }
         let tree = rt.accessibility_json().to_string();
         assert!(tree.contains("「万象状态面板」"));
         assert!(
