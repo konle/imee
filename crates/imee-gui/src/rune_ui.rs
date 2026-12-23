@@ -1,4 +1,4 @@
-﻿//! Rune view layer for the Imee settings application.
+//! Rune view layer for the Imee settings application.
 //!
 //! The configuration, deployment, voice and update logic stays in `main.rs`;
 //! this module owns only presentation and event wiring. Rune's retained `El`
@@ -4593,17 +4593,35 @@ mod rune_headless_tests {
         app.page = Page::Appearance;
         let mut rt = runtime(app);
         for id in [
-            "ink", "midnight", "jade", "pine", "mist", "night_blue", "begonia",
-            "amber_night", "porcelain", "obsidian", "daylight_hc", "pixel",
-            "pixel_night", "frosted", "frosted_night",
+            "ink",
+            "midnight",
+            "jade",
+            "pine",
+            "mist",
+            "night_blue",
+            "begonia",
+            "amber_night",
+            "porcelain",
+            "obsidian",
+            "daylight_hc",
+            "pixel",
+            "pixel_night",
+            "frosted",
+            "frosted_night",
         ] {
-            assert!(rt.find(&format!("theme-card-{id}")).is_some(), "missing gallery card {id}");
+            assert!(
+                rt.find(&format!("theme-card-{id}")).is_some(),
+                "missing gallery card {id}"
+            );
         }
         rt.click("theme-card-mist");
         let saved = persisted(&rt);
         let theme = saved.theme.expect("theme settings persisted");
         assert_eq!(theme.id, "mist");
-        assert!(!theme.auto_scheme, "explicit gallery click must honor that exact theme");
+        assert!(
+            !theme.auto_scheme,
+            "explicit gallery click must honor that exact theme"
+        );
         assert_eq!(saved.palette, "mist");
         rt.click("theme-layout-vertical");
         rt.click("theme-selection-minimal");
@@ -4612,7 +4630,10 @@ mod rune_headless_tests {
         rt.click("theme-follow-system");
         rt.click("theme-copy-edit");
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("theme-editor").is_some(), "custom editor opens with fields");
+        assert!(
+            rt.find("theme-editor").is_some(),
+            "custom editor opens with fields"
+        );
         let custom = rt.state.settings.theme.as_ref().unwrap();
         assert!(custom.id.starts_with("custom-"));
         assert!(!custom.auto_scheme);

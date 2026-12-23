@@ -3,7 +3,7 @@
 
 use super::*;
 use imee_core::appearance::{
-    BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout, Rgb, ResolvedTheme,
+    BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout, ResolvedTheme, Rgb,
     SelectionStyle, ThemePalette, ThemeSettings, ThemeSpec, ThemeStyle, builtin_themes,
     detect_system_appearance, resolve_theme,
 };
@@ -101,7 +101,10 @@ fn create_custom(s: &mut App) {
         }
         n += 1;
     }
-    spec.name = format!("{} · 自定义", spec.name.chars().take(26).collect::<String>());
+    spec.name = format!(
+        "{} · 自定义",
+        spec.name.chars().take(26).collect::<String>()
+    );
     spec.description = "基于当前主题创建，可在高级编辑器中实时调整并导出。".into();
     sync_editor(s, &spec);
     let id = spec.id.clone();
@@ -239,9 +242,7 @@ fn export(s: &mut App) {
         .map_err(|e| e.to_string())
         .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
     {
-        Ok(()) => {
-            s.theme_editor_notice = Some((format!("已导出主题到 {}", path.display()), true))
-        }
+        Ok(()) => s.theme_editor_notice = Some((format!("已导出主题到 {}", path.display()), true)),
         Err(error) => s.theme_editor_notice = Some((format!("导出失败：{error}"), false)),
     }
 }
@@ -272,7 +273,11 @@ fn theme_card(theme: &ThemeSpec, selected: bool, resolved_accent: Rgb) -> El {
     let swatch = |rgb: Rgb, w: f32| {
         el().w(w)
             .h(18.0)
-            .radius(if theme.style == ThemeStyle::Pixel { 0.0 } else { 5.0 })
+            .radius(if theme.style == ThemeStyle::Pixel {
+                0.0
+            } else {
+                5.0
+            })
             .fill(rgb_color(rgb))
             .border(1.0, rgb_color(p.border))
     };
@@ -317,7 +322,11 @@ fn theme_card(theme: &ThemeSpec, selected: bool, resolved_accent: Rgb) -> El {
             },
         )
         .child(
-            row().w_full().justify_between().items_center().child(samples),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(samples),
         )
         .child(
             text(theme.name.clone())
@@ -576,7 +585,8 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
         .as_deref()
         .and_then(Family::try_intern)
         .unwrap_or(Family::Sans);
-    let style_fn = move |size: f32, weight: f32| TextStyle::new(size, weight).family(preview_family);
+    let style_fn =
+        move |size: f32, weight: f32| TextStyle::new(size, weight).family(preview_family);
     let compact = res.density == CandidateDensity::Compact;
     let pad = (if compact { 11.0 } else { 16.0 } * scale).round();
     let gap_px = (if compact { 2.0 } else { 4.0 } * scale).round();
@@ -612,7 +622,10 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
         }
         line = line.child(
             text(*word)
-                .font(style_fn(ty.candidate_size * scale, ty.candidate_weight as f32))
+                .font(style_fn(
+                    ty.candidate_size * scale,
+                    ty.candidate_weight as f32,
+                ))
                 .color(text_color),
         );
         if res.comment_layout == CommentLayout::Inline && s.settings.show_comments {
@@ -653,7 +666,9 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                     cell = cell.fill(card()).border(1.5, rgb_color(p.accent));
                 }
                 SelectionStyle::LeftBar => {
-                    cell = cell.fill(rgb_color(p.highlight)).border(2.0, rgb_color(p.accent));
+                    cell = cell
+                        .fill(rgb_color(p.highlight))
+                        .border(2.0, rgb_color(p.accent));
                 }
                 SelectionStyle::Underline => {
                     body = body.child(el().h(2.0).w(56.0).fill(rgb_color(p.accent)));
@@ -717,7 +732,11 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                 .w_fit()
                 .px(8.0)
                 .py(3.0)
-                .radius(if res.spec.style == ThemeStyle::Pixel { 0.0 } else { 4.0 })
+                .radius(if res.spec.style == ThemeStyle::Pixel {
+                    0.0
+                } else {
+                    4.0
+                })
                 .fill(rgb_color(p.surface))
                 .child(
                     text("万象拼音PRO · 中文")
@@ -891,11 +910,7 @@ pub(super) fn editor_panel(s: &App) -> El {
                                         .fill(rgb_color(swatch_rgb))
                                         .border(1.0, line()),
                                 )
-                                .child(
-                                    text(label)
-                                        .font(label_style(11.0, 550.0))
-                                        .color(muted()),
-                                ),
+                                .child(text(label).font(label_style(11.0, 550.0)).color(muted())),
                         )
                         .child(
                             text_input(&s.theme_editor_hex[i], label_style(12.5, 500.0).mono())
@@ -1005,7 +1020,10 @@ pub(super) fn editor_panel(s: &App) -> El {
     out
 }
 
-fn custom_shape(s: &mut App, change: impl Fn(&mut imee_core::appearance::ThemeShape) + Copy + 'static) {
+fn custom_shape(
+    s: &mut App,
+    change: impl Fn(&mut imee_core::appearance::ThemeShape) + Copy + 'static,
+) {
     let id = state(s).id;
     mutate(s, move |t| {
         if let Some(spec) = t.custom_themes.iter_mut().find(|x| x.id == id) {
