@@ -1391,7 +1391,7 @@ namespace ImeeSetup
             }
             string[] x86 = Directory.GetFiles(stage, "imee_tsf_*_x86.dll");
             if (x86.Length != 1 || new FileInfo(x86[0]).Length <= 0) throw new InvalidOperationException("临时目录校验失败：缺少唯一的 x86 TSF 组件。");
-            if (!File.Exists(Path.Combine(stage, "RUNE-PREVIEW.txt"))) throw new InvalidOperationException("临时目录校验失败：缺少版本标记文件。");
+            if (!File.Exists(Path.Combine(stage, "BUILD-INFO.txt")) && !File.Exists(Path.Combine(stage, "RUNE-PREVIEW.txt"))) throw new InvalidOperationException("临时目录校验失败：缺少版本标记文件。");
             if (total < 50L * 1024 * 1024) throw new InvalidOperationException("临时目录校验失败：载荷大小异常。");
         }
 

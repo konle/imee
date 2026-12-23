@@ -77,11 +77,34 @@ foreach ($name in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
 $weaselLicense = Join-Path $RimeRuntimeDir "LICENSE.txt"
 if (Test-Path -LiteralPath $weaselLicense) { Copy-Item -LiteralPath $weaselLicense -Destination (Join-Path $stage "WEASEL-LICENSE.txt") -Force }
 
+# Official release marker consumed by the transactional installer's staged
+# payload verification. Preview packages keep their historical RUNE-PREVIEW.txt.
+$commit = ""
+try { $commit = (& git -C $root rev-parse --short HEAD 2>$null | Select-Object -First 1) } catch { }
+if (-not $commit) { $commit = "working-tree" }
+$markerLines = @(
+    "Imee $version",
+    "Channel: official main (Rune)",
+    "Commit: $commit",
+    "Built-UTC: $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+)
+[IO.File]::WriteAllLines((Join-Path $stage "BUILD-INFO.txt"), $markerLines, (New-Object Text.UTF8Encoding($false)))
+
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
 
 # Build the double-click graphical installer. The compressed payload is embedded
 # as a managed resource, so Imee-Setup is a single self-contained executable.
+# Compile a scratch copy with the badge derived from Cargo.toml, just like the
+# preview builder, so a version bump cannot leave a stale v0.14.2 label.
+$buildScratch = Join-Path $root "target\release-build"
+New-Item -ItemType Directory -Force -Path $buildScratch | Out-Null
+$setupSource = Join-Path $buildScratch "ImeeSetup.Release.cs"
+$source = [IO.File]::ReadAllText((Join-Path $root "packaging\ImeeSetup.cs"))
+$badge = "WINDOWS x64  " + [char]0x00B7 + "  v$version"
+$source = [regex]::Replace($source, 'WINDOWS x64  [^"]*v\d+\.\d+\.\d+', $badge, 1)
+if ($source -notmatch [regex]::Escape($badge)) { throw "Could not apply the release badge" }
+[IO.File]::WriteAllText($setupSource, $source, (New-Object Text.UTF8Encoding($false)))
 $csc = Join-Path $env:SystemRoot "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $csc)) { throw "The Windows x64 .NET Framework C# compiler was not found at $csc" }
 $setupArgs = @(
@@ -91,7 +114,7 @@ $setupArgs = @(
     "/reference:System.dll", "/reference:System.Core.dll",
     "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
     "/reference:System.IO.Compression.dll", "/reference:System.IO.Compression.FileSystem.dll",
-    "/out:$setup", "$root\packaging\ImeeSetup.cs"
+    "/out:$setup", $setupSource
 )
 Write-Host "Compiling graphical installer ..."
 & $csc @setupArgs
