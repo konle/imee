@@ -6,8 +6,8 @@
 
 use super::*;
 use rune::{
-    AppSpec, Color, Cx, El, Family, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text,
-    text_input,
+    AppSpec, Color, Cx, Drag, El, Family, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, col, el, row,
+    text, text_input,
 };
 
 fn c(hex: &str) -> Color {
@@ -72,6 +72,173 @@ fn label_style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
 }
 
+fn slider_ratio(value: f32, min: f32, max: f32, logarithmic: bool) -> f32 {
+    let value = value.clamp(min, max);
+    let ratio = if logarithmic {
+        (value / min).ln() / (max / min).ln()
+    } else {
+        (value - min) / (max - min)
+    };
+    ratio.clamp(0.0, 1.0)
+}
+
+fn slider_value_at(x: f32, width: f32, min: f32, max: f32, logarithmic: bool) -> f32 {
+    let t = if width > 0.0 {
+        (x / width).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if logarithmic {
+        min * (max / min).powf(t)
+    } else {
+        min + (max - min) * t
+    }
+}
+
+fn quantize_slider(raw: f32, min: f32, max: f32, step: f32) -> f32 {
+    let steps = ((raw.clamp(min, max) - min) / step).round();
+    let rounded = ((min + steps * step).clamp(min, max) * 1000.0).round() / 1000.0;
+    rounded
+}
+
+/// Native Rune draggable slider: pointer track jump/drag, Escape cancels and
+/// restores the gesture's starting value, and keyboard/AT use `on_step` /
+/// `on_set_value` with real slider semantics. Every change is persisted by the
+/// caller's `apply` + broadcast path.
+fn slider_control(
+    key: &'static str,
+    label: &'static str,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    logarithmic: bool,
+    display: String,
+    apply: fn(&mut App, f32),
+) -> El {
+    let ratio = slider_ratio(value, min, max, logarithmic);
+    let commit = move |s: &mut App, raw: f32| {
+        apply(s, quantize_slider(raw, min, max, step));
+        s.save_and_broadcast();
+    };
+    let step_apply = move |s: &mut App, steps: i32, _tx: &mut Tx| {
+        commit(s, value + steps as f32 * step);
+    };
+    let set_apply = move |s: &mut App, raw: f64, _tx: &mut Tx| {
+        commit(s, raw as f32);
+    };
+    let drag_apply = move |s: &mut App, drag: &mut Drag, tx: &mut Tx| match drag.phase {
+        Phase::Down => {
+            drag.data = value;
+            commit(s, slider_value_at(drag.x, drag.w, min, max, logarithmic));
+            tx.instant();
+        }
+        Phase::Move => {
+            commit(s, slider_value_at(drag.x, drag.w, min, max, logarithmic));
+            tx.instant();
+        }
+        Phase::Up => {
+            if drag.cancelled() {
+                apply(s, drag.data);
+            } else {
+                commit(s, slider_value_at(drag.x, drag.w, min, max, logarithmic));
+            }
+            s.save_and_broadcast();
+            tx.instant();
+        }
+    };
+    let track = row()
+        .w_full()
+        .h(8.0)
+        .gap(0.0)
+        .radius(4.0)
+        .fill(line())
+        .child(
+            el().grow(ratio.max(0.001))
+                .h(8.0)
+                .radius(4.0)
+                .fill(accent()),
+        )
+        .child(
+            el().grow((1.0 - ratio).max(0.001))
+                .h(8.0)
+                .radius(4.0)
+                .fill(line()),
+        );
+    col()
+        .key(format!("{key}-field"))
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(label.to_string())
+                .font(label_style(12.5, 500.0))
+                .color(ink()),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(
+                    el().key(key)
+                        .role("slider")
+                        .label(label.to_string())
+                        .a11y_value(display.clone())
+                        .range_value(value as f64, min as f64, max as f64)
+                        .range_step(step as f64)
+                        .grow(1.0)
+                        .min_w(120.0)
+                        .h(28.0)
+                        .px(2.0)
+                        .py(10.0)
+                        .on_drag(drag_apply)
+                        .on_step(step_apply)
+                        .on_set_value(set_apply)
+                        .child(track),
+                )
+                .child(
+                    text(display)
+                        .key(format!("{key}-value"))
+                        .font(label_style(12.5, 650.0))
+                        .color(accent())
+                        .w(92.0),
+                ),
+        )
+}
+
+fn set_candidate_scale(s: &mut App, value: f32) {
+    s.settings.candidate_scale = value;
+}
+fn set_voice_threads(s: &mut App, value: f32) {
+    s.settings.voice.num_threads = (value.round() as i32).clamp(1, 16);
+}
+fn set_voice_max_seconds(s: &mut App, value: f32) {
+    s.settings.voice.max_seconds = value;
+}
+fn set_voice_soft_endpoint(s: &mut App, value: f32) {
+    let soft = value.round() as u32;
+    s.settings.voice.soft_endpoint_ms = soft;
+    // Keep at least 250 ms between "about to submit" and hard commit.
+    if s.settings.voice.endpoint_silence_ms <= soft.saturating_add(200) {
+        s.settings.voice.endpoint_silence_ms = soft + 250;
+    }
+}
+fn set_voice_endpoint(s: &mut App, value: f32) {
+    s.settings.voice.endpoint_silence_ms = value.round() as u32;
+}
+fn set_voice_max_utterance(s: &mut App, value: f32) {
+    s.settings.voice.max_utterance_seconds = value;
+}
+fn set_voice_speech_rms(s: &mut App, value: f32) {
+    s.settings.voice.speech_rms = value;
+}
+fn set_ai_temperature(s: &mut App, value: f32) {
+    s.settings.ai.temperature = value;
+}
+fn set_ai_max_tokens(s: &mut App, value: f32) {
+    s.settings.ai.max_tokens = (value.round() as u32).clamp(256, 8192);
+}
+
 impl App {
     /// Copy Rune's edited text models into the String fields consumed by the
     /// retained configuration code. Called from every editor's input handler.
@@ -85,6 +252,9 @@ impl App {
         self.settings.ai.local_model = self.ai_local_model_edit.text.clone();
         self.settings.ai.remote_url = self.ai_remote_url_edit.text.clone();
         self.settings.ai.remote_model = self.ai_remote_model_edit.text.clone();
+        let input_device = self.voice_input_device_edit.text.trim();
+        self.settings.voice.input_device =
+            (!input_device.is_empty()).then(|| input_device.to_string());
     }
 
     /// Background tasks and file pickers update the original String fields.
@@ -92,7 +262,7 @@ impl App {
     pub(super) fn sync_shadows_after_tasks(&mut self) {
         fn sync(edit: &mut TextEdit, value: &str) {
             if edit.text != value {
-                *edit = TextEdit::new(value);
+                edit.replace_text(value.to_owned());
             }
         }
         sync(&mut self.path_edit, &self.path_text);
@@ -107,6 +277,8 @@ impl App {
             &mut self.ai_remote_model_edit,
             &self.settings.ai.remote_model,
         );
+        let input_device = self.settings.voice.input_device.clone().unwrap_or_default();
+        sync(&mut self.voice_input_device_edit, &input_device);
     }
 
     pub(super) fn save_and_broadcast(&mut self) {
@@ -268,37 +440,77 @@ fn rune_poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
+/// Translate a Rune key-down into the egui recorder's restricted shortcut
+/// grammar: A-Z, 0-9, F1-F12 and Space; non-function keys need a modifier.
+fn rune_hotkey_label(ev: &KeyEvent) -> Option<String> {
+    let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    let (token, function_key) = match &ev.key {
+        rune::Key::Command(ch) if ch.is_ascii_alphanumeric() => {
+            (ch.to_ascii_uppercase().to_string(), false)
+        }
+        rune::Key::Text(text) => match text.as_str() {
+            " " => ("Space".to_string(), false),
+            value => {
+                let mut chars = value.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() || !ch.is_ascii_alphanumeric() {
+                    return None;
+                }
+                (ch.to_ascii_uppercase().to_string(), false)
+            }
+        },
+        rune::Key::Function(number) if (1..=12).contains(number) => (format!("F{number}"), true),
+        _ => return None,
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if ev.mods.alt {
+        parts.push("Alt");
+    }
+    if ev.mods.shift {
+        parts.push("Shift");
+    }
+    if parts.is_empty() && !function_key {
+        return None;
+    }
+    parts.push(&token);
+    imee_core::voice_service::parse_hotkey(&parts.join("+")).map(|hotkey| hotkey.display())
+}
+
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.recording_hotkey || s.recording_ai_hotkey != 0 {
         if ev.key == rune::Key::Escape {
             s.recording_hotkey = false;
             s.recording_ai_hotkey = 0;
+            tx.request_poll();
             return true;
         }
-    }
-    // Ctrl+1..7 switches pages without touching any persisted setting.
-    if ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift {
-        if let rune::Key::Command(ch) = ev.key {
-            let page = match ch {
-                '1' => Some(Page::General),
-                '2' => Some(Page::Library),
-                '3' => Some(Page::Menus),
-                '4' => Some(Page::Appearance),
-                '5' => Some(Page::Voice),
-                '6' => Some(Page::Ai),
-                '7' => Some(Page::Diagnostics),
-                _ => None,
-            };
-            if let Some(page) = page {
-                s.page = page;
-                if matches!(page, Page::Menus | Page::Diagnostics) {
-                    s.refresh_live_menu();
-                }
-                tx.request_poll();
-                return true;
-            }
+        if s.hotkey_capture_down {
+            return true;
         }
+        s.hotkey_capture_down = true;
+        if let Some(label) = rune_hotkey_label(ev) {
+            if s.recording_hotkey {
+                s.settings.voice.hotkey = label;
+            } else if s.recording_ai_hotkey == 1 {
+                s.settings.ai.hotkey = label;
+            } else {
+                s.settings.ai.translate_hotkey = label;
+            }
+            s.recording_hotkey = false;
+            s.recording_ai_hotkey = 0;
+            s.save_and_broadcast();
+            tx.request_poll();
+        }
+        return true;
     }
+    false
+}
+
+fn on_key_up_capture(s: &mut App, _ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    s.hotkey_capture_down = false;
     false
 }
 
@@ -1306,30 +1518,17 @@ fn appearance_page(s: &App) -> El {
             ));
     }
     let scale = s.settings.candidate_scale;
-    let scale_row = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            button("scale-down", "−  缩小").on_press(|s: &mut App, _tx: &mut Tx| {
-                s.settings.candidate_scale =
-                    ((s.settings.candidate_scale - 0.05).max(0.8) * 100.0).round() / 100.0;
-                s.save_and_broadcast();
-            }),
-        )
-        .child(
-            text(format!("{:.0}%", scale * 100.0))
-                .font(label_style(16.0, 650.0))
-                .color(accent())
-                .w(72.0),
-        )
-        .child(
-            button("scale-up", "放大  +").on_press(|s: &mut App, _tx: &mut Tx| {
-                s.settings.candidate_scale =
-                    ((s.settings.candidate_scale + 0.05).min(1.4) * 100.0).round() / 100.0;
-                s.save_and_broadcast();
-            }),
-        );
+    let scale_row = slider_control(
+        "scale-slider",
+        "候选窗大小（所有窗口统一） · 80%–140%，步进 5%",
+        scale,
+        0.8,
+        1.4,
+        0.05,
+        false,
+        format!("{:.0}%", scale * 100.0),
+        set_candidate_scale,
+    );
     // The mock candidate uses the real selected face. The controls and page
     // chrome keep Inter / the UI sans family.
     let preview_family = s
@@ -1644,6 +1843,33 @@ fn appearance_page(s: &App) -> El {
     content.child(panel(font_card))
 }
 
+fn persist_voice_model_dir(s: &mut App) {
+    let raw = s
+        .voice_model_dir_edit
+        .text
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    let directory = (!raw.is_empty()).then(|| PathBuf::from(raw));
+    if effective_engine(&s.paths, &s.settings.voice) == "streaming" {
+        s.settings.voice.streaming_model_dir = directory;
+    } else {
+        s.settings.voice.model_dir = directory;
+    }
+}
+
+fn voice_model_dir_changed(s: &mut App, _tx: &mut Tx) {
+    s.voice_model_dir_text = s.voice_model_dir_edit.text.clone();
+    persist_voice_model_dir(s);
+    s.save_and_broadcast();
+}
+
+fn voice_input_device_changed(s: &mut App, _tx: &mut Tx) {
+    s.sync_backing_from_edits();
+    s.save_and_broadcast();
+}
+
 fn voice_page(s: &App) -> El {
     let busy = s.task_rx.is_some();
     let engine = s.settings.voice.engine.as_str();
@@ -1652,15 +1878,19 @@ fn voice_page(s: &App) -> El {
     } else {
         "SenseVoice 离线整段"
     };
+    let status = inspect_model(&s.paths, &s.settings.voice);
     let mut engines = row().w_full().gap(7.0).flex_wrap();
     for (id, label) in [
-        ("auto", "自动（推荐流式）"),
-        ("streaming", "X-ASR 流式 Zipformer INT8"),
-        ("sensevoice", "SenseVoice Small INT8"),
+        ("auto", "自动（推荐流式；已有 SenseVoice 自动兼容）"),
+        ("streaming", "X-ASR 流式 Zipformer INT8（推荐）"),
+        ("sensevoice", "SenseVoice Small INT8（兼容回退）"),
     ] {
         engines = engines.child(
             choice(format!("voice-engine-{id}"), label, engine == id).on_press(
                 move |s: &mut App, _tx: &mut Tx| {
+                    if s.settings.voice.engine == id {
+                        return;
+                    }
                     s.settings.voice.engine = id.to_string();
                     s.voice_model_dir_text = selected_voice_model_dir(&s.paths, &s.settings.voice)
                         .display()
@@ -1671,50 +1901,262 @@ fn voice_page(s: &App) -> El {
             ),
         );
     }
-    let mut model_info = col().w_full().gap(4.0);
-    let status = inspect_model(&s.paths, &s.settings.voice);
-    if status.ready {
-        model_info = model_info.child(banner("语音模型已就绪", true, true));
-        if let (Some(model), Some(tokens)) = (&status.model, &status.tokens) {
-            model_info = model_info.child(hint(format!(
-                "模型：{}  ·  词表：{}",
-                model.display(),
-                tokens.display()
-            )));
-        }
+    let hotkey_label = if s.recording_hotkey {
+        "请按下 Ctrl / Alt / Shift + 键…（Esc 放弃）"
     } else {
-        model_info = model_info.child(banner(
-            "尚未安装所选引擎的语音模型，可从下方下载或指定已有目录。",
-            false,
-            true,
-        ));
-    }
-    let mut body = col()
+        s.settings.voice.hotkey.as_str()
+    };
+    let hotkey_row = row()
         .w_full()
-        .gap(14.0)
-        .child(page_header(
-            "本地离线语音输入",
-            "常驻 Rust worker · X-ASR 流式 Zipformer（推荐）与 SenseVoice 双引擎 · 本地离线识别，音频不上传云端。",
-            s.ping.is_some(),
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .child(
+            text("全局语音快捷键")
+                .font(label_style(13.5, 650.0))
+                .color(ink()),
+        )
+        .child(
+            button("voice-hotkey-record", hotkey_label)
+                .fill(accent_soft())
+                .child(
+                    el().key("voice-hotkey-capture-state")
+                        .size(0.0, 0.0)
+                        .a11y_value(if s.recording_hotkey {
+                            "recording"
+                        } else {
+                            "idle"
+                        }),
+                )
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    s.recording_hotkey = true;
+                    s.recording_ai_hotkey = 0;
+                    s.hotkey_capture_down = false;
+                }),
+        )
+        .child(
+            button("voice-wake", "唤醒/预热后台语音服务")
+                .disabled(busy)
+                .opacity(if busy { 0.45 } else { 1.0 })
+                .on_press(|s: &mut App, _tx: &mut Tx| s.start_voice_resident_service()),
+        );
+    let mut models = col().w_full().gap(9.0).child(section("语音识别引擎"));
+    models = models
+        .child(engines)
+        .child(text("本地模型目录").font(label_style(13.0, 650.0)).color(ink()))
+        .child(hint("流式模型目录需要 encoder.int8.onnx、decoder.onnx、joiner.int8.onnx、tokens.txt；SenseVoice 目录需要 model.int8.onnx 与 tokens.txt。留空使用 Imee\\models 下的默认目录；模型不随安装包分发，下载时会校验固定大小与 SHA-256。"))
+        .child(
+            text_input(&s.voice_model_dir_edit, label_style(13.0, 400.0).mono())
+                .key("voice-model-dir")
+                .label("本地模型目录")
+                .w_full()
+                .h(38.0)
+                .single_line()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(c("#fbf8f3"))
+                .color(ink())
+                .placeholder("留空 = Imee\\models 下的默认目录", muted())
+                .on_edit(|s: &mut App| &mut s.voice_model_dir_edit)
+                .on_input_change(voice_model_dir_changed),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(button("voice-browse-model-dir", "浏览模型目录…").disabled(busy).on_press(
+                    |s: &mut App, _tx: &mut Tx| {
+                        let current = PathBuf::from(
+                            s.voice_model_dir_edit.text.trim().trim_matches('"'),
+                        );
+                        let start = if current.is_dir() {
+                            current
+                        } else {
+                            s.paths.home.clone()
+                        };
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("选择包含所选语音引擎模型文件的目录")
+                            .set_directory(start)
+                            .pick_folder()
+                        {
+                            let text = path.display().to_string();
+                            s.voice_model_dir_edit.replace_text(text.clone());
+                            s.voice_model_dir_text = text;
+                            persist_voice_model_dir(s);
+                            s.save_and_broadcast();
+                        }
+                    },
+                ))
+                .child(button("voice-default-model-dir", "默认目录").disabled(busy).on_press(
+                    |s: &mut App, _tx: &mut Tx| {
+                        if effective_engine(&s.paths, &s.settings.voice) == "streaming" {
+                            s.settings.voice.streaming_model_dir = None;
+                        } else {
+                            s.settings.voice.model_dir = None;
+                        }
+                        s.voice_model_dir_text = selected_voice_model_dir(&s.paths, &s.settings.voice)
+                            .display()
+                            .to_string();
+                        s.sync_shadows_after_tasks();
+                        s.save_and_broadcast();
+                    },
+                )),
+        );
+    let install_label = if s.settings.voice.engine == "sensevoice" {
+        "下载并安装 SenseVoice Small INT8 模型（约 155 MiB）"
+    } else {
+        "下载并安装推荐的 X-ASR 流式 Zipformer INT8 模型（约 128 MiB）"
+    };
+    let can_test = !busy && s.settings.voice.enabled && status.ready;
+    models = models.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .items_center()
+            .child(
+                primary("voice-install", install_label)
+                    .disabled(busy)
+                    .opacity(if busy { 0.45 } else { 1.0 })
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.start_voice_model_install()),
+            )
+            .child(
+                button("voice-test", "测试麦克风识别（本地）")
+                    .disabled(!can_test)
+                    .opacity(if can_test { 1.0 } else { 0.45 })
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.start_voice_microphone_test()),
+            ),
+    );
+    let voice = &s.settings.voice;
+    let mut parameters = col()
+        .w_full()
+        .gap(12.0)
+        .child(section("识别与录音参数"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    text("语言提示（仅 SenseVoice）")
+                        .font(label_style(13.0, 550.0))
+                        .color(ink()),
+                )
+                .child({
+                    let mut langs = row().gap(6.0).flex_wrap();
+                    for (id, label) in [
+                        ("auto", "自动检测"),
+                        ("zh", "中文（普通话）"),
+                        ("en", "英语"),
+                        ("ja", "日语"),
+                        ("ko", "韩语"),
+                        ("yue", "粤语"),
+                    ] {
+                        langs = langs.child(
+                            choice(format!("voice-lang-{id}"), label, voice.language == id)
+                                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                                    if s.settings.voice.language != id {
+                                        s.settings.voice.language = id.to_string();
+                                        s.save_and_broadcast();
+                                    }
+                                }),
+                        );
+                    }
+                    langs
+                }),
+        )
+        .child(
+            check(
+                "voice-itn",
+                "SenseVoice 标点与数字规整（ITN）",
+                voice.use_itn,
+            )
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                s.settings.voice.use_itn = !s.settings.voice.use_itn;
+                s.save_and_broadcast();
+            }),
+        )
+        .child(slider_control(
+            "voice-threads-slider",
+            "CPU 推理线程数",
+            voice.num_threads as f32,
+            1.0,
+            16.0,
+            1.0,
+            false,
+            format!("{} 线程", voice.num_threads),
+            set_voice_threads,
         ))
-        .child(panel(
+        .child(slider_control(
+            "voice-max-seconds-slider",
+            "等待开口时间上限（无人声则结束）",
+            voice.max_seconds,
+            4.0,
+            60.0,
+            1.0,
+            false,
+            format!("{:.0} 秒", voice.max_seconds),
+            set_voice_max_seconds,
+        ))
+        .child(slider_control(
+            "voice-soft-endpoint-slider",
+            "软停顿：进入“即将提交”，继续说话可接着输入",
+            voice.soft_endpoint_ms as f32,
+            200.0,
+            3000.0,
+            50.0,
+            false,
+            format!("{:.0} ms", voice.soft_endpoint_ms),
+            set_voice_soft_endpoint,
+        ))
+        .child(slider_control(
+            "voice-hard-endpoint-slider",
+            "硬停顿：持续静音多久才自动提交",
+            voice.endpoint_silence_ms as f32,
+            500.0,
+            5000.0,
+            50.0,
+            false,
+            format!("{:.0} ms", voice.endpoint_silence_ms),
+            set_voice_endpoint,
+        ))
+        .child(slider_control(
+            "voice-max-utterance-slider",
+            "单段最长时长安全上限（建议保持 ≥120 秒）",
+            voice.max_utterance_seconds,
+            20.0,
+            300.0,
+            5.0,
+            false,
+            format!("{:.0} 秒", voice.max_utterance_seconds),
+            set_voice_max_utterance,
+        ))
+        .child(slider_control(
+            "voice-speech-rms-slider",
+            "人声检测能量阈值（越小越灵敏）",
+            voice.speech_rms,
+            0.002,
+            0.08,
+            0.001,
+            true,
+            format!("{:.3}", voice.speech_rms),
+            set_voice_speech_rms,
+        ))
+        .child(
             col()
                 .w_full()
-                .gap(10.0)
-                .child(section("语音听写"))
-                .child(check("voice-enabled", "启用 Imee 候选菜单中的本地离线语音输入", s.settings.voice.enabled).on_press(|s: &mut App, _tx: &mut Tx| {
-                    s.settings.voice.enabled = !s.settings.voice.enabled;
-                    s.save_and_broadcast();
-                }))
-                .child(text(format!("全局语音快捷键：{}  ·  当前实际引擎：{}", s.settings.voice.hotkey, actual)).font(label_style(13.0, 550.0)).color(accent()))
-                .child(hint("按全局热键开始，直接说话即可流式显示草稿。短暂换气只提示“即将提交”，持续静音达到硬阈值才最终提交；再按一次热键立即提交，Esc 或悬浮窗 × 取消。"))
-                .child(section("语音识别引擎"))
-                .child(engines)
-                .child(model_info)
+                .gap(4.0)
                 .child(
-                    text_input(&s.voice_model_dir_edit, label_style(13.5, 400.0))
-                        .key("voice-model-dir")
-                        .label("语音模型目录")
+                    text("麦克风设备名")
+                        .font(label_style(12.5, 500.0))
+                        .color(ink()),
+                )
+                .child(
+                    text_input(&s.voice_input_device_edit, label_style(13.0, 400.0))
+                        .key("voice-input-device")
+                        .label("麦克风设备名")
                         .w_full()
                         .h(38.0)
                         .single_line()
@@ -1722,316 +2164,474 @@ fn voice_page(s: &App) -> El {
                         .radius(8.0)
                         .fill(c("#fbf8f3"))
                         .color(ink())
-                        .placeholder("模型目录…", muted())
-                        .on_edit(|s: &mut App| &mut s.voice_model_dir_edit)
-                        .on_input_change(sync_input),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(primary("voice-install", "下载所选语音模型").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.sync_backing_from_edits();
-                            s.start_voice_model_install();
-                        }))
-                        .child(button("voice-wake", "唤醒/预热后台语音服务").on_press(|s: &mut App, _tx: &mut Tx| s.start_voice_resident_service()))
-                        .child(button("voice-test", "测试麦克风与本地识别").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.voice.model_dir = Some(PathBuf::from(s.voice_model_dir_text.trim().trim_matches('"')));
-                            s.save_and_broadcast();
-                            s.start_voice_microphone_test();
-                        })),
+                        .placeholder(
+                            "留空 = Windows 默认输入设备；也可填系统声音设置中的设备名称",
+                            muted(),
+                        )
+                        .on_edit(|s: &mut App| &mut s.voice_input_device_edit)
+                        .on_input_change(voice_input_device_changed),
                 ),
-        ))
-        .child(panel(
-            col()
-                .w_full()
-                .gap(9.0)
-                .child(section("识别与断句"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(text("语言提示").font(label_style(13.0, 550.0)).color(ink()))
-                        .child({
-                            let mut langs = row().gap(6.0).flex_wrap().grow(1.0);
-                            for (id, label) in [("auto", "自动"), ("zh", "中文"), ("en", "英文"), ("ja", "日文"), ("ko", "韩文"), ("yue", "粤语")] {
-                                langs = langs.child(choice(format!("voice-lang-{id}"), label, s.settings.voice.language == id).on_press(move |s: &mut App, _tx: &mut Tx| {
-                                    s.settings.voice.language = id.to_string();
-                                    s.save_and_broadcast();
-                                }));
-                            }
-                            langs
-                        }),
-                )
-                .child(check("voice-itn", "使用模型标点与数字规整（ITN）", s.settings.voice.use_itn).on_press(|s: &mut App, _tx: &mut Tx| {
-                    s.settings.voice.use_itn = !s.settings.voice.use_itn;
-                    s.save_and_broadcast();
-                }))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(button("threads-down", "推理线程 −").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.voice.num_threads = (s.settings.voice.num_threads - 1).max(1);
-                            s.save_and_broadcast();
-                        }))
-                        .child(text(format!("{} 线程", s.settings.voice.num_threads)).font(label_style(13.0, 600.0)).color(accent()))
-                        .child(button("threads-up", "推理线程 +").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.voice.num_threads = (s.settings.voice.num_threads + 1).min(32);
-                            s.save_and_broadcast();
-                        }))
-                        .child(text(format!("软停顿 {} ms  ·  硬停顿 {} ms  ·  最长 {} s", s.settings.voice.soft_endpoint_ms, s.settings.voice.endpoint_silence_ms, s.settings.voice.max_utterance_seconds)).font(label_style(12.5, 450.0)).color(muted())),
-                ),
-        ));
-    if busy {
-        body = body.child(banner(
-            &format!("{} {}", s.task_label, "正在处理…"),
-            true,
-            true,
-        ));
-    }
-    if let Some((message, ok)) = &s.voice_test_result {
-        body = body.child(banner(message, *ok, false));
-    }
-    body
-}
-
-fn ai_page(s: &App) -> El {
-    let ai = &s.settings.ai;
-    let local = ai.provider == "lmstudio";
-    let provider = row()
+        );
+    let mut model_info = col()
         .w_full()
         .gap(7.0)
-        .flex_wrap()
-        .child(
-            choice("ai-provider-local", "LM Studio 本地", local).on_press(
-                |s: &mut App, _tx: &mut Tx| {
-                    s.settings.ai.provider = "lmstudio".into();
-                    s.save_and_broadcast();
-                },
-            ),
-        )
-        .child(
-            choice("ai-provider-remote", "OpenAI 兼容官方 API", !local).on_press(
-                |s: &mut App, _tx: &mut Tx| {
-                    s.settings.ai.provider = "openai".into();
-                    s.save_and_broadcast();
-                },
-            ),
-        );
-    let mut server = col().w_full().gap(8.0).child(
-        text(if local {
-            "本地推理服务（LM Studio）"
-        } else {
-            "远程官方 API（OpenAI 兼容）"
-        })
-        .font(label_style(13.5, 600.0))
-        .color(ink()),
-    );
-    if local {
-        server = server
-            .child(
-                text("服务地址")
-                    .font(label_style(12.0, 500.0))
-                    .color(muted()),
-            )
-            .child(
-                text_input(&s.ai_local_url_edit, label_style(13.5, 400.0))
-                    .key("ai-local-url")
-                    .label("本地推理服务地址")
-                    .w_full()
-                    .h(38.0)
-                    .single_line()
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(c("#fbf8f3"))
-                    .color(ink())
-                    .placeholder("http://127.0.0.1:1234/v1", muted())
-                    .on_edit(|s: &mut App| &mut s.ai_local_url_edit)
-                    .on_input_change(sync_input),
-            )
-            .child(
-                text("模型标识")
-                    .font(label_style(12.0, 500.0))
-                    .color(muted()),
-            )
-            .child(
-                text_input(&s.ai_local_model_edit, label_style(13.5, 400.0))
-                    .key("ai-local-model")
-                    .label("本地模型标识")
-                    .w_full()
-                    .h(38.0)
-                    .single_line()
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(c("#fbf8f3"))
-                    .color(ink())
-                    .placeholder("本地模型标识…", muted())
-                    .on_edit(|s: &mut App| &mut s.ai_local_model_edit)
-                    .on_input_change(sync_input),
-            );
-    } else {
-        server = server
-            .child(text("API 地址").font(label_style(12.0, 500.0)).color(muted()))
-            .child(
-                text_input(&s.ai_remote_url_edit, label_style(13.5, 400.0))
-                    .key("ai-remote-url")
-                    .label("远程 API 地址")
-                    .w_full()
-                    .h(38.0)
-                    .single_line()
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(c("#fbf8f3"))
-                    .color(ink())
-                    .placeholder("https://api.example.com", muted())
-                    .on_edit(|s: &mut App| &mut s.ai_remote_url_edit)
-                    .on_input_change(sync_input),
-            )
-            .child(text("模型名称").font(label_style(12.0, 500.0)).color(muted()))
-            .child(
-                text_input(&s.ai_remote_model_edit, label_style(13.5, 400.0))
-                    .key("ai-remote-model")
-                    .label("远程模型名称")
-                    .w_full()
-                    .h(38.0)
-                    .single_line()
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(c("#fbf8f3"))
-                    .color(ink())
-                    .placeholder("模型名称…", muted())
-                    .on_edit(|s: &mut App| &mut s.ai_remote_model_edit)
-                    .on_input_change(sync_input),
-            )
-            .child(text("API Key").font(label_style(12.0, 500.0)).color(muted()))
-            .child(
-                text_input(&s.ai_api_key_edit, label_style(13.5, 400.0))
-                    .key("ai-api-key")
-                    .label("远程 API Key")
-                    .w_full()
-                    .h(38.0)
-                    .single_line()
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(c("#fbf8f3"))
-                    .color(ink())
-                    .placeholder("仅显示本次输入；保存后不回显明文", muted())
-                    .on_edit(|s: &mut App| &mut s.ai_api_key_edit)
-                    .on_input_change(sync_input),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(primary("ai-save-key", "加密保存 API Key").on_press(|s: &mut App, _tx: &mut Tx| {
-                        s.sync_backing_from_edits();
-                        let key = s.ai_api_key_input.trim().to_string();
-                        if key.is_empty() {
-                            s.ai_status = Some(("请输入 API Key；如需保留现有凭据请留空。".into(), false));
-                        } else {
-                            match imee_core::ai::save_ai_api_key(&s.paths, &key) {
-                                Ok(()) => {
-                                    s.ai_api_key_input.clear();
-                                    s.ai_api_key_saved = true;
-                                    s.ai_status = Some(("API Key 已通过 Windows DPAPI 加密保存。".into(), true));
-                                }
-                                Err(e) => s.ai_status = Some((format!("保存凭据失败：{e}"), false)),
-                            }
-                        }
-                        s.sync_shadows_after_tasks();
-                    }))
-                    .child(danger("ai-delete-key", "删除已保存密钥").on_press(|s: &mut App, _tx: &mut Tx| {
-                        match imee_core::ai::save_ai_api_key(&s.paths, "") {
-                            Ok(()) => {
-                                s.ai_api_key_input.clear();
-                                s.ai_api_key_saved = false;
-                                s.ai_status = Some(("已删除保存的 API Key。".into(), true));
-                            }
-                            Err(e) => s.ai_status = Some((format!("删除凭据失败：{e}"), false)),
-                        }
-                        s.sync_shadows_after_tasks();
-                    })),
-            )
-            .child(hint(format!("凭据状态：{}。凭据仅当前 Windows 用户可解密，不写入设置或日志；远程请求会使用所选 API 地址，不会自动改用其他供应商。", if s.ai_api_key_saved { "已加密保存" } else { "未保存" })));
+        .child(section("模型状态与链路"))
+        .child(banner(&status.message, status.ready, true));
+    if status.ready {
+        if let (Some(model), Some(tokens)) = (&status.model, &status.tokens) {
+            model_info = model_info.child(hint(format!(
+                "模型：{}（{:.1} MiB）  ·  词表：{}",
+                model.display(),
+                std::fs::metadata(model)
+                    .map(|m| m.len() as f64 / 1048576.0)
+                    .unwrap_or_default(),
+                tokens.display()
+            )));
+        }
     }
-    let mut body = col()
+    if status.engine == "streaming" {
+        model_info = model_info
+            .child(hint("推荐流式引擎：Wanxiang／X-ASR 480 ms streaming Zipformer transducer（zh-en-punct INT8，2026-06-05）。官方归档 133,895,136 字节，固定 SHA-256；解包约 169 MiB。上游 X-ASR 采用 Apache-2.0，归档 README 将文件归属于 Gilgamesh-J/X-ASR；模型不随 Imee 安装包分发，仅在用户点击后从万象官方 CNB Release 下载。"))
+            .child(hint("流式推理在常驻 Rust imee-voice-worker.exe 的 CPU 线程增量解码：cpal→WASAPI 采集、单声道重采样到 16 kHz，边说边更新悬浮窗草稿。软停顿只提示即将提交，继续说话不会断开；硬停顿或再次按热键才最终提交一次。音频不上传云端。"));
+    } else {
+        model_info = model_info
+            .child(hint("兼容引擎：官方 SenseVoice Small INT8（tar.bz2 155.5 MiB，固定 SHA-256；解包 model.int8.onnx 约 228 MiB）。权重许可见官方包内 LICENSE／FunASR 链接；Imee 不内置权重。已有 SenseVoice 模型会继续可用，也可切换到推荐流式引擎下载新模型。"))
+            .child(hint("离线整段推理：录音时累计重识别作为草稿，最终再解码完整缓冲。默认的软／硬两级停顿与继续说话保护同样适用于此引擎；音频不上传云端。"));
+    }
+    if busy {
+        model_info = model_info.child(
+            text(format!("◌ {}", s.task_label))
+                .font(label_style(12.5, 550.0))
+                .color(accent()),
+        );
+    }
+    if let Some((message, ok)) = &s.voice_test_result {
+        model_info = model_info.child(banner(message, *ok, false));
+    }
+    col()
         .w_full()
         .gap(14.0)
         .child(page_header(
-            "AI 输入",
-            "统一 AI 面板 · 供应商中立 · 默认本地 LM Studio，也可明确配置 OpenAI 兼容官方 API。AI 与本地语音识别彼此独立。",
+            "本地离线语音输入",
+            "常驻 Rust worker · X-ASR 流式 Zipformer（推荐）与 SenseVoice 双引擎 · 本地离线识别。",
             s.ping.is_some(),
         ))
         .child(panel(
             col()
                 .w_full()
                 .gap(10.0)
+                .child(section("语音听写"))
+                .child(
+                    check(
+                        "voice-enabled",
+                        "启用 Imee 候选菜单中的本地离线语音输入",
+                        s.settings.voice.enabled,
+                    )
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.settings.voice.enabled = !s.settings.voice.enabled;
+                        s.save_and_broadcast();
+                    }),
+                )
+                .child(hotkey_row)
+                .child(hint(format!("当前实际引擎：{actual}。常驻服务拥有全局热键和底部悬浮麦克风窗：按快捷键开始，直接说话即可流式显示草稿。默认采用软／硬两级停顿：短暂换气只显示“即将提交”，继续说话会接着识别；持续静音达到硬阈值才最终提交。再按一次热键可立即提交，Esc 或悬浮窗 × 取消。语音完全本地离线，不调用云端或 Ollama。")))
+                .child(el().h(2.0))
+                .child(models),
+        ))
+        .child(panel(parameters))
+        .child(panel(model_info))
+}
+
+fn ai_fields_changed(s: &mut App, _tx: &mut Tx) {
+    s.sync_backing_from_edits();
+    s.save_and_broadcast();
+}
+
+fn ai_page(s: &App) -> El {
+    let ai = &s.settings.ai;
+    let local = ai.provider == "lmstudio";
+    const RECORDING_PROMPT: &str = "请按 Ctrl / Alt / Shift + 键…（Esc 放弃）";
+    let provider = row()
+        .w_full()
+        .gap(7.0)
+        .flex_wrap()
+        .items_center()
+        .child(
+            text("当前供应商")
+                .font(label_style(13.0, 500.0))
+                .color(ink()),
+        )
+        .child(
+            choice(
+                "ai-provider-local",
+                "LM Studio 本地（OpenAI 兼容 API）",
+                local,
+            )
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                if s.settings.ai.provider != "lmstudio" {
+                    s.settings.ai.provider = "lmstudio".into();
+                    s.save_and_broadcast();
+                }
+            }),
+        )
+        .child(
+            choice(
+                "ai-provider-remote",
+                "OpenAI 兼容远程官方 API（如 DeepSeek）",
+                !local,
+            )
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                if s.settings.ai.provider != "openai" {
+                    s.settings.ai.provider = "openai".into();
+                    s.save_and_broadcast();
+                }
+            }),
+        );
+    let mut server = col().w_full().gap(7.0);
+    if local {
+        server = server
+            .child(
+                text("LM Studio API 地址")
+                    .font(label_style(12.5, 500.0))
+                    .color(ink()),
+            )
+            .child(
+                text_input(&s.ai_local_url_edit, label_style(13.5, 400.0))
+                    .key("ai-local-url")
+                    .label("LM Studio API 地址")
+                    .w(390.0)
+                    .max_w_full()
+                    .h(38.0)
+                    .single_line()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(c("#fbf8f3"))
+                    .color(ink())
+                    .placeholder("http://127.0.0.1:11434/v1", muted())
+                    .on_edit(|s: &mut App| &mut s.ai_local_url_edit)
+                    .on_input_change(ai_fields_changed),
+            )
+            .child(
+                text("本地模型 ID")
+                    .font(label_style(12.5, 500.0))
+                    .color(ink()),
+            )
+            .child(
+                text_input(&s.ai_local_model_edit, label_style(13.5, 400.0))
+                    .key("ai-local-model")
+                    .label("本地模型 ID")
+                    .w(390.0)
+                    .max_w_full()
+                    .h(38.0)
+                    .single_line()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(c("#fbf8f3"))
+                    .color(ink())
+                    .placeholder(
+                        "例如 google/gemma-4-e4b；填写 LM Studio 已加载/可用的模型 ID",
+                        muted(),
+                    )
+                    .on_edit(|s: &mut App| &mut s.ai_local_model_edit)
+                    .on_input_change(ai_fields_changed),
+            )
+            .child(hint("默认 http://127.0.0.1:11434/v1（本机已确认可用的 LM Studio OpenAI 兼容服务），模型 ID 可在 LM Studio 的 Developer / Local Server 页面查看。Imee 只通过本机 HTTP 发送本次明确请求；LM Studio 不参与语音识别。"));
+    } else {
+        let key_placeholder = if s.ai_api_key_saved {
+            "已通过 Windows DPAPI 加密保存；留空保持不变"
+        } else {
+            "粘贴官方 API Key；不会写入 settings.json"
+        };
+        server = server
+            .child(
+                text("API Base URL")
+                    .font(label_style(12.5, 500.0))
+                    .color(ink()),
+            )
+            .child(
+                text_input(&s.ai_remote_url_edit, label_style(13.5, 400.0))
+                    .key("ai-remote-url")
+                    .label("API Base URL")
+                    .w(390.0)
+                    .max_w_full()
+                    .h(38.0)
+                    .single_line()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(c("#fbf8f3"))
+                    .color(ink())
+                    .placeholder("https://api.deepseek.com", muted())
+                    .on_edit(|s: &mut App| &mut s.ai_remote_url_edit)
+                    .on_input_change(ai_fields_changed),
+            )
+            .child(hint("DeepSeek 官方默认 https://api.deepseek.com（OpenAI 兼容 /chat/completions）。也可填写其他兼容官方服务地址。"))
+            .child(
+                text("远程模型 ID")
+                    .font(label_style(12.5, 500.0))
+                    .color(ink()),
+            )
+            .child(
+                text_input(&s.ai_remote_model_edit, label_style(13.5, 400.0))
+                    .key("ai-remote-model")
+                    .label("远程模型 ID")
+                    .w(390.0)
+                    .max_w_full()
+                    .h(38.0)
+                    .single_line()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(c("#fbf8f3"))
+                    .color(ink())
+                    .placeholder("例如 deepseek-chat", muted())
+                    .on_edit(|s: &mut App| &mut s.ai_remote_model_edit)
+                    .on_input_change(ai_fields_changed),
+            )
+            .child(
+                text("API Key")
+                    .font(label_style(12.5, 500.0))
+                    .color(ink()),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        text_input(&s.ai_api_key_edit, label_style(13.5, 400.0))
+                            .key("ai-api-key")
+                            .label("API Key（隐藏显示）")
+                            .w(300.0)
+                            .h(38.0)
+                            .single_line()
+                            .secure()
+                            .padding(10.0)
+                            .radius(8.0)
+                            .fill(c("#fbf8f3"))
+                            .color(ink())
+                            .placeholder(key_placeholder, muted())
+                            .on_edit(|s: &mut App| &mut s.ai_api_key_edit)
+                            .on_input_change(sync_input),
+                    )
+                    .child(
+                        primary("ai-save-key", "加密保存 Key").on_press(
+                            |s: &mut App, _tx: &mut Tx| {
+                                s.sync_backing_from_edits();
+                                let key = s.ai_api_key_input.trim().to_string();
+                                if key.is_empty() {
+                                    s.ai_status = Some((
+                                        "请输入 API Key；如需保留现有凭据请留空。".into(),
+                                        false,
+                                    ));
+                                } else {
+                                    match imee_core::ai::save_ai_api_key(&s.paths, &key) {
+                                        Ok(()) => {
+                                            s.ai_api_key_input.clear();
+                                            s.ai_api_key_edit.replace_text(String::new());
+                                            s.ai_api_key_saved = true;
+                                            s.ai_status = Some((
+                                                "API Key 已通过 Windows DPAPI 加密保存。".into(),
+                                                true,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            s.ai_status = Some((format!("保存凭据失败：{e}"), false));
+                                        }
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                    .child(if s.ai_api_key_saved {
+                        danger("ai-delete-key", "删除已保存 Key").on_press(
+                            |s: &mut App, _tx: &mut Tx| {
+                                match imee_core::ai::save_ai_api_key(&s.paths, "") {
+                                    Ok(()) => {
+                                        s.ai_api_key_input.clear();
+                                        s.ai_api_key_edit.replace_text(String::new());
+                                        s.ai_api_key_saved = false;
+                                        s.ai_status =
+                                            Some(("已删除保存的 API Key。".into(), true));
+                                    }
+                                    Err(e) => {
+                                        s.ai_status =
+                                            Some((format!("删除凭据失败：{e}"), false));
+                                    }
+                                }
+                            },
+                        )
+                    } else {
+                        el().h(0.0)
+                    }),
+            )
+            .child(
+                text(if s.ai_api_key_saved {
+                    "凭据状态：已加密保存（仅当前 Windows 用户可解密，不写日志、不显示明文）。"
+                } else {
+                    "凭据状态：未保存。远程请求会在 AI 面板显示认证错误，不会自动改用其他供应商。"
+                })
+                .key("ai-credential-status")
+                .font(label_style(11.5, 500.0))
+                .color(if s.ai_api_key_saved { green() } else { amber() })
+                .w_full()
+                .wrap(),
+            );
+    }
+    let main_hotkey_label = if s.recording_ai_hotkey == 1 {
+        RECORDING_PROMPT
+    } else {
+        ai.hotkey.as_str()
+    };
+    let translate_hotkey_label = if s.recording_ai_hotkey == 2 {
+        RECORDING_PROMPT
+    } else {
+        ai.translate_hotkey.as_str()
+    };
+    let hotkeys = col()
+        .w_full()
+        .gap(7.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    text("AI 主快捷键（打开统一面板）")
+                        .font(label_style(13.5, 650.0))
+                        .color(ink()),
+                )
+                .child(
+                    button("ai-hotkey-record", main_hotkey_label)
+                        .fill(accent_soft())
+                        .on_press(|s: &mut App, _tx: &mut Tx| {
+                            s.recording_ai_hotkey = 1;
+                            s.recording_hotkey = false;
+                            s.hotkey_capture_down = false;
+                        }),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    text("明确翻译快捷键（中英互译）")
+                        .font(label_style(13.5, 650.0))
+                        .color(ink()),
+                )
+                .child(
+                    button("ai-translate-hotkey-record", translate_hotkey_label)
+                        .fill(accent_soft())
+                        .on_press(|s: &mut App, _tx: &mut Tx| {
+                            s.recording_ai_hotkey = 2;
+                            s.recording_hotkey = false;
+                            s.hotkey_capture_down = false;
+                        }),
+                ),
+        );
+    let mut body = col()
+        .w_full()
+        .gap(14.0)
+        .child(page_header(
+            "AI 写作助手",
+            "统一 AI 面板 · 供应商中立 · 默认本地 LM Studio，也可明确配置 DeepSeek 等官方 API。AI 与本地语音识别彼此独立。",
+            s.ping.is_some(),
+        ))
+        .child(panel(
+            col()
+                .w_full()
+                .gap(8.0)
                 .child(section("写作助手"))
-                .child(check("ai-enabled", "启用 AI 写作助手与全局快捷键", ai.enabled).on_press(|s: &mut App, _tx: &mut Tx| {
-                    s.settings.ai.enabled = !s.settings.ai.enabled;
-                    s.save_and_broadcast();
-                }))
-                .child(text(format!("统一 AI 面板：{}  ·  中英翻译：{}", ai.hotkey, ai.translate_hotkey)).font(label_style(13.5, 550.0)).color(accent()))
-                .child(check("ai-capture-fallback", "UIA 无法读取选区时，允许通过复制回退捕获（会临时使用剪贴板）", ai.capture_clipboard_fallback).on_press(|s: &mut App, _tx: &mut Tx| {
-                    s.settings.ai.capture_clipboard_fallback = !s.settings.ai.capture_clipboard_fallback;
-                    s.save_and_broadcast();
-                }))
+                .child(
+                    check(
+                        "ai-enabled",
+                        "启用 AI 写作助手（独立于语音输入）",
+                        ai.enabled,
+                    )
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.settings.ai.enabled = !s.settings.ai.enabled;
+                        s.save_and_broadcast();
+                    }),
+                )
+                .child(hint("按 AI 主快捷键打开一个可聚焦的文字面板：可以直接打字、粘贴原文或让语音填入指令；也可以点明确动作。结果先流式预览，确认后才走稳定提交协议。没有配置或关闭 AI 不影响 Rime 正常打字和本地听写。"))
+                .child(
+                    check(
+                        "ai-capture-fallback",
+                        "兼容捕获：只读 UI Automation 读不到选区时，允许临时模拟 Ctrl+C 并恢复纯文本剪贴板",
+                        ai.capture_clipboard_fallback,
+                    )
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.settings.ai.capture_clipboard_fallback =
+                            !s.settings.ai.capture_clipboard_fallback;
+                        s.save_and_broadcast();
+                    }),
+                )
+                .child(hint("默认关闭。启用后仅对非受保护的普通选区生效；若原剪贴板含图片、文件或富文本格式则拒绝覆盖，遇到密码/受保护控件始终不读取。捕获的过程与结果会写入 ai-host 诊断状态，不记录正文。"))
+                .child(hotkeys)
                 .child(
                     row()
                         .w_full()
                         .gap(8.0)
                         .flex_wrap()
-                        .child(primary("ai-show", "启动 / 显示 AI 面板").on_press(|s: &mut App, _tx: &mut Tx| s.launch_ai_panel()))
-                        .child(button("ai-wake", "唤醒语音服务").on_press(|s: &mut App, _tx: &mut Tx| s.start_voice_resident_service())),
+                        .child(
+                            primary("ai-show", "启动/显示 AI 面板")
+                                .on_press(|s: &mut App, _tx: &mut Tx| s.launch_ai_panel()),
+                        )
+                        .child(
+                            button("ai-wake", "唤醒后台语音服务")
+                                .on_press(|s: &mut App, _tx: &mut Tx| s.start_voice_resident_service()),
+                        ),
                 ),
         ))
         .child(panel(
             col()
                 .w_full()
                 .gap(9.0)
-                .child(section("供应商与模型"))
+                .child(section("模型供应商与路由"))
+                .child(hint("默认本地 LM Studio（OpenAI 兼容本机接口）；只有你在这里选择远程官方 API 并配置凭据后，AI 结果请求才会发送到该远程地址。远程失败不会偷偷回退到另一个厂商。"))
                 .child(provider)
                 .child(server)
+                .child(slider_control(
+                    "ai-temperature-slider",
+                    "生成温度（越低越稳定）",
+                    ai.temperature,
+                    0.0,
+                    1.2,
+                    0.01,
+                    false,
+                    format!("{:.2}", ai.temperature),
+                    set_ai_temperature,
+                ))
+                .child(slider_control(
+                    "ai-max-tokens-slider",
+                    "最大输出 Token",
+                    ai.max_tokens as f32,
+                    256.0,
+                    8192.0,
+                    256.0,
+                    false,
+                    format!("{} Token", ai.max_tokens),
+                    set_ai_max_tokens,
+                )),
+        ))
+        .child(panel(
+            col()
+                .w_full()
+                .gap(7.0)
+                .child(section("统一入口与明确动作"))
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .items_center()
-                        .child(button("ai-temp-down", "温度 −").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.ai.temperature = ((s.settings.ai.temperature - 0.05).max(0.0) * 100.0).round() / 100.0;
-                            s.save_and_broadcast();
-                        }))
-                        .child(text(format!("温度 {:.2}", ai.temperature)).font(label_style(13.0, 600.0)).color(accent()))
-                        .child(button("ai-temp-up", "温度 +").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.ai.temperature = ((s.settings.ai.temperature + 0.05).min(2.0) * 100.0).round() / 100.0;
-                            s.save_and_broadcast();
-                        }))
-                        .child(button("ai-tokens-down", "最大输出 −").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.ai.max_tokens = s.settings.ai.max_tokens.saturating_sub(256).max(256);
-                            s.save_and_broadcast();
-                        }))
-                        .child(text(format!("最大输出 {} Token", ai.max_tokens)).font(label_style(13.0, 600.0)).color(accent()))
-                        .child(button("ai-tokens-up", "最大输出 +").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.ai.max_tokens = (s.settings.ai.max_tokens + 256).min(65536);
-                            s.save_and_broadcast();
-                        })),
+                    text(format!(
+                        "一个 AI 主入口 + 可选明确动作键：\n• {} 打开统一面板，可直接打字、粘贴、语音或选择动作。\n• {} 明确进入中英翻译：选中中文默认译为英文，选中英文默认译为中文；未选中时在面板输入原文。\n• 润色、精简、更正式、生成回复、解释／问答、整理结构、续写均在面板内一键选择，无需写提示词。\n• 改写类动作预览后替换原文；生成回复只插入草稿、绝不自动发送；解释默认作为信息卡复制，不改原文。",
+                        ai.hotkey, ai.translate_hotkey
+                    ))
+                    .font(label_style(12.0, 400.0))
+                    .color(ink())
+                    .w_full()
+                    .wrap(),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(primary("ai-save", "保存供应商设置").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.sync_backing_from_edits();
-                            s.save_and_broadcast();
-                            s.ai_status = Some(("AI 供应商设置已保存；AI 面板会读取最新配置。".into(), true));
-                        })),
-                ),
+                .child(hint("AI 与语音输出统一经目标寻址的稳定提交协议：原生 TSF 文档或 Imee 应用内输入框确认写入后才报告成功；没有原生接收器的目标只尝试明确标注的兼容键入，不声称已确认写入。模型适配器不能直接操作 TSF、窗口或剪贴板提交。")),
         ));
     if let Some((message, ok)) = &s.ai_status {
         body = body.child(banner(message, *ok, false));
@@ -2240,6 +2840,7 @@ pub(super) fn run() {
     rune::App::new(spec)
         .init(App::new)
         .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up_capture)
         .run();
 }
 
@@ -2253,7 +2854,10 @@ mod rune_headless_tests {
     use super::*;
 
     const WIDTH: f32 = 1100.0;
-    const HEIGHT: f32 = 1400.0;
+    // Deliberately taller than any page so a test can synthesize clicks on
+    // every control without coupling the test to scroll animation timing.
+    // The production window (1100x720) scrolls normally.
+    const HEIGHT: f32 = 2600.0;
 
     fn isolated_app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().expect("temp home");
@@ -2288,6 +2892,7 @@ mod rune_headless_tests {
         let mut rt = rune::App::new(spec())
             .init(move || app)
             .on_key_capture(on_key_capture)
+            .on_key_up_capture(on_key_up_capture)
             .headless_runtime((WIDTH, HEIGHT), rune::Env::new(false, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -2400,31 +3005,90 @@ mod rune_headless_tests {
 
     #[test]
     fn appearance_controls_persist_scale_and_comments_and_preview_honours_them() {
+        const DT: f64 = 1.0 / 60.0;
         let (_dir, mut app) = isolated_app();
         app.page = Page::Appearance;
         let mut rt = runtime(app);
-        rt.click("scale-up");
-        assert!((rt.state.settings.candidate_scale - 1.05).abs() < 0.001);
-        rt.click("scale-down");
-        rt.click("scale-down");
-        assert!((rt.state.settings.candidate_scale - 0.95).abs() < 0.001);
+        assert_eq!(rt.state.settings.candidate_scale, 1.0);
+        let (rect, _) = rt.presented("scale-slider").expect("scale slider laid out");
+        let x25 = rect[0] + rect[2] * 0.25;
+        let x75 = rect[0] + rect[2] * 0.75;
+        let y = rect[1] + rect[3] * 0.5;
+        // Pressing the track jumps to that position (the egui Slider behavior).
+        rt.pointer_move(x25, y);
+        rt.pointer_down(x25, y);
+        rt.frame(DT);
+        let pressed = rt.state.settings.candidate_scale;
+        assert!(
+            (pressed - 0.95).abs() < 0.04,
+            "track pressed at 25%: {pressed}"
+        );
+        rt.pointer_move(x75, y);
+        rt.frame(DT);
+        let dragged = rt.state.settings.candidate_scale;
+        assert!(
+            dragged > pressed + 0.15,
+            "dragging must change the real setting: {pressed} -> {dragged}"
+        );
+        // Escape cancels the gesture and restores its starting value.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(DT);
+        rt.pointer_up(x75, y);
+        rt.frame(DT);
+        assert!((rt.state.settings.candidate_scale - 1.0).abs() < 0.001);
+        // Click centers the slider; Right is handled by on_step (5% increment).
+        rt.click("scale-slider");
+        let clicked = rt.state.settings.candidate_scale;
+        assert!((0.8..=1.4).contains(&clicked));
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(DT);
+        let stepped = rt.state.settings.candidate_scale;
+        assert!((stepped - clicked - 0.05).abs() < 0.001 || ((stepped - 1.4).abs() < 0.001));
         rt.click("show-comments");
         assert!(!rt.state.settings.show_comments);
-        rt.frame(1.0 / 60.0);
+        rt.frame(DT);
         let saved = persisted(&rt);
-        assert!((saved.candidate_scale - 0.95).abs() < 0.001);
+        assert!((saved.candidate_scale - stepped).abs() < 0.001);
         assert!(!saved.show_comments);
         assert!(rt.find("candidate-preview").is_some());
     }
 
     #[test]
     fn ai_provider_temperature_and_remote_fields_update_through_rune_editors() {
+        const DT: f64 = 1.0 / 60.0;
         let (_dir, mut app) = isolated_app();
         app.page = Page::Ai;
         let mut rt = runtime(app);
-        rt.click("ai-temp-up");
-        rt.click("ai-temp-up");
-        assert!((rt.state.settings.ai.temperature - 0.45).abs() < 0.001);
+        // Real draggable temperature slider, then keyboard step (0.01).
+        rt.click("ai-temperature-slider");
+        let centered = rt.state.settings.ai.temperature;
+        assert!(
+            (centered - 0.6).abs() < 0.03,
+            "temperature center {centered}"
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(DT);
+        let stepped = rt.state.settings.ai.temperature;
+        assert!(
+            (stepped - centered - 0.01).abs() < 0.001,
+            "{centered} -> {stepped}"
+        );
+        // Drag beyond the right edge: clamp to egui's 1.2 maximum, not 2.0.
+        let (rect, _) = rt.presented("ai-temperature-slider").unwrap();
+        let y = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(rect[0] + rect[2] * 0.5, y);
+        rt.pointer_down(rect[0] + rect[2] * 0.5, y);
+        rt.frame(DT);
+        rt.pointer_move(rect[0] + rect[2] + 200.0, y);
+        rt.frame(DT);
+        rt.pointer_up(rect[0] + rect[2] + 200.0, y);
+        rt.frame(DT);
+        assert_eq!(rt.state.settings.ai.temperature, 1.2);
+        // Token slider has 256..8192 in steps of 256 (previously the buttons
+        // allowed an incompatible 65536 ceiling).
+        rt.click("ai-max-tokens-slider");
+        let tokens = rt.state.settings.ai.max_tokens;
+        assert!((256..=8192).contains(&tokens) && (tokens - 256) % 256 == 0);
         rt.click("ai-provider-remote");
         assert_eq!(rt.state.settings.ai.provider, "openai");
         // Text editing goes through Rune's real TextEdit and syncs to settings.
@@ -2438,8 +3102,250 @@ mod rune_headless_tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.ai_remote_model_edit.text, "deepseek-chat-v2");
         assert_eq!(rt.state.settings.ai.remote_model, "deepseek-chat-v2");
+        rt.click("ai-remote-url");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(DT);
+        rt.paste("/v9");
+        rt.frame(DT);
+        assert_eq!(
+            rt.state.settings.ai.remote_url,
+            "https://api.deepseek.com/v9"
+        );
         let saved = persisted(&rt);
         assert_eq!(saved.ai.provider, "openai");
-        assert!((saved.ai.temperature - 0.45).abs() < 0.001);
+        assert_eq!(saved.ai.temperature, 1.2);
+        assert_eq!(saved.ai.max_tokens, tokens);
+        assert_eq!(saved.ai.remote_model, "deepseek-chat-v2");
+        assert_eq!(saved.ai.remote_url, "https://api.deepseek.com/v9");
+    }
+
+    #[test]
+    fn ai_api_key_is_masked_saved_and_only_offers_delete_when_credential_exists() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Ai;
+        let mut rt = runtime(app);
+        rt.click("ai-provider-remote");
+        assert!(rt.find("ai-delete-key").is_none());
+        rt.click("ai-api-key");
+        rt.paste("sk-rune-headless-test");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.ai_api_key_edit.text, "sk-rune-headless-test");
+        assert!(rt.state.ai_api_key_edit.is_secure());
+        let tree = rt.accessibility_json().to_string();
+        assert!(
+            !tree.contains("sk-rune-headless-test"),
+            "secure field must not expose plaintext to accessibility"
+        );
+        rt.click("ai-save-key");
+        assert!(rt.state.ai_api_key_saved);
+        assert!(rt.state.ai_api_key_edit.text.is_empty());
+        assert!(
+            rt.state.ai_api_key_edit.is_secure(),
+            "clearing must retain secure mode"
+        );
+        assert_eq!(
+            rt.state.ai_status.as_ref().unwrap().0,
+            "API Key 已通过 Windows DPAPI 加密保存。"
+        );
+        assert_eq!(
+            imee_core::ai::load_ai_api_key(&rt.state.paths).as_deref(),
+            Some("sk-rune-headless-test")
+        );
+        assert!(
+            !std::fs::read_to_string(&rt.state.paths.settings)
+                .unwrap()
+                .contains("sk-rune-headless-test")
+        );
+        assert!(
+            rt.find("ai-delete-key").is_some(),
+            "delete only exists after save"
+        );
+        rt.click("ai-delete-key");
+        assert!(!rt.state.ai_api_key_saved);
+        assert_eq!(
+            rt.state.ai_status.as_ref().unwrap().0,
+            "已删除保存的 API Key。"
+        );
+        assert!(imee_core::ai::load_ai_api_key(&rt.state.paths).is_none());
+        assert!(rt.find("ai-delete-key").is_none());
+    }
+
+    #[test]
+    fn voice_settings_expose_every_slider_and_persist_edits_like_egui() {
+        const DT: f64 = 1.0 / 60.0;
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Voice;
+        let mut rt = runtime(app);
+        for key in [
+            "voice-threads-slider",
+            "voice-max-seconds-slider",
+            "voice-soft-endpoint-slider",
+            "voice-hard-endpoint-slider",
+            "voice-max-utterance-slider",
+            "voice-speech-rms-slider",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} must be rendered");
+        }
+        // Thread count: 1..=16, integer.
+        let (rect, _) = rt.presented("voice-threads-slider").unwrap();
+        let y = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(rect[0] + rect[2] * 0.5, y);
+        rt.pointer_down(rect[0] + rect[2] * 0.5, y);
+        rt.frame(DT);
+        rt.pointer_move(rect[0] + rect[2] + 200.0, y);
+        rt.frame(DT);
+        rt.pointer_up(rect[0] + rect[2] + 200.0, y);
+        rt.frame(DT);
+        assert_eq!(rt.state.settings.voice.num_threads, 16);
+        // RMS uses a logarithmic scale: a quarter of the track is near 0.005,
+        // while the default linear midpoint would be ~0.041.
+        let (rect, _) = rt.presented("voice-speech-rms-slider").unwrap();
+        let y = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(rect[0] + rect[2] * 0.25, y);
+        rt.pointer_down(rect[0] + rect[2] * 0.25, y);
+        rt.frame(DT);
+        rt.pointer_up(rect[0] + rect[2] * 0.25, y);
+        rt.frame(DT);
+        let rms = rt.state.settings.voice.speech_rms;
+        assert!(
+            (0.004..=0.008).contains(&rms),
+            "logarithmic quarter point: {rms}"
+        );
+        assert!((0.002..=0.08).contains(&rms));
+        // Soft pause >= 2000ms pushes hard pause to at least soft + 250ms.
+        let (rect, _) = rt.presented("voice-soft-endpoint-slider").unwrap();
+        let y = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(rect[0] + rect[2] * 0.65, y);
+        rt.pointer_down(rect[0] + rect[2] * 0.65, y);
+        rt.frame(DT);
+        rt.pointer_up(rect[0] + rect[2] * 0.65, y);
+        rt.frame(DT);
+        let voice = rt.state.settings.voice.clone();
+        assert!(voice.soft_endpoint_ms > 1600);
+        assert!(voice.endpoint_silence_ms >= voice.soft_endpoint_ms + 250);
+        // Model directory edits now persist to the effective engine's field.
+        rt.click("voice-engine-sensevoice");
+        assert_eq!(rt.state.settings.voice.engine, "sensevoice");
+        rt.click("voice-model-dir");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(DT);
+        rt.paste("-custom");
+        rt.frame(DT);
+        let expected_dir = rt
+            .state
+            .settings
+            .voice
+            .model_dir
+            .clone()
+            .expect("model dir persisted");
+        assert!(expected_dir.to_string_lossy().ends_with("-custom"));
+        rt.click("voice-default-model-dir");
+        assert!(rt.state.settings.voice.model_dir.is_none());
+        assert!(rt.state.settings.voice.streaming_model_dir.is_none());
+        // Microphone device trims whitespace and blank maps to None.
+        rt.click("voice-input-device");
+        rt.paste("  阵列麦克风  ");
+        rt.frame(DT);
+        assert_eq!(
+            rt.state.settings.voice.input_device.as_deref(),
+            Some("阵列麦克风")
+        );
+        rt.frame(DT);
+        let saved = persisted(&rt);
+        assert_eq!(saved.voice.num_threads, 16);
+        assert_eq!(saved.voice.speech_rms, rms);
+        assert_eq!(saved.voice.soft_endpoint_ms, voice.soft_endpoint_ms);
+        assert_eq!(saved.voice.endpoint_silence_ms, voice.endpoint_silence_ms);
+        assert_eq!(saved.voice.engine, "sensevoice");
+        assert!(saved.voice.model_dir.is_none());
+        assert_eq!(saved.voice.input_device.as_deref(), Some("阵列麦克风"));
+    }
+
+    #[test]
+    fn hotkey_recorders_normalize_persist_cancel_and_consume_auto_repeat() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Voice;
+        let mut rt = runtime(app);
+        rt.click("voice-hotkey-record");
+        assert!(rt.state.recording_hotkey);
+        // Invalid bare letter is consumed but does not bind or leak to widgets.
+        rt.key(rune::KeyEvent::from(rune::Key::Text("g".into())));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recording_hotkey);
+        assert_eq!(rt.state.settings.voice.hotkey, "Ctrl+Alt+V");
+        rt.key_up(rune::KeyEvent::from(rune::Key::Text("g".into())));
+        rt.frame(1.0 / 60.0);
+        let chord = rune::KeyEvent {
+            key: rune::Key::Command('g'),
+            mods: rune::Mods {
+                ctrl: true,
+                alt: true,
+                ..rune::Mods::NONE
+            },
+        };
+        rt.key(chord.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.recording_hotkey);
+        let bound = rt.state.settings.voice.hotkey.clone();
+        assert_eq!(bound, "Ctrl+Alt+G");
+        // The held key repeats while captured: no state leaks into page logic.
+        rt.key(chord.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.voice.hotkey, bound);
+        rt.key_up(chord);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.hotkey_capture_down);
+        // Esc cancels a pending recording without changing the setting.
+        rt.click("voice-hotkey-record");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.recording_hotkey);
+        assert_eq!(rt.state.settings.voice.hotkey, bound);
+        assert_eq!(persisted(&rt).voice.hotkey, bound);
+        // AI has two independent recorders; F9 requires no modifier.
+        rt.click("nav-06");
+        assert_eq!(rt.state.page, Page::Ai);
+        rt.click("ai-hotkey-record");
+        assert_eq!(rt.state.recording_ai_hotkey, 1);
+        let f9 = rune::KeyEvent::from(rune::Key::Function(9));
+        rt.key(f9.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.ai.hotkey, "F9");
+        rt.key_up(f9);
+        rt.frame(1.0 / 60.0);
+        rt.click("ai-translate-hotkey-record");
+        assert_eq!(rt.state.recording_ai_hotkey, 2);
+        let translate = rune::KeyEvent {
+            key: rune::Key::Command('h'),
+            mods: rune::Mods {
+                ctrl: true,
+                shift: true,
+                ..rune::Mods::NONE
+            },
+        };
+        rt.key(translate.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.ai.translate_hotkey, "Ctrl+Shift+H");
+        rt.key_up(translate);
+        rt.frame(1.0 / 60.0);
+        let saved = persisted(&rt);
+        assert_eq!(saved.ai.hotkey, "F9");
+        assert_eq!(saved.ai.translate_hotkey, "Ctrl+Shift+H");
+        // Rune-only Ctrl+1..7 navigation was removed for egui parity.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('1'),
+            mods: rune::Mods {
+                ctrl: true,
+                ..rune::Mods::NONE
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.page, Page::Ai);
     }
 }

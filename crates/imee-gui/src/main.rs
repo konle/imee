@@ -110,6 +110,7 @@ struct App {
     voice_test_result: Option<(String, bool)>,
     recording_hotkey: bool,
     recording_ai_hotkey: u8,
+    hotkey_capture_down: bool,
     ai_api_key_input: String,
     ai_api_key_saved: bool,
     ai_status: Option<(String, bool)>,
@@ -124,6 +125,7 @@ struct App {
     ai_local_model_edit: TextEdit,
     ai_remote_url_edit: TextEdit,
     ai_remote_model_edit: TextEdit,
+    voice_input_device_edit: TextEdit,
 }
 
 impl App {
@@ -180,6 +182,7 @@ impl App {
         let ai_local_model = settings.ai.local_model.clone();
         let ai_remote_url = settings.ai.remote_url.clone();
         let ai_remote_model = settings.ai.remote_model.clone();
+        let voice_input_device = settings.voice.input_device.clone().unwrap_or_default();
         let mut app = Self {
             paths,
             settings,
@@ -216,18 +219,20 @@ impl App {
             voice_test_result: None,
             recording_hotkey: false,
             recording_ai_hotkey: 0,
+            hotkey_capture_down: false,
             ai_api_key_input: String::new(),
             ai_api_key_saved,
             ai_status: None,
             path_edit: TextEdit::new(path_text.clone()),
             font_filter_edit: TextEdit::new(""),
-            github_token_edit: TextEdit::new(""),
+            github_token_edit: TextEdit::new("").secure(),
             voice_model_dir_edit: TextEdit::new(voice_model_dir_text.clone()),
-            ai_api_key_edit: TextEdit::new(""),
+            ai_api_key_edit: TextEdit::new("").secure(),
             ai_local_url_edit: TextEdit::new(ai_local_url),
             ai_local_model_edit: TextEdit::new(ai_local_model),
             ai_remote_url_edit: TextEdit::new(ai_remote_url),
             ai_remote_model_edit: TextEdit::new(ai_remote_model),
+            voice_input_device_edit: TextEdit::new(voice_input_device),
         };
         app.refresh();
         app
