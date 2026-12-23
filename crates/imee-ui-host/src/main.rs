@@ -9,7 +9,8 @@ mod window;
 
 use imee_core::anchor::{AnchorPolicy, AnchorSource, UiPoint};
 use imee_core::appearance::{
-    RuntimeAppearance, load_render_appearance, settings_changed_message_id,
+    ResolvedTheme, RuntimeAppearance, detect_system_appearance, load_render_appearance,
+    resolve_theme, settings_changed_message_id,
 };
 use imee_core::config::AppPaths;
 use imee_core::protocol::{EngineSnapshot, MenuModel};
@@ -208,6 +209,10 @@ pub struct UiState {
     pub appearance: RuntimeAppearance,
     private_font_loaded: Option<String>,
     pub palette: window::Palette,
+    /// Paint-ready appearance resolved from the shared theme contract. Both
+    /// candidate and menu painters read their colours/shape/typography from
+    /// this snapshot, so a settings broadcast re-themes every native surface.
+    pub theme: ResolvedTheme,
     pub weak_self: Weak<RefCell<UiState>>,
     pub snapshot: EngineSnapshot,
     pub menu: Option<MenuModel>,
@@ -320,7 +325,9 @@ fn register_private_font(path: &str) -> bool {
 
 fn set_appearance(inner: &mut UiState, appearance: RuntimeAppearance) {
     let appearance = appearance.normalized();
-    inner.palette = window::palette(&appearance.palette);
+    let resolved = resolve_theme(&appearance.theme, detect_system_appearance());
+    inner.palette = window::Palette::from_theme(&resolved);
+    inner.theme = resolved;
     inner.candidate_scale = appearance.candidate_scale;
     inner.show_comments = appearance.show_comments;
     inner.candidate_font = appearance.candidate_font.clone();
@@ -575,10 +582,12 @@ fn main() {
         .as_deref()
         .filter(|path| register_private_font(path))
         .map(str::to_string);
+    let initial_theme = resolve_theme(&initial.theme, detect_system_appearance());
     let state: Rc<RefCell<UiState>> = Rc::new_cyclic(|weak| {
         RefCell::new(UiState {
             paths: paths.clone(),
-            palette: window::palette(&initial.palette),
+            palette: window::Palette::from_theme(&initial_theme),
+            theme: initial_theme,
             candidate_scale: initial.candidate_scale,
             show_comments: initial.show_comments,
             candidate_font: initial.candidate_font.clone(),

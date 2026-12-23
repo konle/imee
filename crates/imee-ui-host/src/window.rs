@@ -2,6 +2,10 @@
 //! Both are non-activating topmost tool windows painted by the TSF UI thread.
 
 use crate::UiState;
+use imee_core::appearance::{
+    BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout, ResolvedTheme, Rgb,
+    SelectionStyle,
+};
 use imee_core::protocol::EngineSnapshot;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -10,22 +14,24 @@ use std::ptr;
 use std::rc::{Rc, Weak};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetDC, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_PEN,
-    PAINTSTRUCT, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WNDPROC, WS_EX_NOACTIVATE,
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -43,10 +49,38 @@ pub struct Palette {
     pub border: COLORREF,
 }
 
+impl Palette {
+    /// Exact paint tokens from the shared appearance contract. Both the
+    /// candidate renderer and the status menu read this, so a theme switch
+    /// updates every native surface together.
+    pub fn from_theme(theme: &ResolvedTheme) -> Self {
+        let p = &theme.spec.palette;
+        Self {
+            bg: colorref(p.bg),
+            surface: colorref(p.surface),
+            highlight: colorref(p.highlight),
+            accent: colorref(p.accent),
+            on_accent: colorref(p.on_accent),
+            text: colorref(p.text),
+            secondary: colorref(p.secondary),
+            muted: colorref(p.muted),
+            border: colorref(p.border),
+        }
+    }
+}
+
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
+fn colorref(c: Rgb) -> COLORREF {
+    rgb(c.r, c.g, c.b)
+}
+
+/// Legacy palette table for callers that do not have a resolved theme yet.
+/// The resolved theme is authoritative everywhere in this host; this remains
+/// as a stable compatibility fallback for older shims and tests.
+#[allow(dead_code)]
 pub fn palette(name: &str) -> Palette {
     match name {
         "midnight" => Palette {
@@ -85,12 +119,33 @@ pub fn palette(name: &str) -> Palette {
     }
 }
 
+/// The status menu keeps its existing rounded geometry; only the candidate
+/// window follows the theme's shape tokens.
+const MENU_RADIUS: i32 = 10;
+const HINT_TEXT: &str = "↑↓ 选择 · 空格上屏 · Esc 取消";
+
 #[derive(Clone, Default)]
 pub struct CandidateLayout {
     pub width: i32,
     pub height: i32,
     pub header_h: i32,
     pub rows: Vec<Vec<RECT>>,
+    pub footer: Option<FooterLayout>,
+}
+
+/// Geometry for the optional pagination/hint footer. Footer bands are never
+/// part of `rows`, so candidate hit-testing can never resolve to a footer cell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FooterLayout {
+    pub top: i32,
+    pub height: i32,
+    pub prev: Option<RECT>,
+    pub page: Option<RECT>,
+    pub next: Option<RECT>,
+    pub hints: Option<RECT>,
+    pub prev_enabled: bool,
+    pub next_enabled: bool,
+    pub page_no: usize,
 }
 
 impl CandidateLayout {
@@ -109,6 +164,446 @@ impl CandidateLayout {
         }
         None
     }
+}
+
+/// Pixel geometry derived from the resolved theme and global candidate scale.
+///
+/// Keeping this as a pure function makes the density/typography/shape mapping
+/// unit-testable without GDI. Default `ink` + comfortable + scale 1.0 matches
+/// the pre-theme geometry (46px header, 48/64px rows, 16px panel padding).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CandidateMetrics {
+    scale: f32,
+    pad_x: i32,
+    header_h: i32,
+    top_gap: i32,
+    row_h: i32,
+    row_h_comment: i32,
+    gap: i32,
+    bottom_pad: i32,
+    cell_pad_left: i32,
+    cell_pad_right: i32,
+    cell_chrome: i32,
+    label_gap: i32,
+    comment_gap: i32,
+    label_top: i32,
+    text_top_plain: i32,
+    text_top_comment: i32,
+    text_bottom_comment: i32,
+    comment_top: i32,
+    comment_bottom: i32,
+    underline_inset: i32,
+    footer_gap: i32,
+    footer_h: i32,
+    footer_hint_gap: i32,
+    pagination_gap: i32,
+    badge_gap: i32,
+    badge_pad_x: i32,
+    badge_h: i32,
+    badge_radius: i32,
+    accent_bar_x: i32,
+    accent_bar_w: i32,
+    accent_bar_h: i32,
+    preedit_left: i32,
+    preedit_right_gap: i32,
+    panel_radius: i32,
+    cell_radius: i32,
+    border_w: i32,
+    min_width: i32,
+    min_cell_width: i32,
+    min_text_width: i32,
+    shadow_strength: f32,
+}
+
+fn candidate_metrics(theme: &ResolvedTheme, scale: f32) -> CandidateMetrics {
+    let s = if scale.is_finite() {
+        scale.clamp(0.8, 1.6)
+    } else {
+        1.0
+    };
+    let px = |v: f32| (v * s).round() as i32;
+    let t = &theme.spec.typography;
+    let compact = theme.density == CandidateDensity::Compact;
+    let (
+        pad_l,
+        top_gap_l,
+        gap_l,
+        bottom_pad_l,
+        cell_left_l,
+        cell_right_l,
+        cell_chrome_l,
+        label_gap_l,
+        comment_gap_l,
+        label_top_l,
+        text_top_plain_l,
+        footer_gap_l,
+        footer_hint_gap_l,
+        pagination_gap_l,
+        badge_gap_l,
+        badge_pad_x_l,
+        underline_inset_l,
+        min_width_l,
+        min_cell_l,
+        min_text_l,
+    ) = if compact {
+        (
+            12.0, 3.0, 1.0, 6.0, 9.0, 8.0, 21.0, 4.0, 4.0, 5.0, 3.0, 2.0, 10.0, 6.0, 12.0, 9.0,
+            6.0, 300.0, 76.0, 64.0,
+        )
+    } else {
+        (
+            16.0, 6.0, 2.0, 8.0, 12.0, 10.0, 26.0, 5.0, 6.0, 8.0, 5.0, 4.0, 16.0, 8.0, 16.0, 12.0,
+            8.0, 340.0, 86.0, 72.0,
+        )
+    };
+    let badge_h_l = if compact {
+        (t.badge_size * 1.65 + 2.0).max(19.0)
+    } else {
+        (t.badge_size * 1.9 + 2.0).max(24.0)
+    };
+    let header_h_l = if compact {
+        (t.preedit_size * 1.55 + 9.0).max(badge_h_l + 8.0).max(36.0)
+    } else {
+        (t.preedit_size * 1.75 + 12.0)
+            .max(badge_h_l + 12.0)
+            .max(46.0)
+    };
+    let row_h_l = if compact {
+        (t.candidate_size * 1.4 + 6.0).max(38.0)
+    } else {
+        (t.candidate_size * 1.6 + 12.0).max(48.0)
+    };
+    let text_top_comment_l = if compact { 2.0 } else { 4.0 };
+    let text_h_comment_l = if compact {
+        (t.candidate_size * 1.25).max(28.0)
+    } else {
+        (t.candidate_size * 1.6).max(34.0)
+    };
+    let comment_gap_y_l = if compact { 1.0 } else { 2.0 };
+    let comment_top_l = text_top_comment_l + text_h_comment_l + comment_gap_y_l;
+    let comment_h_l = if compact {
+        (t.comment_size * 1.35).max(16.0)
+    } else {
+        (t.comment_size * 1.55).max(19.0)
+    };
+    let comment_bottom_l = comment_top_l + comment_h_l;
+    let row_h_comment_l = if compact {
+        (comment_bottom_l + 2.0).max(48.0)
+    } else {
+        (comment_bottom_l + 3.0).max(64.0)
+    };
+    let footer_h_l = if compact {
+        (t.label_size * 1.55 + 6.0)
+            .max(t.comment_size * 1.45 + 6.0)
+            .max(24.0)
+    } else {
+        (t.label_size * 1.9 + 8.0)
+            .max(t.comment_size * 1.8 + 8.0)
+            .max(32.0)
+    };
+    let shape = &theme.spec.shape;
+    // High-contrast palettes rely on a visibly heavier outline even though the
+    // curated daylight_hc theme shares the classic 1px shape token.
+    let border_logical = if theme.high_contrast {
+        shape.border_width.max(2.0)
+    } else {
+        shape.border_width
+    };
+    let cell_radius = px(shape.cell_radius).max(0);
+    CandidateMetrics {
+        scale: s,
+        pad_x: px(pad_l),
+        header_h: px(header_h_l),
+        top_gap: px(top_gap_l),
+        row_h: px(row_h_l),
+        row_h_comment: px(row_h_comment_l),
+        gap: px(gap_l),
+        bottom_pad: px(bottom_pad_l),
+        cell_pad_left: px(cell_left_l),
+        cell_pad_right: px(cell_right_l),
+        cell_chrome: px(cell_chrome_l),
+        label_gap: px(label_gap_l),
+        comment_gap: px(comment_gap_l),
+        label_top: px(label_top_l),
+        text_top_plain: px(text_top_plain_l),
+        text_top_comment: px(text_top_comment_l),
+        text_bottom_comment: px(text_top_comment_l + text_h_comment_l),
+        comment_top: px(comment_top_l),
+        comment_bottom: px(comment_bottom_l),
+        underline_inset: px(underline_inset_l),
+        footer_gap: px(footer_gap_l),
+        footer_h: px(footer_h_l),
+        footer_hint_gap: px(footer_hint_gap_l),
+        pagination_gap: px(pagination_gap_l),
+        badge_gap: px(badge_gap_l),
+        badge_pad_x: px(badge_pad_x_l),
+        badge_h: px(badge_h_l),
+        badge_radius: px(7.0).min(cell_radius),
+        accent_bar_x: px(pad_l) + px(2.0),
+        accent_bar_w: px(3.0).max(2),
+        accent_bar_h: px(t.preedit_size * 1.25).max(2),
+        preedit_left: px(pad_l) + px(12.0),
+        preedit_right_gap: px(10.0),
+        panel_radius: px(shape.radius).max(0),
+        cell_radius,
+        border_w: if border_logical > 0.0 {
+            px(border_logical).max(1)
+        } else {
+            0
+        },
+        min_width: px(min_width_l),
+        min_cell_width: px(min_cell_l),
+        min_text_width: px(min_text_l),
+        shadow_strength: shape.shadow_strength,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MeasuredCandidate {
+    label_w: i32,
+    text_w: i32,
+    comment_w: i32,
+    has_comment: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CellPlan {
+    width: i32,
+    label_w: i32,
+    text_w: i32,
+    comment_w: i32,
+    has_comment: bool,
+    inline_comment: bool,
+    label_gap: i32,
+}
+
+/// Decide one candidate cell's width and text/comment budget. Pure so the
+/// label, inline-comment and below-comment policies are unit-testable.
+fn size_candidate_cell(
+    theme: &ResolvedTheme,
+    metrics: &CandidateMetrics,
+    m: &MeasuredCandidate,
+    max_inner: i32,
+) -> CellPlan {
+    let max_inner = max_inner.max(1);
+    let label_w = if theme.show_labels { m.label_w } else { 0 };
+    let label_gap = if theme.show_labels {
+        metrics.label_gap
+    } else {
+        0
+    };
+    let text_cap = (max_inner - metrics.cell_chrome - label_w - label_gap)
+        .max(metrics.min_text_width)
+        .max(1);
+    let inline = theme.comment_layout == CommentLayout::Inline && m.has_comment;
+    let (text_w, comment_w) = if inline && m.comment_w > 0 {
+        let budget = (text_cap - metrics.comment_gap).max(0);
+        if m.text_w + m.comment_w <= budget {
+            (m.text_w, m.comment_w)
+        } else {
+            // Keep the word readable first, reserve at most half of the line
+            // for its annotation, then give any spare room back to the comment.
+            let comment_w = m.comment_w.min(budget / 2);
+            let text_w = m.text_w.min(budget - comment_w);
+            let spare = budget - comment_w - text_w;
+            (text_w, (comment_w + spare).min(m.comment_w))
+        }
+    } else if theme.comment_layout == CommentLayout::Below && m.has_comment {
+        (m.text_w.min(text_cap), m.comment_w.min(text_cap))
+    } else {
+        (m.text_w.min(text_cap), 0)
+    };
+    let comment_present = m.has_comment && comment_w > 0;
+    let body = if inline && comment_present {
+        text_w + metrics.comment_gap + comment_w
+    } else if theme.comment_layout == CommentLayout::Below && comment_present {
+        text_w.max(comment_w)
+    } else {
+        text_w
+    };
+    let width = (label_w + label_gap + body + metrics.cell_chrome)
+        .max(metrics.min_cell_width)
+        .min(max_inner);
+    CellPlan {
+        width,
+        label_w,
+        text_w,
+        comment_w,
+        has_comment: m.has_comment,
+        inline_comment: inline && comment_present,
+        label_gap,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RowPlan {
+    /// Per row: `(candidate_index, x_offset_from_content_left)`, row-major.
+    rows: Vec<Vec<(usize, i32)>>,
+    row_widths: Vec<i32>,
+    widest: i32,
+}
+
+fn row_plan_from_groups(cells: &[CellPlan], groups: &[&[usize]]) -> RowPlan {
+    let mut plan = RowPlan::default();
+    for group in groups {
+        let mut row = Vec::with_capacity(group.len());
+        let mut x = 0;
+        for &i in *group {
+            row.push((i, x));
+            x += cells[i].width;
+        }
+        plan.widest = plan.widest.max(x);
+        plan.row_widths.push(x);
+        plan.rows.push(row);
+    }
+    plan
+}
+
+/// Lay out candidates according to `theme.layout`.
+///
+/// * `Horizontal`: the historical flow wrap.
+/// * `TwoRow`: ceil(n/2) candidates in the first row, the rest in the second,
+///   falling back to flow when the balanced columns do not fit.
+/// * `Vertical`: one candidate per row, all cells as wide as the widest one.
+///
+/// Rows are always filled row-major with consecutive indices, which is what
+/// `CandidateLayout::hit` relies on for click mapping.
+fn plan_candidate_rows(
+    mode: CandidateLayoutMode,
+    cells: &mut [CellPlan],
+    max_inner: i32,
+) -> RowPlan {
+    let n = cells.len();
+    let max_inner = max_inner.max(1);
+    if n == 0 {
+        return RowPlan::default();
+    }
+    if mode == CandidateLayoutMode::Vertical {
+        let widest = cells
+            .iter()
+            .map(|c| c.width)
+            .max()
+            .unwrap_or(0)
+            .min(max_inner);
+        for cell in cells.iter_mut() {
+            cell.width = widest;
+        }
+        let groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let refs: Vec<&[usize]> = groups.iter().map(Vec::as_slice).collect();
+        return row_plan_from_groups(cells, &refs);
+    }
+    if mode == CandidateLayoutMode::TwoRow && n >= 2 {
+        let first = n.div_ceil(2);
+        let indices: Vec<usize> = (0..n).collect();
+        let two = row_plan_from_groups(cells, &[&indices[..first], &indices[first..]]);
+        if two.row_widths.iter().all(|&width| width <= max_inner) {
+            return two;
+        }
+        // Balanced columns do not fit; fall through to the horizontal flow,
+        // which wraps whole cells instead of clipping them.
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_w = 0;
+    for (i, cell) in cells.iter().enumerate() {
+        let w = cell.width;
+        if !current.is_empty() && current_w + w > max_inner {
+            groups.push(std::mem::take(&mut current));
+            current_w = 0;
+        }
+        current.push(i);
+        current_w += w;
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    let refs: Vec<&[usize]> = groups.iter().map(Vec::as_slice).collect();
+    row_plan_from_groups(cells, &refs)
+}
+
+fn badge_visible(brand: BrandMode, page_no: usize) -> bool {
+    match brand {
+        BrandMode::Always => true,
+        BrandMode::FirstPage => page_no == 0,
+        BrandMode::Hidden => false,
+    }
+}
+
+fn footer_page_state(page_no: usize, is_last_page: bool) -> (bool, bool) {
+    (page_no > 0, !is_last_page)
+}
+
+/// Whole-window alpha for the candidate popup. `None` means fully opaque (no
+/// `WS_EX_LAYERED`); `Some` is returned only while the core resolver says a
+/// glass theme is active and transparency is allowed.
+fn glass_alpha(theme: &ResolvedTheme) -> Option<u8> {
+    if !theme.glass_active() {
+        return None;
+    }
+    Some((theme.spec.shape.backdrop_opacity.clamp(0.65, 1.0) * 255.0).round() as u8)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FooterFit {
+    show_hints: bool,
+    content_w: i32,
+}
+
+/// Fit pagination and hints into the footer's inner width. Pagination wins when
+/// both cannot fit; the hint gap shrinks once before hints are dropped. With no
+/// pagination the hint alone may be ellipsized but stays visible.
+fn fit_footer(
+    pagination: bool,
+    show_hints: bool,
+    pag_w: i32,
+    hint_w: i32,
+    footer_inner: i32,
+    hint_gap: i32,
+    min_gap: i32,
+) -> FooterFit {
+    let footer_inner = footer_inner.max(1);
+    if !show_hints {
+        return FooterFit {
+            show_hints: false,
+            content_w: if pagination { pag_w } else { 0 },
+        };
+    }
+    if pagination {
+        if pag_w + hint_gap + hint_w <= footer_inner {
+            FooterFit {
+                show_hints: true,
+                content_w: pag_w + hint_gap + hint_w,
+            }
+        } else if pag_w + min_gap + hint_w <= footer_inner {
+            FooterFit {
+                show_hints: true,
+                content_w: pag_w + min_gap + hint_w,
+            }
+        } else {
+            FooterFit {
+                show_hints: false,
+                content_w: pag_w,
+            }
+        }
+    } else {
+        FooterFit {
+            show_hints: true,
+            content_w: hint_w.min(footer_inner),
+        }
+    }
+}
+
+/// Fill uses only the selection plate; every other style adds an accent shape
+/// and a stronger weight so selection never rests on colour alone.
+fn selection_uses_strong(style: SelectionStyle) -> bool {
+    !matches!(style, SelectionStyle::Fill)
+}
+
+/// Outline and Minimal turn the selected word itself into the accent colour.
+/// LeftBar/Underline keep the readable body colour and rely on their accent
+/// bar/line plus the heavier weight; Fill relies on the selection plate.
+fn selection_uses_accent_text(style: SelectionStyle) -> bool {
+    matches!(style, SelectionStyle::Outline | SelectionStyle::Minimal)
 }
 
 #[derive(Clone)]
@@ -178,21 +673,32 @@ pub enum MenuHit {
 
 struct Fonts {
     candidate: HFONT,
+    candidate_strong: HFONT,
     symbol: HFONT,
+    symbol_strong: HFONT,
     emoji: HFONT,
+    emoji_strong: HFONT,
     preedit: HFONT,
     label: HFONT,
     comment: HFONT,
     badge: HFONT,
+    hint: HFONT,
     title: HFONT,
     strong: HFONT,
     row: HFONT,
     tiny: HFONT,
 }
 
+/// GDI font height in pixels from a logical typography token.
+fn font_px(size: f32, scale: f32) -> i32 {
+    -((size * scale).round().max(8.0) as i32)
+}
+
 impl Fonts {
+    /// Default menu font set. Menus intentionally keep their existing sizes
+    /// and weights; only the candidate surface follows theme typography.
     unsafe fn new(_dc: HDC, s: f32, chosen_family: Option<&str>) -> Self {
-        let px = |v: f32| -((v * s).round().max(8.0) as i32);
+        let px = |v: f32| font_px(v, s);
         let yahei = w!("Microsoft YaHei UI");
         let seg = w!("Segoe UI");
         let symbol_face = w!("Segoe UI Symbol");
@@ -211,12 +717,67 @@ impl Fonts {
         };
         Self {
             candidate: make(px(22.0), 600, chosen),
+            candidate_strong: make(px(22.0), 800, chosen),
             symbol: make(px(22.0), 600, symbol_face),
+            symbol_strong: make(px(22.0), 800, symbol_face),
             emoji: make(px(22.0), 500, emoji_face),
+            emoji_strong: make(px(22.0), 700, emoji_face),
             preedit: make(px(16.0), 600, chosen),
             label: make(px(12.0), 700, seg),
             comment: make(px(12.5), 400, chosen),
             badge: make(px(11.5), 600, chosen),
+            hint: make(px(11.0), 500, seg),
+            title: make(px(20.0), 700, chosen),
+            strong: make(px(14.5), 700, chosen),
+            row: make(px(14.0), 500, chosen),
+            tiny: make(px(11.0), 500, seg),
+        }
+    }
+
+    /// Candidate font set from `spec.typography` with the global candidate
+    /// scale applied. The user-selected candidate family still applies to the
+    /// candidate/preedit/comment/badge faces; labels, hints and the symbol /
+    /// emoji fallback faces keep their dedicated families.
+    unsafe fn new_themed(
+        _dc: HDC,
+        s: f32,
+        chosen_family: Option<&str>,
+        theme: &ResolvedTheme,
+    ) -> Self {
+        let px = |v: f32| font_px(v, s);
+        let yahei = w!("Microsoft YaHei UI");
+        let seg = w!("Segoe UI");
+        let symbol_face = w!("Segoe UI Symbol");
+        let emoji_face = w!("Segoe UI Emoji");
+        let chosen_utf16: Vec<u16> = chosen_family
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| f.encode_utf16().chain(std::iter::once(0)).collect())
+            .unwrap_or_default();
+        let chosen = if chosen_utf16.is_empty() {
+            yahei
+        } else {
+            PCWSTR(chosen_utf16.as_ptr())
+        };
+        let make = |height: i32, weight: i32, face: PCWSTR| unsafe {
+            CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face)
+        };
+        let t = &theme.spec.typography;
+        let candidate_weight = i32::from(t.candidate_weight.clamp(300, 800));
+        let strong_weight = (candidate_weight + 200).min(800);
+        let preedit_weight = i32::from(t.preedit_weight.clamp(300, 800));
+        let comment_weight = i32::from(t.comment_weight.clamp(300, 700));
+        Self {
+            candidate: make(px(t.candidate_size), candidate_weight, chosen),
+            candidate_strong: make(px(t.candidate_size), strong_weight, chosen),
+            symbol: make(px(t.candidate_size), candidate_weight, symbol_face),
+            symbol_strong: make(px(t.candidate_size), strong_weight, symbol_face),
+            emoji: make(px(t.candidate_size), 500, emoji_face),
+            emoji_strong: make(px(t.candidate_size), 700, emoji_face),
+            preedit: make(px(t.preedit_size), preedit_weight, chosen),
+            label: make(px(t.label_size), 700, seg),
+            comment: make(px(t.comment_size), comment_weight, chosen),
+            badge: make(px(t.badge_size), 600, chosen),
+            hint: make(px(t.comment_size), comment_weight, seg),
             title: make(px(20.0), 700, chosen),
             strong: make(px(14.5), 700, chosen),
             row: make(px(14.0), 500, chosen),
@@ -227,12 +788,16 @@ impl Fonts {
     unsafe fn delete(&self) {
         for f in [
             self.candidate,
+            self.candidate_strong,
             self.symbol,
+            self.symbol_strong,
             self.emoji,
+            self.emoji_strong,
             self.preedit,
             self.label,
             self.comment,
             self.badge,
+            self.hint,
             self.title,
             self.strong,
             self.row,
@@ -320,6 +885,39 @@ unsafe fn fill_solid(dc: HDC, rect: RECT, color: COLORREF) {
     }
 }
 
+/// Rounded outline used by the Outline selection style. The caller insets the
+/// rect so the stroked border stays inside the candidate cell.
+unsafe fn stroke_round(dc: HDC, rect: RECT, radius: i32, width: i32, color: COLORREF) {
+    if width <= 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width, color);
+        let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let _ = RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
+/// A low-opacity wash derived from the theme's highlight/surface colour. Used
+/// by Outline / LeftBar / Underline so they read as lighter than Fill without
+/// introducing hard-coded colours. `towards_bg` is 0.0 (highlight) .. 1.0 (bg).
+fn themed_subtle(theme: &ResolvedTheme, towards_bg: f32) -> COLORREF {
+    let p = &theme.spec.palette;
+    colorref(p.highlight.mix(p.bg, towards_bg))
+}
+
 fn display_label(label: &str, index: usize) -> String {
     let trimmed = label.trim();
     if trimmed.is_empty() {
@@ -368,6 +966,29 @@ fn candidate_font(fonts: &Fonts, text: &str) -> HFONT {
     }
 }
 
+/// Selected text uses a heavier face for every non-Fill selection style so
+/// emphasis is never conveyed by accent colour alone. Symbol/emoji fallback
+/// logic stays identical to the normal candidate font.
+fn styled_candidate_font(fonts: &Fonts, text: &str, strong: bool) -> HFONT {
+    if is_emoji_text(text) {
+        if strong {
+            fonts.emoji_strong
+        } else {
+            fonts.emoji
+        }
+    } else if is_symbol_text(text) {
+        if strong {
+            fonts.symbol_strong
+        } else {
+            fonts.symbol
+        }
+    } else if strong {
+        fonts.candidate_strong
+    } else {
+        fonts.candidate
+    }
+}
+
 const CAND_CLASS: PCWSTR = w!("ImeeCandidateWindow");
 const MENU_CLASS: PCWSTR = w!("ImeeMenuWindow");
 
@@ -404,6 +1025,56 @@ unsafe fn take_weak(hwnd: HWND) -> Option<Rc<RefCell<UiState>>> {
     unsafe { (*raw).upgrade() }
 }
 
+/// Clip a popup to the resolved panel radius. Radius 0 (Pixel style) gives a
+/// hard rectangular region.
+unsafe fn apply_window_region(hwnd: HWND, w: i32, h: i32, radius: i32) {
+    unsafe {
+        let rgn = if radius > 0 {
+            CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
+        } else {
+            CreateRectRgn(0, 0, w + 1, h + 1)
+        };
+        if !rgn.0.is_null() {
+            let _ = SetWindowRgn(hwnd, rgn, true);
+        }
+    }
+}
+
+/// Apply DWM's corner preference for the theme radius. `shadow` is only passed
+/// for candidate windows: the GDI host never claims a custom blurred shadow.
+/// A zero `shadow_strength` asks DWM to skip non-client rendering, removing the
+/// system popup shadow (and any stray Win11 frame); non-zero keeps the existing
+/// class-level `CS_DROPSHADOW` shadow. The rounded region still follows the
+/// shape token in either case.
+unsafe fn apply_window_frame_style(hwnd: HWND, radius: i32, shadow: Option<f32>) {
+    unsafe {
+        let pref = if radius > 0 {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            size_of::<i32>() as u32,
+        );
+        if let Some(strength) = shadow {
+            let policy = if strength > 0.02 {
+                DWMNCRP_USEWINDOWSTYLE
+            } else {
+                DWMNCRP_DISABLED
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &policy as *const _ as *const c_void,
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
 fn create_popup(
     class: PCWSTR,
     title: PCWSTR,
@@ -411,6 +1082,7 @@ fn create_popup(
     h: i32,
     proc_: WNDPROC,
     weak: &Weak<RefCell<UiState>>,
+    radius: i32,
 ) -> Option<HWND> {
     unsafe {
         let hinst = register(class, proc_);
@@ -430,20 +1102,9 @@ fn create_popup(
             None,
         )
         .ok()?;
-        let pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const _ as *const c_void,
-            size_of::<i32>() as u32,
-        );
         store_weak(hwnd, weak);
-        // Soft rounded clipping complements DWM corners and covers older systems.
-        if let Ok(rgn) = Ok::<_, ()>(CreateRoundRectRgn(0, 0, w + 1, h + 1, 22, 22)) {
-            if !rgn.0.is_null() {
-                let _ = SetWindowRgn(hwnd, rgn, true);
-            }
-        }
+        apply_window_frame_style(hwnd, radius, None);
+        apply_window_region(hwnd, w, h, radius);
         Some(hwnd)
     }
 }
@@ -592,22 +1253,39 @@ unsafe fn paint(hwnd: HWND, is_menu: bool) {
             let _ = EndPaint(hwnd, &ps);
             return;
         }
-        let (bg, border) = {
+        // Candidate background/border follow the resolved shape tokens
+        // (radius, border width); the status menu keeps its 10px radius and 1px
+        // edge but uses the same resolved palette.
+        let (pal, radius, border_w) = {
             let inner = full.borrow();
-            (inner.palette.bg, inner.palette.border)
+            if is_menu {
+                (inner.palette, MENU_RADIUS, 1)
+            } else {
+                let metrics = candidate_metrics(&inner.theme, inner.candidate_scale);
+                (inner.palette, metrics.panel_radius, metrics.border_w)
+            }
         };
-        fill_solid(mem, rc, border);
-        fill_round(
-            mem,
-            RECT {
-                left: 1,
-                top: 1,
-                right: w - 1,
-                bottom: h - 1,
-            },
-            10,
-            bg,
-        );
+        let inner_radius = if is_menu {
+            MENU_RADIUS
+        } else {
+            (radius - border_w).max(0)
+        };
+        if border_w > 0 {
+            fill_solid(mem, rc, pal.border);
+            fill_round(
+                mem,
+                RECT {
+                    left: border_w,
+                    top: border_w,
+                    right: (w - border_w).max(border_w + 1),
+                    bottom: (h - border_w).max(border_w + 1),
+                },
+                inner_radius,
+                pal.bg,
+            );
+        } else {
+            fill_round(mem, rc, radius, pal.bg);
+        }
         if is_menu {
             paint_menu(&full, mem, w, h);
         } else {
@@ -623,10 +1301,11 @@ unsafe fn paint(hwnd: HWND, is_menu: bool) {
 
 /// Lay out one page of Rime candidates inside the available work-area width.
 ///
-/// Candidate text is measured in full and allowed to grow to the monitor's
-/// usable width (previously it was capped at 260 logical px, which turned long
-/// Wanxiang sentence candidates into "…"). Shorter candidates wrap onto
-/// additional rows around a wide sentence instead of stealing its space.
+/// The resolved theme drives layout mode, density, label/brand visibility,
+/// comment layout, footer content and shape. Candidate text is still measured
+/// in full and allowed to grow to the monitor's usable width; shorter
+/// candidates wrap onto additional rows around a wide sentence instead of
+/// stealing its space.
 pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> CandidateLayout {
     let snap: &EngineSnapshot = &inner.snapshot;
     // One user-controlled physical-pixel scale for every application. The
@@ -634,16 +1313,16 @@ pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> Candi
     // but Windows' display-DPI multiplier is deliberately not applied here:
     // the same global setting must produce the same candidate geometry under
     // Chromium/Electron and native Win32 hosts.
+    let theme = &inner.theme;
     let s = inner.candidate_scale.clamp(0.8, 1.6);
+    let metrics = candidate_metrics(theme, s);
     unsafe {
-        let fonts = Fonts::new(dc, s, inner.candidate_font.as_deref());
-        let pad = (16.0 * s).round() as i32;
+        let fonts = Fonts::new_themed(dc, s, inner.candidate_font.as_deref(), theme);
         let max_w = available_width.max((240.0 * s) as i32);
-        let min_w = ((340.0 * s).round() as i32).min(max_w);
-        let max_inner = (max_w - pad * 2).max(1);
-        let cell_chrome = (26.0 * s) as i32;
-        let label_gap = (5.0 * s) as i32;
+        let min_w = metrics.min_width.min(max_w);
+        let max_inner = (max_w - metrics.pad_x * 2).max(1);
         let mut layout = CandidateLayout::default();
+
         let schema_name = if snap.status.schema_name.is_empty() {
             "Imee".to_string()
         } else {
@@ -662,113 +1341,224 @@ pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> Candi
                 }
             });
         let badge_text = format!("{} · {}", schema_name, mode);
-        let badge_w = measure(dc, fonts.badge, &badge_text) + (24.0 * s) as i32;
+        let page_no = snap.menu.as_ref().map(|m| m.page_no).unwrap_or(0);
+        let show_badge = badge_visible(theme.brand, page_no);
+        let badge_w = if show_badge {
+            measure(dc, fonts.badge, &badge_text) + metrics.badge_pad_x * 2
+        } else {
+            0
+        };
         let preedit = snap
             .composition
             .as_ref()
             .map(|c| c.preedit.clone())
             .unwrap_or_else(|| snap.input.clone());
         let preedit_w = measure(dc, fonts.preedit, &preedit) + (60.0 * s) as i32;
-        let header_need = pad * 2 + preedit_w + badge_w + (16.0 * s) as i32;
-        let header_h = (46.0 * s).round() as i32;
-        let mut col_widths: Vec<(usize, i32)> = Vec::new();
+        let header_need = metrics.pad_x * 2
+            + preedit_w
+            + if show_badge {
+                badge_w + metrics.badge_gap
+            } else {
+                0
+            };
+
+        let mut measured: Vec<MeasuredCandidate> = Vec::new();
         let mut any_comment = false;
         if let Some(menu) = &snap.menu {
             for (i, c) in menu.candidates.iter().enumerate() {
-                let label = display_label(&c.label, i);
+                let label_w = if theme.show_labels {
+                    measure(dc, fonts.label, &display_label(&c.label, i))
+                } else {
+                    0
+                };
+                // Non-Fill selections draw the highlighted word with a heavier
+                // face; measure that face for every cell so moving the selection
+                // cannot change the planned width or clip the bold glyphs.
+                let text_font = if selection_uses_strong(theme.selection) {
+                    styled_candidate_font(&fonts, &c.text, true)
+                } else {
+                    candidate_font(&fonts, &c.text)
+                };
+                let text_w = measure(dc, text_font, &c.text);
                 let comment = clean_comment(&c.comment);
-                if !comment.is_empty() && inner.show_comments {
+                let has_comment = inner.show_comments && !comment.is_empty();
+                if has_comment {
                     any_comment = true;
                 }
-                let text_font = candidate_font(&fonts, &c.text);
-                let label_w = measure(dc, fonts.label, &label);
-                // All text width left after the row padding, candidate label
-                // and the cell's own left/right padding.
-                let natural_text_w = measure(dc, text_font, &c.text);
-                let natural_comment_w = if inner.show_comments {
+                let comment_w = if has_comment {
                     measure(dc, fonts.comment, &comment)
                 } else {
                     0
                 };
-                let max_text_w =
-                    (max_inner - cell_chrome - label_w - label_gap).max((72.0 * s) as i32);
-                let text_w = natural_text_w.min(max_text_w);
-                let comment_w = natural_comment_w.min(max_text_w);
-                let content = label_w + label_gap + text_w.max(comment_w);
-                let w = (content + cell_chrome)
-                    .max((86.0 * s) as i32)
-                    .min(max_inner);
-                col_widths.push((i, w));
+                measured.push(MeasuredCandidate {
+                    label_w,
+                    text_w,
+                    comment_w,
+                    has_comment,
+                });
             }
         }
-        // With annotations give each candidate two non-overlapping bands:
-        // the main glyph sits on the upper baseline, the smaller reading/code
-        // annotation below it. 64px was chosen from the 22px/12.5px font cells
-        // (scaled by `s`) plus breathing room for CJK ascenders/descenders.
-        let row_h = if any_comment {
-            (64.0 * s).round() as i32
+        // Below-comment pages reserve the taller two-band row for every
+        // candidate so baselines never jump between annotated and plain items.
+        let below_comments =
+            inner.show_comments && theme.comment_layout == CommentLayout::Below && any_comment;
+        let row_h = if below_comments {
+            metrics.row_h_comment
         } else {
-            (48.0 * s).round() as i32
+            metrics.row_h
         };
-        let gap = (2.0 * s).round() as i32;
-        // Wrap whole candidates into rows that fit the available work width.
-        let mut rows_w: Vec<i32> = Vec::new();
-        let mut cur = 0i32;
-        let mut row_count = 0usize;
-        let mut assignments: Vec<(usize, i32, i32)> = vec![(0, 0, 0); col_widths.len()];
-        for (pos, (_, w)) in col_widths.iter().enumerate() {
-            if cur > 0 && cur + w > max_inner {
-                rows_w.push(cur);
-                cur = 0;
-                row_count += 1;
-            }
-            assignments[pos] = (row_count, cur, *w);
-            cur += w;
-        }
-        if cur > 0 {
-            rows_w.push(cur);
-        }
-        let widest_row = pad * 2 + rows_w.iter().copied().max().unwrap_or(0);
-        let width = min_w
+        let mut cells: Vec<CellPlan> = measured
+            .iter()
+            .map(|m| size_candidate_cell(theme, &metrics, m, max_inner))
+            .collect();
+        let plan = plan_candidate_rows(theme.layout, &mut cells, max_inner);
+        let widest_row = metrics.pad_x * 2 + plan.widest;
+
+        // Footer: pagination and/or hints. Width grows to fit the footer; when
+        // the page is too narrow for both, pagination keeps priority.
+        let menu = snap.menu.as_ref();
+        let pagination = theme.show_pagination && menu.is_some();
+        let (prev_ok, next_ok) =
+            footer_page_state(page_no, menu.map(|m| m.is_last_page).unwrap_or(true));
+        let prev_enabled = pagination && prev_ok;
+        let next_enabled = pagination && next_ok;
+        let page_text = format!("第 {} 页", page_no + 1);
+        let (prev_w, page_w, next_w) = if pagination {
+            (
+                measure(dc, fonts.label, "‹").max((8.0 * s) as i32),
+                // Small horizontal slack: the label face is Segoe UI and CJK
+                // glyphs come through GDI font linking, whose measured width
+                // can differ by a pixel from the drawn fallback.
+                measure(dc, fonts.label, &page_text) + (8.0 * s) as i32,
+                measure(dc, fonts.label, "›").max((8.0 * s) as i32),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let pag_w = if pagination {
+            prev_w + metrics.pagination_gap + page_w + metrics.pagination_gap + next_w
+        } else {
+            0
+        };
+        let hint_w = if theme.show_hints {
+            measure(dc, fonts.hint, HINT_TEXT)
+        } else {
+            0
+        };
+        let footer_inner = (max_w - metrics.pad_x * 2).max(1);
+        let fit = fit_footer(
+            pagination,
+            theme.show_hints,
+            pag_w,
+            hint_w,
+            footer_inner,
+            metrics.footer_hint_gap,
+            metrics.pagination_gap,
+        );
+        let show_hint_rect = fit.show_hints;
+        let has_footer = pagination || show_hint_rect;
+        let footer_need = metrics.pad_x * 2 + fit.content_w;
+
+        // A vertical list sizes its panel from the widest item (plus any
+        // header/footer need) rather than the horizontal minimum width.
+        let base_w = if theme.layout == CandidateLayoutMode::Vertical {
+            0
+        } else {
+            min_w
+        };
+        let width = base_w
             .max(widest_row)
             .max(header_need.min(max_w))
+            .max(footer_need.min(max_w))
+            .max(metrics.pad_x * 2)
             .min(max_w)
-            .max(min_w);
-        // Keep rows left aligned inside the padded content area; choose a small inset when narrower.
+            .max(base_w.min(max_w));
+        // Center the candidate block when the header/footer/min width makes the
+        // panel wider than the widest row.
         let inset = if widest_row < width {
             ((width - widest_row) / 2).max(0)
         } else {
             0
         };
-        let mut rows: Vec<Vec<RECT>> = vec![Vec::new(); rows_w.len()];
-        let mut y = header_h + (6.0 * s) as i32;
-        for (row, row_w) in rows_w.iter().enumerate() {
-            let mut x = inset + pad;
-            for (pos, _) in col_widths.iter() {
-                let (r, _offset, w) = assignments[*pos];
-                if r != row {
-                    continue;
-                }
-                rows[row].push(RECT {
+        let mut rows: Vec<Vec<RECT>> = Vec::with_capacity(plan.rows.len());
+        let mut y = metrics.header_h + metrics.top_gap;
+        for row in &plan.rows {
+            let mut rects = Vec::with_capacity(row.len());
+            for &(idx, offset) in row {
+                let x = inset + metrics.pad_x + offset;
+                rects.push(RECT {
                     left: x,
                     top: y,
-                    right: x + w,
+                    right: x + cells[idx].width,
                     bottom: y + row_h,
                 });
-                x += w;
             }
-            let _ = row_w;
-            y += row_h + gap;
+            rows.push(rects);
+            y += row_h + metrics.gap;
         }
-        let height = if rows.is_empty() {
-            header_h + (6.0 * s) as i32
+        let content_bottom = if rows.is_empty() {
+            metrics.header_h
         } else {
-            y - gap + (8.0 * s) as i32
+            y - metrics.gap
+        };
+        let mut footer = None;
+        let height = if has_footer {
+            let footer_top = content_bottom + metrics.footer_gap;
+            let text_top = footer_top + 1;
+            let text_bottom = footer_top + metrics.footer_h;
+            let mut f = FooterLayout {
+                top: footer_top,
+                height: metrics.footer_h,
+                prev_enabled,
+                next_enabled,
+                page_no,
+                ..Default::default()
+            };
+            if pagination {
+                let mut x = metrics.pad_x;
+                f.prev = Some(RECT {
+                    left: x,
+                    top: text_top,
+                    right: x + prev_w,
+                    bottom: text_bottom,
+                });
+                x += prev_w + metrics.pagination_gap;
+                f.page = Some(RECT {
+                    left: x,
+                    top: text_top,
+                    right: x + page_w,
+                    bottom: text_bottom,
+                });
+                x += page_w + metrics.pagination_gap;
+                f.next = Some(RECT {
+                    left: x,
+                    top: text_top,
+                    right: x + next_w,
+                    bottom: text_bottom,
+                });
+            }
+            if show_hint_rect {
+                let hw = hint_w.min(footer_inner).max(0);
+                let right = width - metrics.pad_x;
+                f.hints = Some(RECT {
+                    left: right - hw,
+                    top: text_top,
+                    right,
+                    bottom: text_bottom,
+                });
+            }
+            footer = Some(f);
+            footer_top + metrics.footer_h
+        } else if rows.is_empty() {
+            metrics.header_h + metrics.top_gap
+        } else {
+            content_bottom + metrics.bottom_pad
         };
         layout.width = width;
         layout.height = height;
-        layout.header_h = header_h;
+        layout.header_h = metrics.header_h;
         layout.rows = rows;
+        layout.footer = footer;
         fonts.delete();
         layout
     }
@@ -776,28 +1566,23 @@ pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> Candi
 
 unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32) {
     unsafe {
-        let (snap, pal, s, show_comments, fonts, layout) = {
+        let (snap, theme, pal, s, show_comments, layout, fonts) = {
             let inner = full.borrow();
             let s = inner.candidate_scale.clamp(0.8, 1.6);
-            let fonts = Fonts::new(dc, s, inner.candidate_font.as_deref());
+            let theme = inner.theme.clone();
+            let fonts = Fonts::new_themed(dc, s, inner.candidate_font.as_deref(), &theme);
             (
                 inner.snapshot.clone(),
+                theme,
                 inner.palette,
                 s,
                 inner.show_comments,
-                fonts,
                 inner.candidate_layout.clone(),
+                fonts,
             )
         };
-        let pad = (16.0 * s).round() as i32;
-        let accent_bar_x = pad + (2.0 * s) as i32;
-        let bar = RECT {
-            left: accent_bar_x,
-            top: (13.0 * s) as i32,
-            right: accent_bar_x + (3.0 * s).max(2.0) as i32,
-            bottom: (33.0 * s) as i32,
-        };
-        fill_round(dc, bar, 2, pal.accent);
+        let metrics = candidate_metrics(&theme, s);
+        let divider = theme.spec.shape.divider;
         let schema_name = if snap.status.schema_name.is_empty() {
             "Imee".to_string()
         } else {
@@ -815,33 +1600,58 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                     "中文".into()
                 }
             });
+        let page_no = snap.menu.as_ref().map(|m| m.page_no).unwrap_or(0);
+        let show_badge = badge_visible(theme.brand, page_no);
         let badge_text = format!("{} · {}", schema_name, mode);
-        let badge_w = measure(dc, fonts.badge, &badge_text) + (24.0 * s) as i32;
-        let badge_rect = RECT {
-            left: w - pad - badge_w,
-            top: (11.0 * s) as i32,
-            right: w - pad,
-            bottom: (35.0 * s) as i32,
+        let badge_w = if show_badge {
+            measure(dc, fonts.badge, &badge_text) + metrics.badge_pad_x * 2
+        } else {
+            0
         };
-        fill_round(dc, badge_rect, (7.0 * s) as i32, pal.surface);
-        let badge_text_rect = badge_rect;
-        draw_text(
-            dc,
-            fonts.badge,
-            pal.accent,
-            badge_text_rect,
-            &badge_text,
-            F_SINGLE | F_VCENTER | F_CENTER | F_NOPREFIX,
-        );
+        let bar_top = ((layout.header_h - metrics.accent_bar_h) / 2).max(0);
+        let bar = RECT {
+            left: metrics.accent_bar_x,
+            top: bar_top,
+            right: metrics.accent_bar_x + metrics.accent_bar_w,
+            bottom: bar_top + metrics.accent_bar_h,
+        };
+        let bar_radius = if metrics.cell_radius > 0 {
+            (metrics.accent_bar_w / 2).max(1)
+        } else {
+            0
+        };
+        fill_round(dc, bar, bar_radius, pal.accent);
+        let badge_top = ((layout.header_h - metrics.badge_h) / 2).max(0);
+        let badge_rect = RECT {
+            left: w - metrics.pad_x - badge_w,
+            top: badge_top,
+            right: w - metrics.pad_x,
+            bottom: badge_top + metrics.badge_h,
+        };
+        if show_badge {
+            fill_round(dc, badge_rect, metrics.badge_radius, pal.surface);
+            draw_text(
+                dc,
+                fonts.badge,
+                pal.accent,
+                badge_rect,
+                &badge_text,
+                F_SINGLE | F_VCENTER | F_CENTER | F_NOPREFIX,
+            );
+        }
         let preedit = snap
             .composition
             .as_ref()
             .map(|c| c.preedit.clone())
             .unwrap_or_else(|| snap.input.clone());
         let preedit_rect = RECT {
-            left: accent_bar_x + (10.0 * s) as i32,
+            left: metrics.preedit_left,
             top: 0,
-            right: badge_rect.left - (10.0 * s) as i32,
+            right: if show_badge {
+                badge_rect.left - metrics.preedit_right_gap
+            } else {
+                w - metrics.pad_x
+            },
             bottom: layout.header_h,
         };
         draw_text(
@@ -852,23 +1662,30 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
             &preedit,
             F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
         );
-        // Divider between header and candidates.
-        if !layout.rows.is_empty() {
-            let line = RECT {
-                left: pad,
-                top: layout.header_h - 1,
-                right: w - pad,
-                bottom: layout.header_h,
-            };
-            fill_solid(dc, line, pal.border);
+        if divider && !layout.rows.is_empty() {
+            fill_solid(
+                dc,
+                RECT {
+                    left: metrics.pad_x,
+                    top: layout.header_h - 1,
+                    right: w - metrics.pad_x,
+                    bottom: layout.header_h,
+                },
+                pal.border,
+            );
         }
         if let Some(menu) = &snap.menu {
-            // Same condition as layout_candidate's `any_comment`.
-            let comments_present = show_comments
+            let any_comment = show_comments
                 && menu
                     .candidates
                     .iter()
                     .any(|c| !clean_comment(&c.comment).is_empty());
+            let below_comments = any_comment && theme.comment_layout == CommentLayout::Below;
+            let inline_comments = any_comment && theme.comment_layout == CommentLayout::Inline;
+            let outline_w = ((1.5 * s).round() as i32).max(1);
+            let left_bar_w = (3.0 * s).round().max(2.0) as i32;
+            let underline_h = (2.0 * s).round().max(1.0) as i32;
+            let strong_selected = selection_uses_strong(theme.selection);
             let mut idx = 0usize;
             for row in &layout.rows {
                 for rect in row {
@@ -877,75 +1694,257 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                         continue;
                     };
                     let hi = idx == menu.highlighted;
-                    if hi {
-                        fill_round(dc, *rect, (10.0 * s) as i32, pal.highlight);
-                    }
-                    let label = display_label(&c.label, idx);
-                    let lr = RECT {
-                        left: rect.left + (12.0 * s) as i32,
-                        top: rect.top + (8.0 * s) as i32,
-                        right: rect.right,
-                        bottom: rect.bottom,
+                    let label = if theme.show_labels {
+                        display_label(&c.label, idx)
+                    } else {
+                        String::new()
                     };
-                    draw_text(
-                        dc,
-                        fonts.label,
-                        if hi { pal.accent } else { pal.secondary },
-                        lr,
-                        &label,
-                        F_SINGLE | F_LEFT | F_NOPREFIX,
-                    );
-                    let label_w = measure(dc, fonts.label, &label);
-                    let tx = rect.left + (12.0 * s) as i32 + label_w + (5.0 * s) as i32;
+                    let label_w = if theme.show_labels {
+                        measure(dc, fonts.label, &label)
+                    } else {
+                        0
+                    };
+                    let text_x = rect.left
+                        + metrics.cell_pad_left
+                        + label_w
+                        + if theme.show_labels {
+                            metrics.label_gap
+                        } else {
+                            0
+                        };
+                    let text_right = rect.right - metrics.cell_pad_right;
+                    let text_strong = hi && strong_selected;
+                    let text_font = styled_candidate_font(&fonts, &c.text, text_strong);
+                    let text_color = if hi && selection_uses_accent_text(theme.selection) {
+                        pal.accent
+                    } else {
+                        pal.text
+                    };
+                    let comment = clean_comment(&c.comment);
+                    let has_comment = show_comments && !comment.is_empty();
+
+                    // Selection chrome before the glyphs. Fill uses the plate;
+                    // Outline/LeftBar add a border/bar; Underline adds a line
+                    // after text; Minimal uses weight/accent only.
+                    if hi {
+                        match theme.selection {
+                            SelectionStyle::Fill => {
+                                fill_round(dc, *rect, metrics.cell_radius, pal.highlight)
+                            }
+                            SelectionStyle::Outline => {
+                                fill_round(
+                                    dc,
+                                    *rect,
+                                    metrics.cell_radius,
+                                    themed_subtle(&theme, 0.68),
+                                );
+                                let inset = (outline_w / 2).max(1);
+                                let border_rect = RECT {
+                                    left: rect.left + inset,
+                                    top: rect.top + inset,
+                                    right: rect.right - inset,
+                                    bottom: rect.bottom - inset,
+                                };
+                                stroke_round(
+                                    dc,
+                                    border_rect,
+                                    (metrics.cell_radius - inset).max(0),
+                                    outline_w,
+                                    pal.accent,
+                                );
+                            }
+                            SelectionStyle::LeftBar => {
+                                fill_round(
+                                    dc,
+                                    *rect,
+                                    metrics.cell_radius,
+                                    themed_subtle(&theme, 0.58),
+                                );
+                                let bar_left =
+                                    rect.left + (metrics.cell_pad_left - left_bar_w - 2).max(2);
+                                let bar_inset_y = (7.0 * s).round() as i32;
+                                let bar_rect = RECT {
+                                    left: bar_left,
+                                    top: rect.top + bar_inset_y,
+                                    right: bar_left + left_bar_w,
+                                    bottom: rect.bottom - bar_inset_y,
+                                };
+                                fill_round(dc, bar_rect, (left_bar_w / 2).max(1), pal.accent);
+                            }
+                            SelectionStyle::Underline => {
+                                fill_round(
+                                    dc,
+                                    *rect,
+                                    metrics.cell_radius,
+                                    themed_subtle(&theme, 0.86),
+                                );
+                            }
+                            SelectionStyle::Minimal => {}
+                        }
+                    }
+                    if theme.show_labels {
+                        let lr = RECT {
+                            left: rect.left + metrics.cell_pad_left,
+                            top: rect.top + metrics.label_top,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        };
+                        draw_text(
+                            dc,
+                            fonts.label,
+                            if hi { pal.accent } else { pal.secondary },
+                            lr,
+                            &label,
+                            F_SINGLE | F_LEFT | F_NOPREFIX,
+                        );
+                    }
                     let tr = RECT {
-                        left: tx,
+                        left: text_x,
                         top: rect.top
-                            + if comments_present {
-                                (4.0 * s) as i32
+                            + if below_comments {
+                                metrics.text_top_comment
                             } else {
-                                (5.0 * s) as i32
+                                metrics.text_top_plain
                             },
-                        right: rect.right - (10.0 * s) as i32,
-                        // Comments use their own line beneath this band.
-                        bottom: if comments_present {
-                            rect.top + (39.0 * s) as i32
+                        right: text_right,
+                        bottom: if below_comments {
+                            rect.top + metrics.text_bottom_comment
                         } else {
                             rect.bottom
                         },
                     };
-                    let text_font = candidate_font(&fonts, &c.text);
                     draw_text(
                         dc,
                         text_font,
-                        pal.text,
+                        text_color,
                         tr,
                         &c.text,
                         F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
                     );
-                    if show_comments {
-                        let comment = clean_comment(&c.comment);
-                        if !comment.is_empty() {
-                            // Keep the annotation fully below the main glyph.
-                            // It is vertically centred in its own lower band
-                            // rather than top-aligned over the candidate text.
+                    if inline_comments {
+                        if has_comment {
+                            let measured_text = measure(dc, text_font, &c.text);
+                            let comment_left =
+                                (text_x + measured_text + metrics.comment_gap).min(text_right);
                             let cr = RECT {
-                                left: tx,
-                                top: rect.top + (41.0 * s) as i32,
-                                right: rect.right - (10.0 * s) as i32,
-                                bottom: rect.top + (61.0 * s) as i32,
+                                left: comment_left,
+                                top: tr.top,
+                                right: text_right,
+                                bottom: tr.bottom,
                             };
-                            draw_text(
-                                dc,
-                                fonts.comment,
-                                if hi { pal.accent } else { pal.secondary },
-                                cr,
-                                &comment,
-                                F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
-                            );
+                            if cr.right - cr.left >= (8.0 * s).round() as i32 {
+                                draw_text(
+                                    dc,
+                                    fonts.comment,
+                                    if hi { pal.accent } else { pal.secondary },
+                                    cr,
+                                    &comment,
+                                    F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
+                                );
+                            }
                         }
+                    } else if below_comments && has_comment {
+                        let cr = RECT {
+                            left: text_x,
+                            top: rect.top + metrics.comment_top,
+                            right: text_right,
+                            bottom: rect.top + metrics.comment_bottom,
+                        };
+                        draw_text(
+                            dc,
+                            fonts.comment,
+                            if hi { pal.accent } else { pal.secondary },
+                            cr,
+                            &comment,
+                            F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
+                        );
+                    }
+                    if hi && theme.selection == SelectionStyle::Underline {
+                        let measured_text = measure(dc, text_font, &c.text);
+                        let ux2 = (text_x + measured_text)
+                            .max(text_x + (4.0 * s).round() as i32)
+                            .min(text_right);
+                        let uy = if below_comments {
+                            rect.top + metrics.text_bottom_comment - (2.0 * s).round() as i32
+                        } else {
+                            rect.bottom - metrics.underline_inset
+                        };
+                        let uy = uy.max(rect.top).min(rect.bottom - underline_h);
+                        fill_solid(
+                            dc,
+                            RECT {
+                                left: text_x,
+                                top: uy,
+                                right: ux2,
+                                bottom: uy + underline_h,
+                            },
+                            pal.accent,
+                        );
                     }
                     idx += 1;
                 }
+            }
+        }
+        if let Some(footer) = &layout.footer {
+            if divider {
+                fill_solid(
+                    dc,
+                    RECT {
+                        left: metrics.pad_x,
+                        top: footer.top,
+                        right: w - metrics.pad_x,
+                        bottom: footer.top + 1,
+                    },
+                    pal.border,
+                );
+            }
+            if let Some(r) = footer.prev {
+                draw_text(
+                    dc,
+                    fonts.label,
+                    if footer.prev_enabled {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    },
+                    r,
+                    "‹",
+                    F_SINGLE | F_VCENTER | F_CENTER | F_NOPREFIX,
+                );
+            }
+            if let Some(r) = footer.page {
+                draw_text(
+                    dc,
+                    fonts.label,
+                    pal.secondary,
+                    r,
+                    &format!("第 {} 页", footer.page_no + 1),
+                    F_SINGLE | F_VCENTER | F_CENTER | F_NOPREFIX,
+                );
+            }
+            if let Some(r) = footer.next {
+                draw_text(
+                    dc,
+                    fonts.label,
+                    if footer.next_enabled {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    },
+                    r,
+                    "›",
+                    F_SINGLE | F_VCENTER | F_CENTER | F_NOPREFIX,
+                );
+            }
+            if let Some(r) = footer.hints {
+                draw_text(
+                    dc,
+                    fonts.hint,
+                    pal.secondary,
+                    r,
+                    HINT_TEXT,
+                    F_SINGLE | F_VCENTER | F_RIGHT | F_NOPREFIX | F_END_ELLIPSIS,
+                );
             }
         }
         let _ = h;
@@ -1395,12 +2394,9 @@ fn clamp_to_work(anchor: (i32, i32), preferred_gap: i32, w: i32, h: i32) -> (i32
     (x, y)
 }
 
-fn update_window_geometry(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+fn update_window_geometry(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius: i32) {
     unsafe {
-        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 22, 22);
-        if !rgn.0.is_null() {
-            let _ = SetWindowRgn(hwnd, rgn, true);
-        }
+        apply_window_region(hwnd, w, h, radius);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -1415,8 +2411,85 @@ fn update_window_geometry(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// Remove `WS_EX_LAYERED` and flush the frame style. Used both when leaving a
+/// glass theme and as an opaque fallback if the layered attribute is rejected.
+unsafe fn drop_layered_style(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+        if ex & WS_EX_LAYERED.0 as usize == 0 {
+            return;
+        }
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (ex & !(WS_EX_LAYERED.0 as usize)) as isize,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOOWNERZORDER
+                | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Glass themes get a whole-window backdrop alpha through `WS_EX_LAYERED` when
+/// the core resolver allows transparency (not RDP / reduced-transparency / high
+/// contrast). Every other theme, and the status menu, stays fully opaque. When
+/// switching away from glass, alpha is reset to 255 before the layered style is
+/// removed so a failed style update can never leave a translucent window.
+unsafe fn apply_candidate_alpha(hwnd: HWND, theme: &ResolvedTheme) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+        let layered = ex & WS_EX_LAYERED.0 as usize != 0;
+        match glass_alpha(theme) {
+            Some(alpha) => {
+                if !layered {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0 as usize) as isize);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_NOOWNERZORDER
+                            | SWP_FRAMECHANGED,
+                    );
+                }
+                if SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_err() {
+                    // A layered window without attributes may not paint at all;
+                    // fall back to the opaque appearance instead of risking an
+                    // invisible candidate popup.
+                    drop_layered_style(hwnd);
+                }
+            }
+            None => {
+                if layered {
+                    // Fully opaque first, then drop the layered style.
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    drop_layered_style(hwnd);
+                }
+            }
+        }
+    }
+}
+
 /// Update layout, place under the caret (flipping above when near the screen edge) and show.
 pub fn show_candidate_window(inner: &mut UiState) -> bool {
+    let radius = candidate_metrics(&inner.theme, inner.candidate_scale).panel_radius;
     let hwnd = match inner.candidate_hwnd {
         Some(h) if !h.0.is_null() => h,
         _ => {
@@ -1427,6 +2500,7 @@ pub fn show_candidate_window(inner: &mut UiState) -> bool {
                 120,
                 Some(candidate_proc),
                 &inner.weak_self,
+                radius,
             ) else {
                 return false;
             };
@@ -1447,7 +2521,11 @@ pub fn show_candidate_window(inner: &mut UiState) -> bool {
     }
     inner.candidate_layout = layout.clone();
     let (x, y) = clamp_to_work(anchor, 6, layout.width, layout.height);
-    update_window_geometry(hwnd, x, y, layout.width, layout.height);
+    unsafe {
+        apply_candidate_alpha(hwnd, &inner.theme);
+        apply_window_frame_style(hwnd, radius, Some(inner.theme.spec.shape.shadow_strength));
+    }
+    update_window_geometry(hwnd, x, y, layout.width, layout.height, radius);
     true
 }
 
@@ -1462,6 +2540,7 @@ pub fn show_menu_window(inner: &mut UiState) -> bool {
                 400,
                 Some(menu_proc),
                 &inner.weak_self,
+                MENU_RADIUS,
             ) else {
                 return false;
             };
@@ -1485,7 +2564,7 @@ pub fn show_menu_window(inner: &mut UiState) -> bool {
     inner.menu_layout = layout.clone();
     let anchor = inner.caret_rect_or_cursor();
     let (x, y) = clamp_to_work(anchor, 8, layout.width, layout.height);
-    update_window_geometry(hwnd, x, y, layout.width, layout.height);
+    update_window_geometry(hwnd, x, y, layout.width, layout.height, MENU_RADIUS);
     true
 }
 
@@ -1496,5 +2575,451 @@ pub fn hide_window(hwnd: Option<HWND>) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use imee_core::appearance::{SystemAppearance, ThemeSettings, resolve_theme};
+
+    fn resolved(id: &str) -> ResolvedTheme {
+        let mut settings = ThemeSettings::default();
+        settings.id = id.into();
+        settings.auto_scheme = false;
+        resolve_theme(&settings, SystemAppearance::default())
+    }
+
+    fn with_settings(mut settings: ThemeSettings) -> ResolvedTheme {
+        settings.auto_scheme = false;
+        resolve_theme(&settings, SystemAppearance::default())
+    }
+
+    fn row_counts(plan: &RowPlan) -> Vec<usize> {
+        plan.rows.iter().map(Vec::len).collect()
+    }
+
+    fn row_indices(plan: &RowPlan, row: usize) -> Vec<usize> {
+        plan.rows[row].iter().map(|(index, _)| *index).collect()
+    }
+
+    fn cell(width: i32) -> CellPlan {
+        CellPlan {
+            width,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn comfortable_default_geometry_keeps_pre_theme_baseline() {
+        let m = candidate_metrics(&resolved("ink"), 1.0);
+        // Existing comfortable geometry: 46px header, 48/64px rows, 16px pad.
+        assert_eq!(m.header_h, 46);
+        assert_eq!(m.row_h, 48);
+        assert_eq!(m.row_h_comment, 64);
+        assert_eq!(m.pad_x, 16);
+        assert_eq!(m.cell_chrome, 26);
+        assert_eq!(m.label_gap, 5);
+        assert_eq!(m.gap, 2);
+        assert_eq!(m.top_gap, 6);
+        assert_eq!(m.bottom_pad, 8);
+        // Two comment bands keep the old 4/39 and 41/61 offsets.
+        assert_eq!(m.text_top_comment, 4);
+        assert_eq!(m.text_bottom_comment, 39);
+        assert_eq!(m.comment_top, 41);
+        assert_eq!(m.comment_bottom, 61);
+        assert_eq!(m.footer_h, 32);
+        assert_eq!(m.panel_radius, 11);
+        assert_eq!(m.cell_radius, 10);
+        assert_eq!(m.border_w, 1);
+        assert_eq!(m.accent_bar_h, 20);
+    }
+
+    #[test]
+    fn compact_density_reduces_header_rows_gap_and_padding() {
+        let comfortable = candidate_metrics(&resolved("ink"), 1.0);
+        let mut settings = ThemeSettings::default();
+        settings.id = "ink".into();
+        settings.density = "compact".into();
+        let compact = candidate_metrics(&with_settings(settings), 1.0);
+        assert!(compact.header_h < comfortable.header_h);
+        assert!(compact.row_h < comfortable.row_h);
+        assert!(compact.row_h_comment < comfortable.row_h_comment);
+        assert!(compact.top_gap < comfortable.top_gap);
+        assert!(compact.gap < comfortable.gap);
+        assert!(compact.pad_x < comfortable.pad_x);
+        assert!(compact.cell_chrome < comfortable.cell_chrome);
+        assert!(compact.footer_h < comfortable.footer_h);
+        // Typography is density-independent.
+        assert_eq!(compact.accent_bar_h, comfortable.accent_bar_h);
+        assert_eq!(compact.header_h, 36);
+        assert_eq!(compact.row_h, 38);
+        assert_eq!(compact.row_h_comment, 50);
+    }
+
+    #[test]
+    fn geometry_and_fonts_respect_global_candidate_scale() {
+        let theme = resolved("ink");
+        let base = candidate_metrics(&theme, 1.0);
+        let scaled = candidate_metrics(&theme, 1.25);
+        for (small, large) in [
+            (base.header_h, scaled.header_h),
+            (base.row_h, scaled.row_h),
+            (base.row_h_comment, scaled.row_h_comment),
+            (base.pad_x, scaled.pad_x),
+            (base.cell_chrome, scaled.cell_chrome),
+            (base.footer_h, scaled.footer_h),
+            (base.panel_radius, scaled.panel_radius),
+            (base.cell_pad_left, scaled.cell_pad_left),
+        ] {
+            assert!(large > small, "{small} -> {large}");
+        }
+        assert_eq!(base.cell_pad_left, 12);
+        assert_eq!(scaled.cell_pad_left, 15);
+        assert_eq!(base.row_h, 48);
+        assert_eq!(scaled.row_h, 60);
+        assert_eq!(candidate_metrics(&theme, 1.6).border_w, 2);
+        // Out-of-range scales clamp instead of producing invisible geometry.
+        assert_eq!(
+            candidate_metrics(&theme, 99.0),
+            candidate_metrics(&theme, 1.6)
+        );
+        assert_eq!(
+            candidate_metrics(&theme, f32::NAN),
+            candidate_metrics(&theme, 1.0)
+        );
+        // Font pixel heights use the same global scale and an 8px floor.
+        assert_eq!(font_px(22.0, 1.0), -22);
+        assert_eq!(font_px(22.0, 1.25), -28);
+        assert_eq!(font_px(4.0, 1.0), -8);
+    }
+
+    #[test]
+    fn shape_tokens_drive_radius_and_border_style() {
+        let pixel = candidate_metrics(&resolved("pixel"), 1.0);
+        assert_eq!(pixel.panel_radius, 0);
+        assert_eq!(pixel.cell_radius, 0);
+        assert_eq!(pixel.border_w, 2);
+        assert_eq!(pixel.badge_radius, 0);
+        assert_eq!(pixel.shadow_strength, 0.0);
+
+        let glass = candidate_metrics(&resolved("frosted"), 1.0);
+        assert_eq!(glass.panel_radius, 14);
+        assert_eq!(glass.cell_radius, 10);
+        assert!(glass.shadow_strength > 0.0);
+
+        let classic = candidate_metrics(&resolved("ink"), 1.0);
+        assert_eq!(classic.panel_radius, 11);
+        assert_eq!(classic.cell_radius, 10);
+        assert_eq!(classic.border_w, 1);
+    }
+
+    #[test]
+    fn every_builtin_theme_has_sane_metrics_at_scale_extremes() {
+        for spec in imee_core::appearance::builtin_themes() {
+            let mut settings = ThemeSettings::default();
+            settings.id = spec.id.clone();
+            let theme = with_settings(settings);
+            for scale in [0.8, 1.0, 1.6] {
+                let m = candidate_metrics(&theme, scale);
+                assert!(m.header_h > 0 && m.row_h > 0, "{} @{scale}", spec.id);
+                assert!(m.row_h_comment >= m.row_h, "{} @{scale}", spec.id);
+                assert!(m.footer_h > 0 && m.badge_h > 0, "{} @{scale}", spec.id);
+                assert!(m.accent_bar_h > 0, "{} @{scale}", spec.id);
+                assert!(
+                    m.panel_radius >= 0 && m.cell_radius >= 0,
+                    "{} @{scale}",
+                    spec.id
+                );
+                assert!(m.border_w >= 1, "{} @{scale}", spec.id);
+                assert!(
+                    m.text_bottom_comment > m.text_top_comment,
+                    "{} @{scale}",
+                    spec.id
+                );
+                assert!(
+                    m.comment_top >= m.text_bottom_comment,
+                    "{} @{scale}",
+                    spec.id
+                );
+                assert!(m.comment_bottom <= m.row_h_comment, "{} @{scale}", spec.id);
+                assert!(m.underline_inset + 1 <= m.row_h, "{} @{scale}", spec.id);
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_uses_a_heavier_panel_border() {
+        let mut settings = ThemeSettings::default();
+        settings.id = "ink".into();
+        settings.force_high_contrast = true;
+        let hc = with_settings(settings);
+        assert!(hc.high_contrast);
+        assert_eq!(hc.selected_id, "daylight_hc");
+        assert!(candidate_metrics(&hc, 1.0).border_w >= 2);
+    }
+
+    #[test]
+    fn glass_alpha_is_only_returned_when_core_allows_transparency() {
+        let mut settings = ThemeSettings::default();
+        settings.id = "frosted".into();
+        settings.auto_scheme = false;
+        let normal = resolve_theme(&settings, SystemAppearance::default());
+        assert!(normal.glass_active());
+        assert_eq!(glass_alpha(&normal), Some(219)); // 0.86 * 255 = 219.3
+
+        let mut reduced = SystemAppearance::default();
+        reduced.reduce_transparency = true;
+        let opaque = resolve_theme(&settings, reduced);
+        assert!(!opaque.glass_active());
+        assert_eq!(glass_alpha(&opaque), None);
+
+        let mut high_contrast = SystemAppearance::default();
+        high_contrast.high_contrast = true;
+        assert_eq!(glass_alpha(&resolve_theme(&settings, high_contrast)), None);
+        assert_eq!(glass_alpha(&resolved("ink")), None);
+        assert_eq!(glass_alpha(&resolved("pixel")), None);
+    }
+
+    #[test]
+    fn brand_mode_controls_badge_visibility_per_page() {
+        assert!(badge_visible(BrandMode::Always, 4));
+        assert!(badge_visible(BrandMode::FirstPage, 0));
+        assert!(!badge_visible(BrandMode::FirstPage, 1));
+        assert!(!badge_visible(BrandMode::Hidden, 0));
+    }
+
+    #[test]
+    fn cell_sizing_handles_labels_inline_and_below_comments() {
+        let theme = resolved("ink");
+        let m = candidate_metrics(&theme, 1.0);
+        let measured = MeasuredCandidate {
+            label_w: 18,
+            text_w: 120,
+            comment_w: 60,
+            has_comment: true,
+        };
+        let below = size_candidate_cell(&theme, &m, &measured, 500);
+        assert_eq!(below.label_w, 18);
+        assert_eq!(below.label_gap, 5);
+        assert_eq!(below.text_w, 120);
+        assert_eq!(below.comment_w, 60);
+        assert_eq!(below.width, 18 + 5 + 120 + 26);
+
+        let mut inline_theme = theme.clone();
+        inline_theme.comment_layout = CommentLayout::Inline;
+        let inline = size_candidate_cell(&inline_theme, &m, &measured, 500);
+        assert!(inline.inline_comment);
+        assert_eq!(inline.width, 18 + 5 + 120 + 6 + 60 + 26);
+
+        let mut no_labels = theme.clone();
+        no_labels.show_labels = false;
+        let hidden_labels = size_candidate_cell(&no_labels, &m, &measured, 500);
+        assert_eq!(hidden_labels.label_w, 0);
+        assert_eq!(hidden_labels.label_gap, 0);
+        assert_eq!(hidden_labels.width, 120 + 26);
+
+        let without_comment = MeasuredCandidate {
+            comment_w: 0,
+            has_comment: false,
+            ..measured
+        };
+        let plain = size_candidate_cell(&theme, &m, &without_comment, 500);
+        assert_eq!(plain.comment_w, 0);
+        assert_eq!(plain.width, 18 + 5 + 120 + 26);
+
+        // Long inline candidates stay bounded and still reserve some comment.
+        let long = MeasuredCandidate {
+            label_w: 0,
+            text_w: 400,
+            comment_w: 200,
+            has_comment: true,
+        };
+        let mut inline_no_labels = inline_theme.clone();
+        inline_no_labels.show_labels = false;
+        let bounded = size_candidate_cell(&inline_no_labels, &m, &long, 500);
+        assert!(bounded.width <= 500);
+        assert!(bounded.text_w > 0);
+        assert!(bounded.comment_w > 0);
+        assert_eq!(bounded.text_w + m.comment_gap + bounded.comment_w, 500 - 26);
+    }
+
+    #[test]
+    fn horizontal_layout_wraps_whole_candidates() {
+        let mut cells = vec![cell(200), cell(200), cell(100), cell(100)];
+        let plan = plan_candidate_rows(CandidateLayoutMode::Horizontal, &mut cells, 350);
+        assert_eq!(row_counts(&plan), vec![1, 2, 1]);
+        assert_eq!(row_indices(&plan, 1), vec![1, 2]);
+        assert_eq!(row_indices(&plan, 2), vec![3]);
+        let flat: Vec<usize> = plan.rows.iter().flatten().map(|(i, _)| *i).collect();
+        assert_eq!(flat, vec![0, 1, 2, 3]);
+        assert!(plan.row_widths.iter().all(|&w| w <= 350));
+    }
+
+    #[test]
+    fn two_row_layout_balances_and_falls_back_to_flow() {
+        let mut cells = vec![cell(100), cell(110), cell(90), cell(120), cell(80)];
+        let plan = plan_candidate_rows(CandidateLayoutMode::TwoRow, &mut cells, 400);
+        assert_eq!(row_counts(&plan), vec![3, 2]);
+        assert_eq!(row_indices(&plan, 0), vec![0, 1, 2]);
+        assert_eq!(row_indices(&plan, 1), vec![3, 4]);
+        assert_eq!(plan.rows[0][2].1, 210);
+        assert_eq!(plan.rows[1][1].1, 120);
+        assert_eq!(plan.row_widths, vec![300, 200]);
+        assert_eq!(plan.widest, 300);
+        let flat: Vec<usize> = plan.rows.iter().flatten().map(|(i, _)| *i).collect();
+        assert_eq!(flat, vec![0, 1, 2, 3, 4]);
+
+        let mut wide = vec![cell(300), cell(300), cell(300)];
+        let flow = plan_candidate_rows(CandidateLayoutMode::TwoRow, &mut wide, 400);
+        assert_eq!(row_counts(&flow), vec![1, 1, 1]);
+        assert!(flow.row_widths.iter().all(|&w| w <= 400));
+
+        let mut even = vec![cell(210), cell(180), cell(240)];
+        let two = plan_candidate_rows(CandidateLayoutMode::TwoRow, &mut even, 400);
+        // ceil(3/2) = 2 in the first row: 210 + 180 fits, 240 in the second.
+        assert_eq!(row_counts(&two), vec![2, 1]);
+    }
+
+    #[test]
+    fn vertical_layout_uses_one_row_per_candidate_and_widest_cell() {
+        let mut cells = vec![cell(80), cell(150), cell(100)];
+        let plan = plan_candidate_rows(CandidateLayoutMode::Vertical, &mut cells, 400);
+        assert_eq!(row_counts(&plan), vec![1, 1, 1]);
+        assert_eq!(row_indices(&plan, 2), vec![2]);
+        assert!(cells.iter().all(|c| c.width == 150));
+        assert_eq!(plan.widest, 150);
+        assert_eq!(plan.rows[1][0].1, 0);
+        let flat: Vec<usize> = plan.rows.iter().flatten().map(|(i, _)| *i).collect();
+        assert_eq!(flat, vec![0, 1, 2]);
+
+        let mut narrow = vec![cell(80), cell(300), cell(100)];
+        let capped = plan_candidate_rows(CandidateLayoutMode::Vertical, &mut narrow, 200);
+        assert!(narrow.iter().all(|c| c.width == 200));
+        assert_eq!(capped.widest, 200);
+    }
+
+    #[test]
+    fn hit_test_maps_row_major_cells_and_ignores_footer() {
+        let layout = CandidateLayout {
+            width: 300,
+            height: 200,
+            header_h: 40,
+            rows: vec![
+                vec![
+                    RECT {
+                        left: 10,
+                        top: 50,
+                        right: 110,
+                        bottom: 90,
+                    },
+                    RECT {
+                        left: 110,
+                        top: 50,
+                        right: 210,
+                        bottom: 90,
+                    },
+                ],
+                vec![
+                    RECT {
+                        left: 10,
+                        top: 92,
+                        right: 110,
+                        bottom: 132,
+                    },
+                    RECT {
+                        left: 110,
+                        top: 92,
+                        right: 210,
+                        bottom: 132,
+                    },
+                ],
+            ],
+            footer: Some(FooterLayout {
+                top: 160,
+                height: 30,
+                ..Default::default()
+            }),
+        };
+        assert_eq!(layout.hit(15, 55), Some(0));
+        assert_eq!(layout.hit(150, 55), Some(1));
+        assert_eq!(layout.hit(15, 100), Some(2));
+        assert_eq!(layout.hit(150, 100), Some(3));
+        // Footer space is not a candidate row and must not resolve to a click.
+        assert_eq!(layout.hit(150, 169), None);
+        assert_eq!(layout.hit(5, 5), None);
+    }
+
+    #[test]
+    fn footer_pagination_flags_are_derived_from_page_state() {
+        assert_eq!(footer_page_state(0, false), (false, true));
+        assert_eq!(footer_page_state(0, true), (false, false));
+        assert_eq!(footer_page_state(2, false), (true, true));
+        assert_eq!(footer_page_state(2, true), (true, false));
+    }
+
+    #[test]
+    fn footer_fit_keeps_pagination_when_hints_do_not_fit() {
+        let wide = fit_footer(true, true, 80, 160, 300, 16, 8);
+        assert!(wide.show_hints);
+        assert_eq!(wide.content_w, 80 + 16 + 160);
+        let tight = fit_footer(true, true, 80, 205, 300, 16, 8);
+        assert!(tight.show_hints);
+        assert_eq!(tight.content_w, 80 + 8 + 205);
+        let too_wide = fit_footer(true, true, 80, 300, 300, 16, 8);
+        assert!(!too_wide.show_hints);
+        assert_eq!(too_wide.content_w, 80);
+        let only_hints = fit_footer(false, true, 0, 500, 300, 16, 8);
+        assert!(only_hints.show_hints);
+        assert_eq!(only_hints.content_w, 300);
+        let none = fit_footer(false, false, 0, 0, 300, 16, 8);
+        assert!(!none.show_hints);
+        assert_eq!(none.content_w, 0);
+    }
+
+    #[test]
+    fn non_fill_selections_add_weight_beyond_colour() {
+        assert!(!selection_uses_strong(SelectionStyle::Fill));
+        for style in [
+            SelectionStyle::Outline,
+            SelectionStyle::LeftBar,
+            SelectionStyle::Underline,
+            SelectionStyle::Minimal,
+        ] {
+            assert!(selection_uses_strong(style));
+        }
+        // Only Outline/Minimal recolour the selected word; LeftBar/Underline
+        // add an accent shape over the readable body colour.
+        assert!(selection_uses_accent_text(SelectionStyle::Outline));
+        assert!(selection_uses_accent_text(SelectionStyle::Minimal));
+        assert!(!selection_uses_accent_text(SelectionStyle::Fill));
+        assert!(!selection_uses_accent_text(SelectionStyle::LeftBar));
+        assert!(!selection_uses_accent_text(SelectionStyle::Underline));
+    }
+
+    #[test]
+    fn subtle_selection_wash_stays_within_theme_palette() {
+        let theme = resolved("ink");
+        assert_eq!(
+            themed_subtle(&theme, 0.0),
+            colorref(theme.spec.palette.highlight)
+        );
+        assert_eq!(themed_subtle(&theme, 1.0), colorref(theme.spec.palette.bg));
+    }
+
+    #[test]
+    fn palette_matches_resolved_theme_tokens() {
+        let theme = resolved("midnight");
+        let palette = Palette::from_theme(&theme);
+        assert_eq!(palette.bg, colorref(theme.spec.palette.bg));
+        assert_eq!(palette.surface, colorref(theme.spec.palette.surface));
+        assert_eq!(palette.highlight, colorref(theme.spec.palette.highlight));
+        assert_eq!(palette.accent, colorref(theme.spec.palette.accent));
+        assert_eq!(palette.on_accent, colorref(theme.spec.palette.on_accent));
+        assert_eq!(palette.text, colorref(theme.spec.palette.text));
+        assert_eq!(palette.secondary, colorref(theme.spec.palette.secondary));
+        assert_eq!(palette.muted, colorref(theme.spec.palette.muted));
+        assert_eq!(palette.border, colorref(theme.spec.palette.border));
+        assert_ne!(palette.bg, colorref(resolved("ink").spec.palette.bg));
     }
 }
