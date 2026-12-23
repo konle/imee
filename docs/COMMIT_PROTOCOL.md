@@ -38,8 +38,9 @@ Producers call `imee_core::text_commit::commit_text(text, intent)`.
 `commit_final_text` is the insert-at-caret convenience used by dictation.
 
 - `Insert`: insert at the caret, replacing an active selection as ordinary
-  typing would. The native sink updates the egui character cursor after the
-  inserted text. TSF uses its selection insertion.
+  typing would. The native sink updates its UI text cursor after the inserted
+  text (Rune `TextEdit` in the current settings/AI UI). TSF uses its selection
+  insertion.
 - `ReplaceSelection`: replace an existing selection. AI rewrite producers must
   verify the original target and selection before submitting. A native sink
   rejects this intent when no selection exists.

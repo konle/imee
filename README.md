@@ -4,7 +4,18 @@
 
 ![Imee 候选窗：真实由万象 Pro / librime 产生的 xi an 候选](docs/assets/tsf-candidates.png)
 
-<p align="center"><sub>上图是 Imee TSF 候选窗在 RichEdit 中试打 <code>xian</code> 的实拍；候选、预编辑文本和注释全部来自运行中的 librime + 万象 Pro。</sub></p>
+<p align="center"><sub>上图是 Imee TSF 候选窗在 RichEdit 中试打 <code>xian</code> 的早期实拍；候选、预编辑文本和注释全部来自运行中的 librime + 万象 Pro。0.15.0 的主题化候选窗、背景与壁纸实拍见下文与 <a href="docs/CANDIDATE-THEMES.md">CANDIDATE-THEMES.md</a>。</sub></p>
+
+## v0.15.0（当前版本）：Rune 主界面与候选窗主题/背景系统
+
+- **Rune 成为正式界面**：设置中心 `imee.exe`（7 个页面）与 AI 写作助手 `imee-ai-host.exe` 已由 eframe/egui 迁到 **Rune**（`anomalyco/rune`，不是 crates.io 上的同名脚本语言）。当前 `Cargo.toml` / `Cargo.lock` 把它固定为 git 依赖 rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084`；Rune 尚无正式 tagged release，首次从源码构建需能拉取该 git 依赖（或已有 Cargo 缓存/离线镜像）。当前依赖树已无 eframe/egui；最后一代 egui 实现（0.14.2）归档在 Git 标签 **`v0.14.2-egui-final`**。候选窗、菜单、托盘与语音胶囊仍是原生 Win32/GDI 与 Rust，不经过 Rune。
+- **候选窗主题与背景**：原生 GDI 候选窗升级为四层共享 Token 的主题系统（配色/字体/形状/行为布局），内置 15 套主题与自定义主题；支持横排/双行/竖排、舒适/紧凑、五种选中态、注释词下/同行、序号、分页、品牌胶囊与底部提示。新增本地背景图片、跟随 Windows 桌面壁纸、安全柔光玻璃回退、Cover/Contain/Tile、预渲染模糊/主题蒙层、逐像素最差对比度自动可读性保护与 `.imeetheme.json` 主题包。Rune 设置页与原生宿主消费同一份 `ResolvedTheme`；详见 [docs/CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md)，Rune 预览迭代与验收记录见 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md)。
+- **事务式安装器**：检测到旧版先弹窗确认；新版本完整解压到安装目录同级的隔离 staging 目录并校验，再停止旧代进程、把旧目录改名备份、原子切换新目录并激活；任一步失败会自动回滚旧目录、重新注册旧 TSF 并启动旧托盘，`%LOCALAPPDATA%\Imee` 中的设置、词库、学习与模型数据不随程序目录切换。正式包写入版本标记 `BUILD-INFO.txt`（版本/渠道/提交），安装器同时兼容历史预览包的 `RUNE-PREVIEW.txt`。人工升级/回滚验收状态见 [docs/TESTING.md](docs/TESTING.md) 第 33 节。
+- **验证边界**：规范四目标命令 `cargo test --offline -p imee-core -p imee-ui-host -p imee-gui -p imee-ai-host` 共 **143** 项通过（core 72 单元 + 10 集成、ui-host 24、gui 15、ai-host 22）；`cargo test --workspace --offline` 全量 **146** 项通过（另含 `imee-tray` 2、`imee-tsf` 1）。Rune 无窗口快照与真实 GDI 候选窗冒烟截图记录在 [docs/CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md)。这些自动化/冒烟证据不等同于完整人工验收：真实模型流式写作、真实麦克风采音上屏、系统剪贴板图片、真实 TSF 文档写入，以及 0.15.0 正式包的就地升级与失败回滚，仍以 [docs/TESTING.md](docs/TESTING.md) 记录的“已验收/待验收”为准。
+- **构建**：正式发布构建是 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1`（根目录 `build.cmd` 为其包装）；`scripts/build-rune-preview.ps1` 仅用于历史 Rune 预览通道（0.14.3–0.14.5-rune.1），不是 0.15.0 的构建入口。详见[从源码构建](#从源码构建)。
+- **0.15.0 产物与校验**：`dist/Imee-Setup-0.15.0-win-x64.exe` 与 `dist/Imee-0.15.0-win-x64.zip`，正式载荷 114 个文件；`BUILD-INFO.txt` 记录版本、`Channel: official main (Rune)`、提交与 `Built-UTC`。**最终字节数与 SHA-256 以随包 `.sha256` 侧车、Git 标签 `v0.15.0` 的发布说明为准**（文档本身会随提交进入载荷，因此不内嵌会随文档修订而循环变化的固定哈希）。egui 回滚包保存在 `dist/archive-v0.14.2-egui/`（构建产物，不入 Git），对应基线标签 `v0.14.2-egui-final`。完整记录见 [docs/TESTING.md](docs/TESTING.md) 第 33 节。
+
+> 历史说明：下文 0.1.x–0.14.x 各节保留当时版本的功能与验证记录，其中 eframe/egui、TSF 进程内 GDI 回退、旧版本号（如 0.5.0 安装包）与预览通道措辞仅代表当时状态，不代表 0.15.0 现状。
 
 ## 为什么 YAML 现在真的变成了菜单
 
@@ -20,10 +31,12 @@ Imee 的做法不同：
 
 ![Imee 实时状态菜单，全部开关由万象 YAML 生成](docs/assets/tsf-menu.png)
 
-| 设置界面 | 实时菜单预览 |
+| Rune 设置 · 主题中心与实时预览 | Rune 设置 · 背景与质感 |
 | --- | --- |
-| ![词库连接与部署](docs/assets/settings-library.png) | ![方案与菜单](docs/assets/settings-menus.png) |
-| ![外观设置](docs/assets/settings-appearance.png) | ![运行诊断](docs/assets/settings-diagnostics.png) |
+| ![Rune 设置：主题中心](docs/assets/candidate-themes/settings-theme-center.png) | ![Rune 设置：背景与质感](docs/assets/candidate-themes/settings-background-preview.png) |
+| ![Rune 设置：万象词库](docs/research/gui/assets/rune-library-parity.png) | ![Rune 设置：运行诊断](docs/research/gui/assets/rune-diagnostics-parity.png) |
+
+> 上图为 Rune 真实渲染的设置界面，来自 0.14.x 预览迭代的无窗口确定性快照/实拍；0.15.0 沿用同一 Rune 界面实现（截图中的版本号与引擎状态为当时测试环境）。主题/背景与原生候选窗实拍见 [CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md)，AI 面板与迁移对齐范围见 [Rune 迁移报告](docs/research/gui/rune-migration-report.md)。0.1.x–0.14.2 egui 时代的 `docs/assets/settings-*.png` 仅作历史对照，不再代表当前界面。
 
 ## 已实现的功能
 
@@ -32,52 +45,57 @@ Imee 的做法不同：
 - **兼容万象词库**：Pro/Base 方案、递归 YAML 补丁、Lua 模块（`lua_processor@`、`lua_translator@` 等）、OpenCC、`.gram` 语法模型、词典与用户词库全部由 librime 原生加载。本机实测加载了 16 个词库文件、28 个 Lua 脚本和 380 MiB 语法模型，`/wx` 万象版本指令产生 Lua 候选。
 - **不破坏源词库**：Imee 只读取源目录；所有编译产物与用户学习数据写入 `%LOCALAPPDATA%\Imee\rime`。同卷的大文件（`.gram`、词典、Lua 数据、OpenCC）使用 NTFS 硬链接复用，不重复占空间；也可跨盘复制。
 - **由 YAML 生成的动态菜单**：``Ctrl + ` `` 或右键候选窗呼出；方向键/Enter/Esc 与鼠标点选均可用，选择动作实时作用于 Rime 会话。
-- **自绘候选项**：暖纸/午夜/青瓷三套配色，支持候选序号、预编辑、注释、点击上屏、自动避开屏幕边缘，并提供三档缩放。
-- **解耦的进程架构**：TSF DLL 很薄，只做系统集成、输入捕获与 UI；重型 Lua/词典/语法模型运行在独立的 `imee-engine.exe` 中，避免把 Rime 状态带进宿主应用。
+- **自绘候选项与主题中心**：原生 GDI 候选窗支持四层共享 Token、15 套内置主题与自定义主题、横排/双行/竖排、舒适/紧凑、五种选中态、注释词下/同行、序号、分页、品牌胶囊与底部提示；候选缩放 80%–140%，支持候选序号、预编辑、点击上屏与自动避开屏幕边缘。外观页可导入/导出 `.imeetheme.json`，并设置本地背景图片、跟随桌面壁纸或柔光玻璃安全回退，以逐像素最差对比度保护文字可读性。详见 [docs/CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md)。
+- **Rune 设置与 AI 面板**：`imee.exe` 设置中心（通用、万象词库、方案与菜单、外观与交互、语音输入、AI 输入、运行诊断）与 `imee-ai-host.exe` AI 写作助手由 Rune 绘制；AI 面板保留全局热键、流式预览、图片粘贴、语音输入与原生文本提交，由托盘监督生命周期。
+- **解耦的进程架构**：TSF DLL 很薄，只做系统集成、输入捕获、光标与提交端口；候选窗由独立原生宿主 `imee-ui-host.exe` 绘制，重型 Lua/词典/语法模型运行在独立的 `imee-engine.exe` 中，避免把 Rime 状态带进宿主应用。
 - **部署后可验证**：部署流程最后会启动真实会话试打并检查候选、开关数量和 Lua；失败时保留 Rime 原生日志供诊断。
 
 ## 安装与启动
 
 ### 方式 A：双击图形安装程序（推荐）
 
-发布产物 **[Imee-Setup-0.5.0-win-x64.exe](dist/Imee-Setup-0.5.0-win-x64.exe)** 是单个约 10.9 MiB 的安装程序，已内嵌全部程序、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。
+发布产物 **[Imee-Setup-0.15.0-win-x64.exe](dist/Imee-Setup-0.15.0-win-x64.exe)** 是单个约 58 MiB 的安装程序，已内嵌全部程序（含 Rune 版设置中心与 AI 面板）、librime 运行库与共享数据，不需要先解压压缩包，也不需要联网下载组件。精确字节数和 SHA-256 见同目录 `.sha256` 侧车及标签 `v0.15.0` 说明。
 
 ![Imee 图形安装程序：选择安装目录和万象词库目录](docs/assets/setup-paths.png)
 
-1. **双击 `Imee-Setup-0.5.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
+1. **双击 `Imee-Setup-0.15.0-win-x64.exe`**。程序清单声明了 `requireAdministrator`，Windows 会先显示 UAC 管理员确认；选择「是」继续。写入系统输入法列表必须经过这一步，安装器不会绕过 UAC。
 2. **指定目录**。第一张页面同时提供两个可编辑路径和「浏览…」文件夹选择：
    - **安装目录**：默认 `C:\Program Files\Imee`，可改成任意独立目录（不能是磁盘根目录、Windows 系统目录，也不能与万象源目录重叠）。
-   - **万象词库目录**：默认检查 `%APPDATA%\Rime`；如果那里是有效万象词库就自动填入（绿色提示），否则手动填写或点「浏览…」。请选择直接包含 `wanxiang*.schema.yaml`、`default.yaml`、`dicts` 的那一层。橙色/红色提示会即时校验路径；错误目录不会被写入。
+   - **万象词库目录**：已有有效 Imee 配置或 `%APPDATA%\Rime` 万象词库时自动填入（绿色提示）；全新安装没有现有词库时推荐可写的托管位置 `%LOCALAPPDATA%\Imee\wanxiang`，也可改成其他不存在或空的目录，程序安装完成后再在 Imee 设置 →「万象词库」下载官方词库。已有个人目录只读使用；非空且非万象的目录会被拒绝。橙色/红色提示会即时校验路径；错误目录不会被写入。
    - 可选「登录 Windows 后自动启动 Rime 引擎」和「创建桌面快捷方式」，默认勾选。
-3. **点击「开始安装」**。进度页会逐步显示：释放 109 个文件 → 注册系统 TSF → 写入登录启动项/快捷方式 → 由 librime 部署真实词库 → 在普通用户完整性下启动后台引擎。首次部署通常约 30–60 秒，请保持窗口打开。
+3. **点击「开始安装」**。进度页会逐步显示：把新版本解压并校验到隔离目录 → （升级时）确认旧版、停止旧进程并原子切换目录 → 注册系统 TSF → 写入登录启动项/快捷方式 → 由 librime 部署真实词库 → 在普通用户完整性下启动后台引擎、托盘、语音服务与 AI 助手。首次部署通常约 30–60 秒，请保持窗口打开。
 4. **完成页直接给出切换快捷键**。看到成功标记和绿色状态后，按 `Win + Space` 选择 **Imee 万象输入法** 即可打字；点击「启动 Imee 设置」可打开图形设置，之后可从桌面快捷方式再次打开。
 
 安装器内部实际执行的关键动作：
 
 | 阶段 | 实际动作 |
 | --- | --- |
-| 释放文件 | 将内嵌载荷写到所选安装目录，覆盖旧版本程序；不改 `%LOCALAPPDATA%\Imee` 中的设置和学习词库 |
+| 隔离解压与校验 | 将内嵌载荷解压到安装目录同级的隐藏 `.Imee.imee-staging-<guid>`，不触碰正在运行的旧版本；校验主程序、引擎、托盘、UI 宿主、语音、AI、CLI、TSF、`rime.dll`/`data`、唯一 x86 TSF、版本标记 `BUILD-INFO.txt`（兼容历史预览包的 `RUNE-PREVIEW.txt`）与载荷总大小 |
+| 升级确认与停止旧代 | 若所选目录或注册表/COM 指向已有 Imee，先弹出 Yes/No 确认框显示旧版本号与目录，选 No 不做任何改动；确认后先停旧托盘监督进程，再请求旧引擎优雅退出，随后停止 AI/语音/UI 宿主/设置窗/引擎，等待该目录全部受管进程退出，并调用旧 CLI 注销旧 TSF；按可执行文件路径精确匹配，不改其他目录程序 |
+| 原子切换 | 旧目录改名为同级 `.imee-backup-<时间>`；若改名因文件被占用失败，只检查并受控重启确实加载了旧目录组件的 Explorer（任务栏短暂闪动后自动恢复），不杀 QQ/微信等第三方；随后把已校验的新目录 `Directory.Move` 到安装位置 |
 | 注册输入法 | `imee-cli register-tsf` 写 HKLM x64 COM InprocServer32；调用官方 `ITfInputProcessorProfileMgr::RegisterProfile` 登记「Imee 万象输入法」（zh-CN，启用）；调用 `ITfCategoryMgr` 注册 TIP/键盘分类；调用 Windows `input.dll!InstallLayoutOrTip` 加入当前用户输入法列表 |
-| 自动启动 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ImeeEngine` 指向所选安装目录的引擎；不替换其他输入法 |
-| 部署词库 | `imee-cli deploy --wanxiang "<所选目录>" --no-start`：只读镜像、生成本地工作区、librime 编译、试打验证并写入用户设置 |
-| 启动运行 | 通过 Windows Explorer 以当前交互用户的普通完整性启动引擎，避免长期运行管理员权限的输入法后台；随后即可输入 |
+| 自动启动 | 勾选自动启动时，`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入 `ImeeEngine`、`ImeeTray`、`ImeeVoice`、`ImeeAi` 与 `ImeeUiHost`（UI broker）；不替换其他输入法 |
+| 部署词库 | `imee-cli deploy --wanxiang "<所选目录>" --no-start`：只读镜像、生成本地工作区、librime 编译、试打验证并写入用户设置；没有有效词库的首次安装只保存推荐位置，由设置页引导下载官方词库 |
+| 启动运行 | 通过 Windows Explorer 以当前交互用户的普通完整性启动引擎、托盘、语音服务与 AI 助手，避免长期运行管理员权限的输入法后台；随后即可输入 |
+| 失败回滚 | 激活阶段任一步失败：停止该目录的新进程、把不完整新目录移至 `.failed-<时间>`、将备份改回原安装目录、调用旧 CLI 重新注册旧 TSF 并启动旧托盘；个人数据与源词库不受影响。成功激活后才清理备份；若旧组件仍被第三方进程加载，备份可暂时保留，重启后手动清理 |
 
-安装完成后可用 `%LOCALAPPDATA%\Imee\logs\engine.log` 与安装目录的 `imee-cli.exe status` 检查运行状态。若某阶段失败，安装器停留在可读的红色错误页并显示日志，可「返回修改」或「重新尝试」，不会把失败伪装成成功。
+安装完成后可用 `%LOCALAPPDATA%\Imee\logs\engine.log` 与安装目录的 `imee-cli.exe status` 检查运行状态。若某阶段失败，安装器停留在可读的红色错误页并显示日志与回滚结果，可「返回修改」或「重新尝试」，不会把失败伪装成成功。事务式升级/回滚的构建与人工验收边界见 [docs/TESTING.md](docs/TESTING.md) 第 33 节及 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md) 的历史记录。
 
 ![安装进度页面](docs/assets/setup-progress.png)
 
 ![安装完成页面与快捷键提示](docs/assets/setup-done.png)
 
-> 上两张进度/成功图为 **界面预览构建（`DEV_PREVIEW`）** 的实拍，因此页面明确标注「预览」；它验证了页面流转、错误页、成功页和控件交互。正式安装 EXE 不包含预览分支，会真实执行上表的系统注册与部署。完整边界见下方「权限与验证说明」及 [TESTING.md](docs/TESTING.md)。
+> 上方三张安装器截图为早期 0.5.0 时代 **界面预览构建（`DEV_PREVIEW`）** 的实拍，仅用于示意向导页面流转；0.15.0 正式安装器不包含预览分支，会真实执行上表的事务式解压校验、目录切换、系统注册与部署，页面阶段与日志文案以当前版本为准。完整边界见 [TESTING.md](docs/TESTING.md)。
 
 ### 从旧版原位升级
 
-直接双击新的 `Imee-Setup-0.5.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
+直接双击新的 `Imee-Setup-0.15.0-win-x64.exe` 即可，不需要先卸载旧版，也不需要重新选择目录：
 
-- 安装器读取 HKLM 中旧的 InprocServer32 路径；如果检测到已有的 `D:\Program Files\Imee` 等自定义安装目录，会把它预填为安装目录。
-- 安装时会先通过旧 CLI 优雅停止旧引擎，再关闭**仅位于所选目录**的旧 `imee.exe` 设置窗口，然后原位更新程序、librime 运行时与数据。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据和 `state\options.json` 全部保留；已选万象目录沿用原有设置。
-- Windows 会锁住已被应用加载的 TSF DLL（例如已经激活过 Imee 的 Explorer、QQ 或终端宿主），无法可靠地热覆盖。因此从 0.1.1 起采用版本化 DLL：0.1.4 写入同目录的 `imee_tsf_0_1_4.dll`，并将系统注册指向它；旧 DLL 留给正在运行的进程使用。引擎、托盘、设置程序和独立候选窗宿主可立即更新。**从 0.1.3 或更早的实验版升级到 0.1.4 时，已经加载旧 TSF 的宿主需正常退出一次以换入稳定的新桥接；不需要注销 Windows。** 之后候选窗和菜单的日常升级只需替换并重启 `imee-ui-host.exe`，不再退出宿主应用。详见 [架构说明](docs/ARCHITECTURE.md)。
-- 安装结束页会重新启动新引擎；随后可以用 `imee-cli saved-options` 查看旧状态是否已保留。
+- **检测与确认**：安装器同时检查所选目录与注册表/COM 指向的已有安装；发现旧版时弹窗显示旧版本号与目录，说明将继续升级并保留个人数据。默认按钮为「否」，选「否」不会对系统做任何改动。
+- **先隔离准备，再切换**：确认后先把新版本完整解压到同级隐藏 staging 目录并校验，此时旧版本仍在运行；校验通过才停止旧代进程、注销旧 TSF、把旧程序目录改名备份并把新目录原子切换到安装位置。旧版自删除卸载脚本不再执行，由新安装器统一负责清理与回滚。`%LOCALAPPDATA%\Imee` 中部署好的词库、学习数据、`state\options.json`、设置与模型全部保留；已选万象目录沿用原有设置。
+- **桌面持锁处理**：Windows 会锁住已被应用加载的 TSF DLL（例如已经激活过 Imee 的 Explorer、QQ 或终端宿主）。若旧目录改名被占用，安装器只受控重启确实加载旧目录组件的 Explorer（任务栏短暂闪动后恢复），不关闭 QQ/微信等第三方；若仍被锁住则明确失败，旧目录保持原样。TSF 仍按版本化文件名部署，本版为 `imee_tsf_0_15_0.dll` 与 `imee_tsf_0_15_0_x86.dll`；旧 DLL 留给仍加载它的进程，不再热覆盖。新启动或重启后的宿主使用新版本，不需要注销 Windows。
+- **失败回滚**：注册、部署或启动新版本任一步失败时，安装器停止新进程、保留失败目录、把备份改回原安装目录并恢复旧 TSF 注册与旧托盘；错误页会报告回滚结果。相关构建/预览证据见 [docs/TESTING.md](docs/TESTING.md) 第 33 节与 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md)。
+- 安装结束页会重新启动新引擎、托盘、语音服务与 AI 助手；随后可以用 `imee-cli saved-options` 查看旧状态是否已保留。
 
 ### 用快捷键切换输入法
 
@@ -224,7 +242,7 @@ Imee 的做法不同：
 
 ### 方式 B：免安装便携运行（开发/调试）
 
-解压 `Imee-0.5.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册：
+解压 `Imee-0.15.0-win-x64.zip` 可直接使用独立数据目录，不写正式输入法注册（Rune 设置与 AI 面板可直接从该目录启动）：
 
 ```powershell
 # 使用独立数据目录，不碰正式安装，也不会启动系统语言栏注册
@@ -259,7 +277,7 @@ $env:IMEE_HOME = "$env:TEMP\imee-portable"
 - `wanxiang_path`：**手动指定**的万象词库目录。它必须直接包含 `wanxiang_pro.schema.yaml`（或 `wanxiang.schema.yaml` 等）、`default.yaml`、`dicts/`、`lua/`；如果解压后多套了一层目录，请选里面真正那一层。
 - `engine_path` / `shared_data_dir`：可选，手动指定 `rime.dll` 和 Rime `data/`。不填时按 设置 → `IMEE_RIME_DLL` → 程序自带运行时 → 已安装小狼毫运行时的顺序自动定位。只指定万象路径即可复用本机 Weasel 的引擎。
 - `enabled_schemas`：菜单中启用的方案及顺序。可在设置 →「方案与菜单」里勾选/移除；Imee 只修改自己工作副本中 `default.custom.yaml` 的 `patch.schema_list`，其它 `__patch` / `_patch` / 按键补丁保持原样。
-- `palette`：`ink`（宣纸）、`midnight`（午夜）、`jade`（青瓷）；`candidate_scale` 为 0.8–1.4 的候选字号/间距缩放。
+- `palette` / `appearance` / `show_comments` / `candidate_scale`：旧版兼容外观字段；0.15.0 的完整外观（主题、布局、密度、选中态、分页/品牌/提示、背景与质感）持久化在 `theme` 对象中，旧 `palette` 会通过 `ThemeSettings::from_legacy_palette` 迁移为对应主题，不会被强制切到自动深色。`candidate_scale` 为 0.8–1.4 的候选字号/间距缩放。请在设置 →「外观与交互」编辑，字段与 15 套主题说明见 [docs/CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md)。
 
 ### 源目录与 Imee 工作区的关系
 
@@ -378,7 +396,7 @@ imee-cli unregister-tsf                    # 移除 Imee 的 TSF 注册
 
 ## 从源码构建
 
-环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。GUI 使用 `eframe/egui`，运行时读取系统自带的微软雅黑字体，无网络依赖。运行库已随仓库固定在 `vendor\rime\win-x64`，构建发布包不需要本机安装 Weasel/Rime。
+环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。设置中心 `imee.exe` 与 AI 面板 `imee-ai-host.exe` 使用 **Rune**（`anomalyco/rune`）：它是固定在根 `Cargo.toml` / `Cargo.lock` 的 **git 依赖**（rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084`），不是 crates.io 上的同名脚本语言，也没有可用的 tagged 发布；首次构建需能访问 `https://github.com/anomalyco/rune` 拉取该 rev（或已有 Cargo 缓存/离线镜像）。当前依赖树不含 eframe/egui；候选窗、托盘与语音胶囊仍为原生 Win32/GDI 与 Rust，不经过 Rune。运行库已随仓库固定在 `vendor\rime\win-x64`，构建发布包不需要本机安装 Weasel/Rime。
 
 ### 一条命令从源码生成 Setup EXE
 
@@ -388,7 +406,7 @@ imee-cli unregister-tsf                    # 移除 Imee 的 TSF 注册
 build.cmd
 ```
 
-或者不经过 cmd 包装，直接运行 PowerShell 脚本：
+或者不经过 cmd 包装，直接运行 PowerShell 脚本（**0.15.0 正式发布构建命令**）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
@@ -396,18 +414,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 这条命令会从源码开始，依次自动完成：
 
-1. `cargo build --workspace --release`：编译 `imee-core`、`imee-engine`、`imee-tsf`、`imee-cli`、`imee-gui`，生成四个发布二进制（首次编译需下载 crates 并编译，耗时数分钟；后续增量编译数秒）。
-2. `cargo test -p imee-core --quiet`：运行 8 项核心测试，失败则中止打包；可加 `-SkipTests` 跳过。
-3. 在 `dist\Imee\` 组装便携目录：复制发布二进制，并使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本；复制安装/卸载脚本、项目 README 与许可。
-4. 用 `Compress-Archive` 生成 `dist\Imee-0.5.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
-5. 用 `csc.exe` 编译 `packaging\ImeeSetup.cs`，将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
+1. `cargo build --workspace --release`：编译 workspace 全部 9 个 crate，生成 `imee.exe`（Rune 设置）、`imee-ai-host.exe`（Rune AI）、`imee-ui-host.exe`（原生 GDI 宿主）、`imee-tray.exe`、`imee-voice-worker.exe`、`imee-cli.exe`、`imee-engine.exe` 与 `imee_tsf.dll`；随后安装 `i686-pc-windows-msvc` target 并执行 `cargo build -p imee-tsf --target i686-pc-windows-msvc --release` 生成 x86 TSF 伴随 DLL。首次编译需拉取 crates（含 Rune git 依赖）并编译，耗时数分钟；后续增量编译较快。
+2. `cargo test -p imee-core --quiet`：运行核心 72 项库内单元测试 + 10 项集成测试（共 82 项），失败则中止打包；可加 `-SkipTests` 跳过。**注意**：正式脚本目前只跑 `imee-core` 测试；完整回归请另跑下方命令（四目标 143 项，或 `cargo test --workspace --offline` 全量 146 项）。
+3. 在 `dist\Imee\` 组装便携目录：复制上述发布二进制与 `imee_tsf_0_15_0_x86.dll`，使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本，复制安装/卸载脚本、README 与许可，并写入版本标记 `BUILD-INFO.txt`（`Imee 0.15.0`、`Channel: official main (Rune)`、提交与构建时间；安装器同时兼容历史预览包的 `RUNE-PREVIEW.txt`）。
+4. 用 `Compress-Archive` 生成 `dist\Imee-0.15.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
+5. 用 `csc.exe` 编译 `target\release-build\ImeeSetup.Release.cs`（从 `packaging\ImeeSetup.cs` 复制并按 `Cargo.toml` 版本写入正式徽标），将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
-   - **`dist\Imee-Setup-0.5.0-win-x64.exe`**：本次要的双击图形安装程序；
-   - `dist\Imee-Setup-0.5.0-win-x64.exe.sha256`；
-   - `dist\Imee-0.5.0-win-x64.zip` 及 `.sha256`；
+   - **`dist\Imee-Setup-0.15.0-win-x64.exe`**：0.15.0 双击图形安装程序；
+   - `dist\Imee-Setup-0.15.0-win-x64.exe.sha256`；
+   - `dist\Imee-0.15.0-win-x64.zip` 及 `.sha256`；
    - `dist\Imee\`：解压后的便携目录版本。
 
-构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。
+构建脚本： [build.cmd](build.cmd)（根目录入口，设置错误码）与 [scripts/build-release.ps1](scripts/build-release.ps1)（正式发布完整流程）。Windows PowerShell 5.1 与 PowerShell 7 均可执行；脚本使用 `$PSScriptRoot` 定位仓库，不依赖调用时的当前目录。
+
+**预览脚本的历史定位**：`scripts/build-rune-preview.ps1` 属于 0.14.3–0.14.5-rune.1 的 Rune 预览通道，产物在 `dist\rune-preview\` 下、命名带 `Imee-Rune-Preview-…`，并写入历史标记 `RUNE-PREVIEW.txt` 与预览徽标；它不是 0.15.0 的发布入口，0.15.0 正式包请使用 `scripts/build-release.ps1`（或 `build.cmd`）。预览通道的构建记录与人工验收要点保留在 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md)。
 
 **运行时来源说明（重要）**：这个仓库包含 Imee 的全部 Rust/C#/安装器源码、打包脚本，以及 **vendored 的 Weasel 0.17.4 运行时**：`vendor\rime\win-x64\rime.dll`（librime 1.17.0）、共享 `data/` 与许可文本均原样固定，`runtime.json` 记录上游、来源、文件数及每个文件的 SHA-256。默认发布构建直接使用该目录，不探测或依赖本机的 Weasel 安装，也不联网下载运行时。它仍是第三方预编译运行时，不从本仓库源码重编 librime；覆盖目录前可用 `runtime.json` 校验。若要显式测试另一份本地运行时，可传：
 
@@ -420,58 +440,87 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -R
 只编译、不打包时可以使用常规 Cargo 命令：
 
 ```powershell
-cargo test -p imee-core
+# 规范四目标自动化回归（143 项；依赖已缓存时可离线）
+cargo test --offline -p imee-core -p imee-ui-host -p imee-gui -p imee-ai-host
+
+# 工作区全量（146 项：另含 imee-tray 2、imee-tsf 1）
+cargo test --workspace --offline
+
+# 只编译发布二进制
 cargo build --workspace --release
 ```
 
-- `target\release\imee.exe`：图形设置与部署中心（Windows 子系统）。
+- `target\release\imee.exe`：Rune 设置中心与部署入口（Windows 子系统）。
+- `target\release\imee-ai-host.exe`：Rune AI 写作助手面板。
+- `target\release\imee-ui-host.exe`：原生 GDI 候选窗/菜单宿主（broker 与每会话渲染子进程）。
+- `target\release\imee-tray.exe`：托盘、动态菜单与 AI supervisor。
+- `target\release\imee-voice-worker.exe`：常驻离线语音服务与悬浮胶囊。
 - `target\release\imee-cli.exe`：命令行/诊断。
 - `target\release\imee-engine.exe`：常驻 Rime 引擎服务。
-- `target\release\imee_tsf.dll`：原生 TSF COM 文本服务（CDLL，导出 `DllGetClassObject`、`DllCanUnloadNow` 等）。
+- `target\release\imee_tsf.dll`：原生 TSF COM 文本服务（CDLL，导出 `DllGetClassObject`、`DllCanUnloadNow` 等）；x86 伴随 DLL 由 `cargo build -p imee-tsf --target i686-pc-windows-msvc --release` 生成。
+
+`cargo test --offline -p imee-core -p imee-ui-host -p imee-gui -p imee-ai-host` 是当前规范的完整自动化回归（core 72+10、ui-host 24、gui 15、ai-host 22，共 143 项）；`cargo test --workspace --offline` 为工作区全量 **146** 项（另含 `imee-tray` 2、`imee-tsf` 1）；首次无缓存时去掉 `--offline`。逐项说明与日期见 [docs/TESTING.md](docs/TESTING.md) 第 33 节。
 
 ### 代码结构
 
 ```text
-crates/imee-core/     配置、YAML 目录/菜单生成、只读镜像、Rime C API FFI、协议、命名管道、TSF 注册
+crates/imee-core/     配置、四层主题 Token/背景合成、YAML 目录/菜单生成、只读镜像、Rime C API FFI、
+                      提交/渲染协议、命名管道、TSF 注册、官方更新供应链
 crates/imee-engine/   常驻引擎：单个 RimeEngine + 每连接独立 RimeSession + 菜单动作执行
 crates/imee-tsf/      ITfTextInputProcessorEx / ITfKeyEventSink / ITfThreadMgrEventSink / ITfEditSession；
-                      GDI 候选窗与状态菜单；Win32 VK → X11 keysym；宿主崩溃隔离
-crates/imee-gui/      eframe 设置界面：词库、部署、方案/开关预览、外观、诊断
+                      薄桥：按键、TSF 光标、原生候选 UIElement、冻结的文档提交端口；不含候选绘制
+crates/imee-ui-host/  独立原生 GDI 渲染宿主：四层主题/背景/壁纸/柔光玻璃合成、候选窗与状态菜单；
+                      broker 为每个 TSF 会话拉起渲染子进程
+crates/imee-gui/      Rune 设置中心（imee.exe）：通用、万象词库、方案与菜单、外观与交互/主题中心、语音、AI、诊断
+crates/imee-ai-host/  Rune AI 写作助手面板（imee-ai-host.exe）：热键、选区捕获、图片粘贴、流式预览与原生提交
+crates/imee-tray/     托盘、原生动态菜单与 AI supervisor
+crates/imee-voice-worker/ 常驻离线语音服务、悬浮胶囊与租约提交
 crates/imee-cli/      CLI、注册/注销
-packaging/            ImeeSetup.cs（图形安装器源码）、setup.manifest、管理员安装/卸载脚本
-scripts/              build-release.ps1（发布构建与打包脚本）
+packaging/            ImeeSetup.cs（图形安装器源码：事务式 staging/原子切换/回滚）、setup.manifest、安装/卸载脚本
+scripts/              build-release.ps1（正式发布构建）、build-rune-preview.ps1（历史 Rune 预览通道）
 build.cmd             根目录一键构建入口
 tools/tsf-harness/    开发验证用 .NET WinForms/RichEdit TSF 宿主（非产品组件）
 tools/tsf-native-probe/ 本地线程 Profile 注册与 COM 激活的最小原生探针（非产品组件）
-docs/                 QA 记录与截图
+docs/                 QA/主题/预览/架构文档与截图
 ```
 
 ### 运行时数据流
 
 ```text
-应用（Win32/WinForms/UWP…）
+应用（Win32/WinForms/UWP/Chromium…）
    │ 键盘/TSF 回调
    ▼
-imee_tsf.dll（运行于宿主进程，仅此线程 UI）
-   │ 命名管道 %LOCALAPPDATA%\Imee 专属实例，长度≤… 的 JSON 行
-   ▼
-imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型）
-   │ RimeProcessKey / RimeGetContext / RimeSelectCandidateOnCurrentPage
-   └─ 提交文本、预编辑、候选、开关状态 → TSF 使用 ITfEditSession 写回应用
+imee_tsf.dll（宿主进程内的薄桥：按键、TSF 光标/原生候选、冻结的文档提交端口、引擎客户端；不绘制候选）
+   │ 命名管道 JSON 行（按 home 隔离）              │ 渲染快照/语义事件（每会话）
+   ▼                                                ▼
+imee-engine.exe（独立 x64，librime 1.17）     imee-ui-host.exe --broker
+   │ RimeProcessKey / RimeGetContext / …              └─ 每会话渲染子进程：原生 GDI 候选/菜单，
+   │                                                     读取 settings.json 的 ResolvedTheme/背景
+   └─ 提交文本 → TSF ITfEditSession 写回应用；或 ImeeTsfDocumentPort.v1 / 应用内 NativeTextSinkHost（Rune AI 面板）
 ```
 
 - Rime 的按键修饰位需要从 Weasel/ibus 风格展开为 librime 原生布局（尤其 Release 位在高 16 位）；Imee 引擎桥接层完成这一步，保证按下与抬起各只处理一次。
-- 候选窗/菜单是 `WS_POPUP | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` 的原生窗口，不抢焦点。绘制期间对重入 `WM_PAINT` 免疫，按键/菜单回调有 panic 边界，UI 缺陷不会带崩宿主。
+- 候选窗/菜单是 `WS_POPUP | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` 的原生窗口，不抢焦点。绘制期间对重入 `WM_PAINT` 免疫，按键/菜单回调有 panic 边界，UI 缺陷不会带崩宿主；现代宿主（Windows 搜索等）由 TSF 原生 `ITfCandidateListUIElement` 呈现候选。
 - 候选用 librime 返回的 `RimeMenu` 与 `select_labels` 原样呈现，序号补点（`1.`）只在显示时完成；Rime 自己的数字键选词逻辑保持不变。
+- 设置中心 `imee.exe` 与 AI 面板 `imee-ai-host.exe` 是独立 Rune 进程：原子写 `settings.json` 后广播 `Imee.SettingsChanged.v1`，`imee-ui-host` 重读外观、主题 Token 与背景并重绘；AI 结果经 `NativeTextSinkHost`/`ImeeTsfDocumentPort.v1` 提交（详见 [COMMIT_PROTOCOL.md](docs/COMMIT_PROTOCOL.md)）。
 
 ## 验证摘要
 
-详细证据、限制与复现步骤见 [docs/TESTING.md](docs/TESTING.md)。
+详细证据、限制与复现步骤见 [docs/TESTING.md](docs/TESTING.md) 第 33 节（当前版本）及第 1–32 节（历史）；主题/背景与 Rune 预览的专项证据见 [docs/CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md) 与 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md)。
 
-- `cargo test -p imee-core`：10 个测试通过（1 个库内单元测试 + 9 个集成测试），新增覆盖 `key_binder.bindings` 到面板快捷键的映射、分组开关记忆的原子读写/重置；其余覆盖万象 YAML 开关/选项组解析、librime 编译结果优先、方案补丁保留、只读镜像的硬链接/增量/清理、设置编码与隔离管道、非管理员时系统 TSF 注册被明确拒绝且不写 HKLM。
+**当前版本（0.15.0，2026-12-24）**
+
+- **自动化**：`cargo test --offline -p imee-core -p imee-ui-host -p imee-gui -p imee-ai-host` 共 **143 项通过**——core 72 单元 + 10 集成、ui-host 24、gui 15（Rune headless：7 页导航、字体/导入、滑块与键盘、主题画廊/自定义编辑器/背景面板、快捷键录制、持久化、无障碍树）、ai-host 22（Rune AI 面板交互、provider/SSE/视觉请求、剪贴板图片、原生提交与热键边沿）。`cargo test --workspace --offline` 全量 **146 项通过**（另含 tray 2、tsf 1）。
+- **主题与背景**：核心测试覆盖 15 套主题唯一性、正文/次要/强调文字对比度下限、自动深浅配对、高对比覆盖、系统强调色、玻璃降级、旧配置迁移与主题包校验；ui-host 覆盖字体 Token、布局/密度、注释、分页、品牌、选中态以及背景合成与缓存；Rune 无窗口确定性快照与原生 GDI 实窗截图（[docs/CANDIDATE-THEMES.md](docs/CANDIDATE-THEMES.md)）核对图片 Cover、桌面壁纸 Cover、柔光玻璃安全回退、减透明实色降级与热切换缓存失效。
+- **安装器与产物**：正式打包完成 `dist/Imee-Setup-0.15.0-win-x64.exe` 与 `Imee-0.15.0-win-x64.zip`；载荷 114 个文件，`BUILD-INFO.txt` 与 `RUNE-PREVIEW.txt` 双兼容校验已实现。精确字节数/SHA-256 以随包 `.sha256` 和标签 `v0.15.0` 说明为准。0.14.3 曾在预览通道完成一次本机就地升级；0.14.4 起的事务式流程（旧版确认、隔离 staging、停止旧代、原子切换、失败回滚）已编译与做包校验，但**截至 2026-12-24 本文档更新，尚未在 0.15.0 正式包上完成人工就地升级与故意失败回滚验收**，最终记录以 [docs/TESTING.md](docs/TESTING.md) 第 33 节为准。
+- **尚待人工验收**：Rune 界面下的真实 LM Studio/远程模型流式写作、真实麦克风采音上屏、系统剪贴板图片、真实 TSF 文档写入；这些底层协议有既有自动化与历史实测，但 Rune UI 全链路仍需真实环境验收（见 [Rune 迁移报告](docs/research/gui/rune-migration-report.md) §6 与 [docs/TESTING.md](docs/TESTING.md) 第 33 节）。
+
+**历史实测（0.1.x–0.14.2，保留原始记录于 TESTING.md）**
+
+- `cargo test -p imee-core`：0.1.0 时为 8 项集成测试；0.14.0 记录为工作区 86→89 项、0.14.1 时 90 项，最终 0.14.2（egui 最后一代，标签 `v0.14.2-egui-final`）为 90 项。
 - 真实词库：用本机 `C:\Users\user\AppData\Roaming\Rime` 的万象 Pro 部署，镜像 89 个源文件，librime 1.17.0 编译产出 `wanxiang_pro.prism.bin` / `table.bin` 等；直接试打与经常驻引擎试打均得到真实候选，`/wx` Lua 指令有响应。
 - 真实 TSF COM：用本机线程语言配置在 WinForms RichEdit 宿主激活 `imee_tsf.dll`。键盘输入 `nihao` + 空格得到 `你哈`；输入 `xian` 显示 6 个中文候选，鼠标点第 2 个候选上屏 `西岸`；``Ctrl + ` `` 打开 15 组开关菜单，`Enter` 将 `ascii_mode` 从中文切到英文；右键候选窗打开同一菜单；鼠标点选把注释组切到「辅助开」。
-- 图形安装器：正式 EXE 已编译并核验 PE x64 GUI 子系统、内嵌 `requireAdministrator` 清单、约10.8 MiB 单文件。`DEV_PREVIEW` 预览构建从真实嵌入载荷抽取到测试目录，109 个文件逐项核对，核心二进制与发布目录 SHA-256 一致；通过实际点击按钮验证了目录校验错误、进度条、模拟成功页。预览构建带明显「预览」标记，不执行系统注册。
+- 图形安装器（历史 0.5.0 时代记录）：正式 EXE 已编译并核验 PE x64 GUI 子系统、内嵌 `requireAdministrator` 清单、约10.8 MiB 单文件。`DEV_PREVIEW` 预览构建从真实嵌入载荷抽取到测试目录，109 个文件逐项核对，核心二进制与发布目录 SHA-256 一致；通过实际点击按钮验证了目录校验错误、进度条、模拟成功页。预览构建带明显「预览」标记，不执行系统注册。
 - 系统安装：随后由用户在提升的图形安装器中完成了真实安装到 `D:\Program Files\Imee`；本机可观察到 HKCU 启动项、HKLM x64 COM InProcServer32、由官方 `ITfInputProcessorProfileMgr` 写入的语言配置与两类键盘 TIP 分类，以及程序日志中来自实际应用线程的 `activated` 记录。用户提供的实际使用截图也确认系统输入法工作。`Win+Space` 等系统快捷键仍由 Windows 管理，第三方宿主兼容性按实际应用而异；ARM64/32 位不支持。
 
 ## 已知边界
@@ -483,6 +532,9 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - 每个开关的固化值只在该方案再次激活时应用；清空或切回默认用 `reset-options`。若手动编辑 `options.json` 期间引擎正在运行，需要重启引擎才会重新读取。
 - `Win+Space`、`Ctrl+Shift`、`Alt+Shift` 是 Windows 自己的输入法/键盘切换机制，Imee 只负责正确注册并被系统列出；不同 Windows 版本或用户自定义按键可能导致列表顺序/循环行为不同。安装器不会强制把 Imee 设为默认输入法。
 - 发布包未签名，SmartScreen 可能在首次运行时提示；这不影响本地构建与使用。发布前如需分发请自行签名。
+- Rune 仍是固定 git rev 的年轻上游：没有正式 tagged release，首次构建需拉取该 git 依赖；升级 Rune 版本需要重新回归字体、焦点、无障碍与快捷键行为。
+- 候选窗背景图片/桌面壁纸/柔光玻璃受桌面壁纸可读性与系统环境影响：高对比、RDP 或 `IMEE_REDUCE_EFFECTS=1` 会回退实色/关闭模糊与毛玻璃，资源缺失时回退主题纯色并提示；原生 acrylic 仅作诊断 opt-in，默认不启用。
+- 事务式安装器在旧目录被 QQ/微信等第三方进程持锁时会明确失败并保留旧版本，不强制结束这些应用；升级前仍建议关闭正在使用的 Imee 窗口与输入会话。
 - Imee 是独立项目，与 Rime/Weasel/万象官方无隶属关系；商标和第三方许可归各自所有者。
 
 ### 0.7.0：全新安装推荐词库位置、X-ASR 流式语音与更自然的断句
@@ -573,6 +625,8 @@ imee-engine.exe（独立 x64 进程，librime 1.17 + 万象 Pro/Lua/语法模型
 - **重装失败根因**：上一个同版本 0.14.1 安装包在已经安装 0.14.1 的机器上重试时，仍然尝试覆盖 `C:\Windows\System32\imee_tsf_0_14_1.dll`。该 DLL 正被 Explorer、QQ、AI host 等进程加载，Windows 返回共享冲突（os error 32），安装停在 28%。此前 `imee-cli register-tsf` 已按自身编译版本生成版本化 TSF 文件名，但安装器与 `install.ps1` 仍硬编码 `0_14_1`，版本未随程序更新。
 - **修复**：版本升至 **0.14.2**，TSF 部署名相应变为 `imee_tsf_0_14_2.dll` 与 `imee_tsf_0_14_2_x86.dll`，旧的 0.14.1 文件留给仍加载它的进程，不再热覆盖。图形安装器不再硬编码任何 TSF 版本：载荷原样释放后，把 `imee_tsf.dll` 交给 `imee-cli register-tsf --dll ...`，由 CLI 按自身版本部署并定位同目录配套的 x86 载荷文件；`install.ps1` 也改为复制实际 `imee_tsf_*_x86.dll` 载荷。安装器识别已有安装目录时优先读取 `HKLM\Software\Imee\InstallDir`，再回退到 COM 注册路径。
 - **验证**：工作区测试 **90 项全部通过**，`cargo fmt --all -- --check` 通过，`build.cmd` 完成 x64 release、x86 TSF 与 C# 安装器构建；隔离 `IMEE_HOME` 启动新版设置页与 AI 面板渲染正常，AI 面板心跳持续推进。DEV_PREVIEW 载荷自检确认新安装器释放 113 个文件，其中 `imee_tsf.dll`（x64）与 `imee_tsf_0_14_2_x86.dll` 哈希与构建产物一致。
+
+> **历史定位**：`0.14.2` 是 egui 线的最后一个版本，对应 Git 标签 `v0.14.2-egui-final`；回滚安装包保存在构建机的 `dist/archive-v0.14.2-egui/`（构建产物，不入 Git）。自 0.14.3 起 Rune 版本进入预览通道（见 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md)），0.15.0 起 Rune 成为正式主界面，egui 不再参与当前构建。
 
 ## License
 

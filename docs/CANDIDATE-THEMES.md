@@ -95,8 +95,6 @@
 - **移除/恢复默认**：移除自定义主题回到对应深浅内置主题；恢复默认外观重置为宣纸（自动深浅默认开启）。
 - 所有滑块/编辑即时持久化并广播给候选宿主。
 
-## 验证与人工验收
-
 ## 背景与质感（图片 / 壁纸 / 毛玻璃）
 
 每套主题新增 `ThemeBackground` Token，随主题保存、导出和导入：
@@ -135,6 +133,8 @@
   - [宣纸 · 双行 · Outline · Inline 注释](assets/candidate-themes/smoke-ink-tworow.png)（384×186）
   - [像素夜 · 竖排 · LeftBar · 隐藏序号/品牌 · Below 注释 · 第 2 页](assets/candidate-themes/smoke-pixel-vertical.png)（146×416）
   - [柔光玻璃 · 紧凑 · Minimal · 操作提示](assets/candidate-themes/smoke-frosted-compact.png)（418×116）
+
+## 验证与人工验收
 
 自动化：
 
