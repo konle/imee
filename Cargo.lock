@@ -995,6 +995,7 @@ dependencies = [
  "rune",
  "serde",
  "serde_json",
+ "tempfile",
  "windows 0.58.0",
 ]
 

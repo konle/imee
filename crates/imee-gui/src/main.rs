@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     General,
     Library,
@@ -104,6 +104,8 @@ struct App {
     preview_font_key: Option<String>,
     preview_font_info: String,
     preview_font_ok: bool,
+    preview_font_family: Option<String>,
+    font_picker_open: bool,
     voice_model_dir_text: String,
     voice_test_result: Option<(String, bool)>,
     recording_hotkey: bool,
@@ -126,7 +128,12 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let paths = AppPaths::discover();
+        Self::new_for(AppPaths::discover())
+    }
+
+    /// Construct against an explicit home. Production calls `new()`; headless
+    /// agent tests and embedded hosts can isolate every file and pipe here.
+    fn new_for(paths: AppPaths) -> Self {
         let settings = paths.load_settings().unwrap_or_default();
         let path_text = settings
             .wanxiang_path
@@ -201,8 +208,10 @@ impl App {
             github_token_saved,
             github_token_status,
             preview_font_key: None,
-            preview_font_info: "由 Rune 渲染系统字体预览；候选宿主使用真实系统字体。".into(),
+            preview_font_info: "正在由 Rune 加载所选字体的真实字体文件…".into(),
             preview_font_ok: true,
+            preview_font_family: None,
+            font_picker_open: false,
             voice_model_dir_text: voice_model_dir_text.clone(),
             voice_test_result: None,
             recording_hotkey: false,
@@ -225,7 +234,6 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.paths = AppPaths::discover();
         if let Ok(s) = self.paths.load_settings() {
             self.settings = s;
             if let Some(p) = &self.settings.wanxiang_path {

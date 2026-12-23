@@ -6,7 +6,8 @@
 
 use super::*;
 use rune::{
-    AppSpec, Color, Cx, El, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input,
+    AppSpec, Color, Cx, El, Family, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text,
+    text_input,
 };
 
 fn c(hex: &str) -> Color {
@@ -172,12 +173,88 @@ impl App {
     }
 }
 
+/// Load the actual selected face for the candidate preview. System faces are
+/// resolved to a real font file for the status line and requested by family
+/// name from Rune's system-font collection. Private imported faces are read
+/// from disk and registered at runtime with `Tx::add_font`; navigation and
+/// controls keep the normal UI font because only preview text uses this family.
+fn sync_preview_font(s: &mut App, tx: &mut Tx) -> bool {
+    let selected = s
+        .settings
+        .candidate_font
+        .clone()
+        .filter(|name| !name.trim().is_empty());
+    let private = s
+        .settings
+        .candidate_font_path
+        .clone()
+        .filter(|path| !path.trim().is_empty());
+    let family = selected
+        .clone()
+        .unwrap_or_else(|| "Microsoft YaHei UI".into());
+    let key = match &private {
+        Some(path) => format!("private:{path}"),
+        None => format!("system:{family}"),
+    };
+    if s.preview_font_key.as_deref() == Some(key.as_str()) {
+        return false;
+    }
+    s.preview_font_key = Some(key);
+    if let Some(path) = private {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let names = tx.add_font(bytes);
+                let registered = names
+                    .iter()
+                    .find(|name| name.as_str() == family.as_str())
+                    .or_else(|| names.first())
+                    .cloned();
+                if let Some(registered) = registered {
+                    s.preview_font_family = Some(registered.clone());
+                    s.preview_font_ok = true;
+                    s.preview_font_info = format!("预览字体：{registered} · {path}");
+                } else {
+                    s.preview_font_family = None;
+                    s.preview_font_ok = false;
+                    s.preview_font_info = format!(
+                        "预览字体：{family} 暂不可用（字体文件中没有可用的字体族），候选文字已回退到界面字体。"
+                    );
+                }
+            }
+            Err(error) => {
+                s.preview_font_family = None;
+                s.preview_font_ok = false;
+                s.preview_font_info = format!(
+                    "预览字体：{family} 暂不可用（无法读取私有字体 {path}：{error}），候选文字已回退到界面字体。"
+                );
+            }
+        }
+    } else {
+        match imee_fonts::resolve_system_font_file(&family) {
+            Some(path) => {
+                s.preview_font_family = Some(family.clone());
+                s.preview_font_ok = true;
+                s.preview_font_info = format!("预览字体：{family} · {}", path.display());
+            }
+            None => {
+                let reason = "系统字体注册表里没有对应的普通字重文件";
+                s.preview_font_family = None;
+                s.preview_font_ok = false;
+                s.preview_font_info =
+                    format!("预览字体：{family} 暂不可用（{reason}），候选文字已回退到界面字体。");
+            }
+        }
+    }
+    true
+}
+
 fn rune_poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
+    let mut dirty = sync_preview_font(s, tx);
     let was_busy = s.task_rx.is_some();
     s.poll_task();
     s.sync_shadows_after_tasks();
     let busy = s.task_rx.is_some();
-    let mut dirty = was_busy && !busy;
+    dirty |= was_busy && !busy;
     if s.need_inspect && !busy {
         s.need_inspect = false;
         s.path_text = s.path_edit.text.clone();
@@ -1126,6 +1203,7 @@ fn menus_page(s: &App) -> El {
     }
     body.child(panel(
         col()
+            .key("menus-usage")
             .w_full()
             .gap(7.0)
             .child(section("在 Imee 输入法里使用菜单"))
@@ -1252,72 +1330,274 @@ fn appearance_page(s: &App) -> El {
                 s.save_and_broadcast();
             }),
         );
-    let preview_bg = c("#faf7f1");
-    let preview = row()
+    // The mock candidate uses the real selected face. The controls and page
+    // chrome keep Inter / the UI sans family.
+    let preview_family = s
+        .preview_font_family
+        .as_deref()
+        .and_then(Family::try_intern)
+        .unwrap_or(Family::Sans);
+    let preview_style =
+        move |size: f32, weight: f32| TextStyle::new(size, weight).family(preview_family);
+    let (preview_bg, preview_accent, preview_text, preview_highlight) = match palette {
+        "midnight" => (c("#181b23"), c("#f2b55c"), c("#f5f2e9"), c("#2e3648")),
+        "jade" => (c("#f3f9f6"), c("#188063"), c("#18322b"), c("#d4ebdf")),
+        _ => (c("#faf7f1"), accent(), c("#2d2621"), c("#ebe1d2")),
+    };
+    let candidate_scale = scale.max(0.8);
+    let mut candidates = row().gap(2.0);
+    for (index, (word, comment)) in [
+        ("万象", "wan xiang"),
+        ("万象更新", "更新"),
+        ("输入法", "ru fu fa"),
+        ("词库", "ci ku"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut candidate = col()
+            .key(format!("preview-candidate-{index}"))
+            .gap(1.0)
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(if index == 0 {
+                preview_highlight
+            } else {
+                Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            })
+            .child(
+                row()
+                    .gap(4.0)
+                    .items_center()
+                    .child(
+                        text(format!("{}.", index + 1))
+                            .font(preview_style(11.0 * candidate_scale, 700.0))
+                            .color(preview_accent),
+                    )
+                    .child(
+                        text(*word)
+                            .font(preview_style(20.0 * candidate_scale, 650.0))
+                            .color(preview_text),
+                    ),
+            );
+        if s.settings.show_comments {
+            candidate = candidate.child(
+                text(*comment)
+                    .font(preview_style(10.5 * candidate_scale, 400.0))
+                    .color(if index == 0 {
+                        preview_accent
+                    } else {
+                        c("#8f8679")
+                    }),
+            );
+        }
+        candidates = candidates.child(candidate);
+    }
+    let preview = col()
+        .key("candidate-preview")
         .w_full()
-        .gap(22.0)
-        .items_center()
-        .padding(12.0)
-        .radius(8.0)
+        .gap(7.0)
+        .px(16.0)
+        .py(12.0)
+        .radius(6.0)
         .fill(preview_bg)
         .border(1.0, line())
         .child(
-            col()
-                .gap(2.0)
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
                 .child(
-                    text("1. 万象")
-                        .font(label_style(16.0 * scale + 6.0, 600.0))
-                        .color(c("#2d2621")),
+                    text("wan xiang")
+                        .key("preview-composition")
+                        .font(preview_style(15.0 * candidate_scale, 650.0))
+                        .color(preview_text),
                 )
                 .child(
-                    text("wan xiang · 注释")
-                        .font(label_style(10.5 * scale + 4.0, 400.0))
-                        .color(muted()),
+                    row()
+                        .w_fit()
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(preview_highlight)
+                        .child(
+                            text("万象拼音PRO · 中文")
+                                .font(preview_style(10.5 * candidate_scale, 650.0))
+                                .color(preview_accent),
+                        ),
                 ),
         )
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("2. 万象更新")
-                        .font(label_style(16.0 * scale + 6.0, 450.0))
-                        .color(c("#2d2621")),
-                )
-                .child(
-                    text("wan xiang geng xin · 读音 / 辅助码")
-                        .font(label_style(10.5 * scale + 4.0, 400.0))
-                        .color(muted()),
-                ),
-        );
+        .child(candidates);
     let current_face = s
         .settings
         .candidate_font
         .clone()
         .unwrap_or_else(|| "Microsoft YaHei UI（默认）".into());
     let needle = s.font_filter.trim().to_lowercase();
-    let mut fonts = row().w_full().gap(6.0).flex_wrap();
-    let mut shown = 0;
-    for family in &s.font_choices {
-        if !needle.is_empty() && !family.to_lowercase().contains(&needle) {
-            continue;
+    let matching_fonts: Vec<&String> = s
+        .font_choices
+        .iter()
+        .filter(|family| needle.is_empty() || family.to_lowercase().contains(&needle))
+        .collect();
+    let font_picker_toggle = button(
+        "font-picker-toggle",
+        format!(
+            "{}  {}",
+            current_face,
+            if s.font_picker_open { "▴" } else { "▾" }
+        ),
+    )
+    .on_press(|s: &mut App, _tx: &mut Tx| s.font_picker_open = !s.font_picker_open);
+    let font_picker = if s.font_picker_open {
+        let mut list = col()
+            .key("font-picker-list")
+            .w_full()
+            .max_w(560.0)
+            .max_h(230.0)
+            .padding(7.0)
+            .gap(3.0)
+            .radius(9.0)
+            .fill(c("#fbf6ee"))
+            .border(1.0, line())
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        list = list.child(
+            choice(
+                "font-choice-default",
+                "Microsoft YaHei UI（默认）",
+                s.settings.candidate_font.is_none() && s.settings.candidate_font_path.is_none(),
+            )
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                s.settings.candidate_font = None;
+                s.settings.candidate_font_path = None;
+                s.font_picker_open = false;
+                s.save_and_broadcast();
+            }),
+        );
+        for (index, family) in matching_fonts.iter().enumerate() {
+            let selected = s.settings.candidate_font.as_deref() == Some(family.as_str())
+                && s.settings.candidate_font_path.is_none();
+            let family_pick = (*family).clone();
+            list = list.child(
+                choice(format!("font-choice-{index}"), (*family).clone(), selected).on_press(
+                    move |s: &mut App, _tx: &mut Tx| {
+                        s.settings.candidate_font = Some(family_pick.clone());
+                        s.settings.candidate_font_path = None;
+                        s.font_picker_open = false;
+                        s.save_and_broadcast();
+                    },
+                ),
+            );
         }
-        if shown >= 14 {
-            break;
-        }
-        shown += 1;
-        let selected = s.settings.candidate_font.as_deref() == Some(family.as_str())
-            && s.settings.candidate_font_path.is_none();
-        let family_pick = family.clone();
-        fonts = fonts.child(
-            choice(format!("font-{shown}"), family.clone(), selected).on_press(
-                move |s: &mut App, _tx: &mut Tx| {
-                    s.settings.candidate_font = Some(family_pick.clone());
-                    s.settings.candidate_font_path = None;
-                    s.save_and_broadcast();
-                },
-            ),
+        list
+    } else {
+        el().h(0.0)
+    };
+    let private_label = match (&s.settings.candidate_font, &s.settings.candidate_font_path) {
+        (Some(family), Some(path)) => Some(format!("当前第三方字体：{family}  ·  {path}")),
+        _ => None,
+    };
+    let mut font_card = col()
+        .w_full()
+        .gap(9.0)
+        .child(section("候选窗字体"))
+        .child(hint("从系统已安装字体选择，或导入第三方字体。导入会把字体文件复制到 Imee 安装目录的 fonts\\，原文件不变；不会安装到系统字体目录。设置即时持久化，当前可见候选窗立即由独立宿主重绘。"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(font_picker_toggle)
+                .child(
+                    text_input(&s.font_filter_edit, label_style(13.5, 400.0))
+                        .key("font-filter")
+                        .label("查找系统字体")
+                        .w(180.0)
+                        .h(36.0)
+                        .single_line()
+                        .padding(9.0)
+                        .radius(8.0)
+                        .fill(c("#fbf8f3"))
+                        .color(ink())
+                        .placeholder("查找系统字体…", muted())
+                        .on_edit(|s: &mut App| &mut s.font_filter_edit)
+                        .on_input_change(sync_input),
+                )
+                .child(button("font-import", "从字体文件导入…").on_press(
+                    |s: &mut App, _tx: &mut Tx| {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("选择要复制到 Imee 的字体文件")
+                            .add_filter("OpenType / TrueType 字体", &["ttf", "otf", "ttc", "otc"])
+                            .pick_file()
+                        {
+                            let install_dir = std::env::current_exe()
+                                .ok()
+                                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                                .unwrap_or_else(|| s.paths.home.clone());
+                            match imee_fonts::import_private_font(&path, &install_dir) {
+                                Ok((dest, family)) => {
+                                    if !s.font_choices.iter().any(|known| known == &family) {
+                                        s.font_choices.push(family.clone());
+                                    }
+                                    s.toast = Some((
+                                        format!(
+                                            "已复制字体「{family}」到 {}；当前可见候选窗会立即重绘。",
+                                            dest.display()
+                                        ),
+                                        true,
+                                    ));
+                                    s.settings.candidate_font = Some(family);
+                                    s.settings.candidate_font_path = Some(dest.display().to_string());
+                                    s.font_picker_open = false;
+                                    s.save_and_broadcast();
+                                }
+                                Err(error) => {
+                                    s.toast = Some((format!("导入字体失败：{error}"), false));
+                                }
+                            }
+                        }
+                    },
+                )),
+        );
+    if !matching_fonts.is_empty() || needle.is_empty() {
+        font_card = font_card.child(font_picker);
+    } else {
+        font_card = font_card.child(hint(format!("没有匹配「{}」的系统字体。", s.font_filter)));
+    }
+    if let Some(label) = private_label {
+        font_card = font_card.child(
+            text(label)
+                .font(label_style(11.0, 550.0))
+                .color(accent())
+                .wrap(),
         );
     }
+    font_card = font_card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                row().w_fit().px(9.0).py(5.0).radius(4.0).fill(bg()).child(
+                    text("Control+grave")
+                        .font(label_style(12.0, 650.0).mono())
+                        .color(accent()),
+                ),
+            )
+            .child(
+                text("即 Ctrl + `；也可随时右键候选窗打开菜单。")
+                    .font(label_style(11.5, 400.0))
+                    .color(muted()),
+            ),
+    );
     let mut content = col()
         .w_full()
         .gap(14.0)
@@ -1337,7 +1617,7 @@ fn appearance_page(s: &App) -> El {
                 .child(el().h(4.0))
                 .child(section("候选窗大小（所有窗口统一）"))
                 .child(scale_row)
-                .child(hint("100% 为统一的紧凑物理像素基准（正文 22px、注释 12.5px）；范围为 80%–140%，步进 5%。保存后正在显示的独立候选窗立即按相同比例重排。"))
+                .child(hint("100% 为统一的紧凑物理像素基准（正文 22px、注释 12.5px）；这里只使用你的全局缩放，不再因某个窗口是 150% DPI 而隐性放大。调整保存后，正在显示的独立候选窗会立即按相同比例重排，其余已迁移窗口共享同一设置。"))
                 .child(
                     check("show-comments", "在候选中显示万象注释（读音、辅助码等由方案返回的 comment）", s.settings.show_comments).on_press(|s: &mut App, _tx: &mut Tx| {
                         s.settings.show_comments = !s.settings.show_comments;
@@ -1349,49 +1629,19 @@ fn appearance_page(s: &App) -> El {
             col()
                 .w_full()
                 .gap(9.0)
-                .child(section("候选窗字体"))
-                .child(hint("从系统已安装字体选择。候选窗口由独立 Win32 宿主使用真实字体绘制；下方为 Rune 界面中的配色、字号与注释预览。"))
-                .child(text(format!("当前字体：{current_face}")).font(label_style(13.0, 550.0)).color(ink()))
+                .child(section("输入体验预览"))
                 .child(preview)
                 .child(
-                    row()
+                    text(s.preview_font_info.clone())
+                        .key("preview-font-info")
+                        .font(label_style(11.5, 450.0))
+                        .color(if s.preview_font_ok { green() } else { amber() })
                         .w_full()
-                        .gap(8.0)
-                        .child(
-                            text_input(&s.font_filter_edit, label_style(13.5, 400.0))
-                                .key("font-filter")
-                                .label("查找系统字体")
-                                .w(260.0)
-                                .h(38.0)
-                                .single_line()
-                                .padding(10.0)
-                                .radius(8.0)
-                                .fill(c("#fbf8f3"))
-                                .color(ink())
-                                .placeholder("查找系统字体…", muted())
-                                .on_edit(|s: &mut App| &mut s.font_filter_edit)
-                                .on_input_change(sync_input),
-                        )
-                        .child(button("font-default", "恢复默认 Microsoft YaHei UI").on_press(|s: &mut App, _tx: &mut Tx| {
-                            s.settings.candidate_font = None;
-                            s.settings.candidate_font_path = None;
-                            s.save_and_broadcast();
-                        })),
-                ),
+                        .wrap(),
+                )
+                .child(hint("提示：候选预览直接加载上方选择的真实字体文件；界面导航仍使用清晰的固定 UI 字体。配色、大小、注释与字体保存在统一设置中，独立宿主自行读取并在保存后重绘可见候选窗。仍加载旧内嵌渲染器的程序需正常重启一次完成迁移。")),
         ));
-    if shown >= 14 && !s.font_choices.is_empty() {
-        content = content.child(hint(format!(
-            "仅显示前 14 个匹配字体（系统共 {} 个）；输入名称可缩小范围。",
-            s.font_choices.len()
-        )));
-    }
-    content.child(panel(
-        col()
-            .w_full()
-            .gap(7.0)
-            .child(section("候选字体预览"))
-            .child(fonts),
-    ))
+    content.child(panel(font_card))
 }
 
 fn voice_page(s: &App) -> El {
@@ -1991,4 +2241,205 @@ pub(super) fn run() {
         .init(App::new)
         .on_key_capture(on_key_capture)
         .run();
+}
+
+#[cfg(test)]
+mod rune_headless_tests {
+    //! Agent-friendly UI regressions. These are ordinary `cargo test` tests:
+    //! no desktop window, foreground focus, OS screenshot, or real user home.
+    //! Rune lays out the production view, synthesizes pointer/keyboard input,
+    //! runs the production poll hook, and exposes observable state + disk.
+
+    use super::*;
+
+    const WIDTH: f32 = 1100.0;
+    const HEIGHT: f32 = 1400.0;
+
+    fn isolated_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().expect("temp home");
+        let paths = AppPaths::new(dir.path().join("imee-home"));
+        let settings = Settings {
+            // Never inspect or touch the machine's real Wanxiang checkout.
+            wanxiang_path: Some(dir.path().join("no-wanxiang-here")),
+            candidate_font: None,
+            candidate_font_path: None,
+            ..Settings::default()
+        };
+        paths
+            .save_settings(&settings)
+            .expect("seed isolated settings");
+        let mut app = App::new_for(paths);
+        app.path_edit = TextEdit::new(app.path_text.clone());
+        (dir, app)
+    }
+
+    fn spec() -> AppSpec<App> {
+        let mut spec = AppSpec::<App>::new(
+            "Imee settings test",
+            (WIDTH, HEIGHT),
+            || unreachable!(),
+            view,
+        );
+        spec.poll = Some(rune_poll);
+        spec
+    }
+
+    fn runtime(app: App) -> rune::Runtime<App> {
+        let mut rt = rune::App::new(spec())
+            .init(move || app)
+            .on_key_capture(on_key_capture)
+            .headless_runtime((WIDTH, HEIGHT), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn persisted(rt: &rune::Runtime<App>) -> Settings {
+        serde_json::from_str(&std::fs::read_to_string(&rt.state.paths.settings).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn all_pages_and_sidebar_navigation_render_without_a_desktop_window() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Library;
+        let mut rt = runtime(app);
+        assert!(rt.find("settings-sidebar").is_some());
+        assert!(rt.find("settings-main").is_some());
+        for (key, page, marker) in [
+            ("nav-01", Page::General, "general-capslock"),
+            ("nav-02", Page::Library, "library-path"),
+            ("nav-03", Page::Menus, "menus-usage"),
+            ("nav-04", Page::Appearance, "candidate-preview"),
+            ("nav-05", Page::Voice, "voice-enabled"),
+            ("nav-06", Page::Ai, "ai-provider-local"),
+            ("nav-07", Page::Diagnostics, "diag-refresh"),
+        ] {
+            rt.click(key);
+            assert_eq!(rt.state.page, page, "{key} must select {page:?}");
+            assert!(
+                rt.find(marker).is_some(),
+                "{marker} must render on {page:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_font_preview_loads_a_real_system_font_and_filters_picker() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        // The first poll resolved Microsoft YaHei UI from the real system files.
+        assert!(rt.state.preview_font_ok, "{}", rt.state.preview_font_info);
+        assert!(
+            rt.state
+                .preview_font_info
+                .starts_with("预览字体：Microsoft YaHei UI · ")
+        );
+        assert!(rt.state.preview_font_family.is_some());
+        rt.click("font-picker-toggle");
+        assert!(rt.state.font_picker_open);
+        rt.click("font-filter");
+        rt.paste("Consolas");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.font_filter, "Consolas");
+        assert_eq!(rt.state.font_filter_edit.text, "Consolas");
+        assert!(rt.find("font-choice-0").is_some(), "Consolas choice");
+        rt.click("font-choice-0");
+        assert_eq!(
+            rt.state.settings.candidate_font.as_deref(),
+            Some("Consolas")
+        );
+        assert!(rt.state.settings.candidate_font_path.is_none());
+        assert!(!rt.state.font_picker_open);
+        rt.frame(1.0 / 60.0);
+        let saved = persisted(&rt);
+        assert_eq!(saved.candidate_font.as_deref(), Some("Consolas"));
+        assert!(
+            rt.state.preview_font_info.contains("Consolas"),
+            "{}",
+            rt.state.preview_font_info
+        );
+        assert!(rt.state.preview_font_ok);
+    }
+
+    #[test]
+    fn private_font_file_is_registered_for_preview_and_missing_file_falls_back() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let system_font = imee_fonts::resolve_system_font_file("Consolas")
+            .expect("Windows test host has Consolas");
+        let copy = app.paths.home.join("imported-consolas.ttf");
+        std::fs::create_dir_all(&app.paths.home).unwrap();
+        std::fs::copy(&system_font, &copy).unwrap();
+        app.settings.candidate_font = Some("Consolas".into());
+        app.settings.candidate_font_path = Some(copy.display().to_string());
+        let mut rt = runtime(app);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.preview_font_ok, "{}", rt.state.preview_font_info);
+        assert!(rt.state.preview_font_info.contains("imported-consolas.ttf"));
+        // A subsequently selected missing private face must not keep showing
+        // the previous successful face.
+        rt.state.settings.candidate_font_path = Some(
+            rt.state
+                .paths
+                .home
+                .join("not-there.ttf")
+                .display()
+                .to_string(),
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.preview_font_ok);
+        assert!(rt.state.preview_font_family.is_none());
+        assert!(rt.state.preview_font_info.contains("暂不可用"));
+        assert!(
+            rt.state
+                .preview_font_info
+                .contains("候选文字已回退到界面字体")
+        );
+    }
+
+    #[test]
+    fn appearance_controls_persist_scale_and_comments_and_preview_honours_them() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        rt.click("scale-up");
+        assert!((rt.state.settings.candidate_scale - 1.05).abs() < 0.001);
+        rt.click("scale-down");
+        rt.click("scale-down");
+        assert!((rt.state.settings.candidate_scale - 0.95).abs() < 0.001);
+        rt.click("show-comments");
+        assert!(!rt.state.settings.show_comments);
+        rt.frame(1.0 / 60.0);
+        let saved = persisted(&rt);
+        assert!((saved.candidate_scale - 0.95).abs() < 0.001);
+        assert!(!saved.show_comments);
+        assert!(rt.find("candidate-preview").is_some());
+    }
+
+    #[test]
+    fn ai_provider_temperature_and_remote_fields_update_through_rune_editors() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Ai;
+        let mut rt = runtime(app);
+        rt.click("ai-temp-up");
+        rt.click("ai-temp-up");
+        assert!((rt.state.settings.ai.temperature - 0.45).abs() < 0.001);
+        rt.click("ai-provider-remote");
+        assert_eq!(rt.state.settings.ai.provider, "openai");
+        // Text editing goes through Rune's real TextEdit and syncs to settings.
+        rt.click("ai-remote-model");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        rt.paste("-v2");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.ai_remote_model_edit.text, "deepseek-chat-v2");
+        assert_eq!(rt.state.settings.ai.remote_model, "deepseek-chat-v2");
+        let saved = persisted(&rt);
+        assert_eq!(saved.ai.provider, "openai");
+        assert!((saved.ai.temperature - 0.45).abs() < 0.001);
+    }
 }

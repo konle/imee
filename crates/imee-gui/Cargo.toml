@@ -17,3 +17,6 @@ windows.workspace = true
 # Rune UI runtime (anomalyco/rune, pinned in the workspace manifest).
 rune.workspace = true
 rfd = "0.15"
+
+[dev-dependencies]
+tempfile = "3"
