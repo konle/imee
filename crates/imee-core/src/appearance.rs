@@ -9,6 +9,7 @@
 use crate::config::{AppPaths, Settings};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// The renderer understands a host-owned appearance snapshot. Older shims do
 /// not send this field; new renderers still load the snapshot directly from
@@ -227,6 +228,158 @@ impl CommentLayout {
     }
 }
 
+/// Background material for a candidate theme. Images are local managed
+/// assets; no network URLs or scripts are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundKind {
+    #[default]
+    Solid,
+    Image,
+    Wallpaper,
+    /// Optional system-backed frosted material. The host attempts native
+    /// acrylic/glass and always falls back safely (opaque theme colour when
+    /// transparency is unavailable).
+    Acrylic,
+}
+
+impl BackgroundKind {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "image" | "picture" => Self::Image,
+            "wallpaper" | "desktop" => Self::Wallpaper,
+            "acrylic" | "glass" | "frosted" => Self::Acrylic,
+            _ => Self::Solid,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Image => "image",
+            Self::Wallpaper => "wallpaper",
+            Self::Acrylic => "acrylic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundFit {
+    #[default]
+    Cover,
+    Contain,
+    Tile,
+}
+
+impl BackgroundFit {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "contain" | "fit" => Self::Contain,
+            "tile" | "repeat" => Self::Tile,
+            _ => Self::Cover,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Tile => "tile",
+        }
+    }
+}
+
+/// Background-and-texture tokens attached to a theme.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeBackground {
+    pub kind: BackgroundKind,
+    /// Safe managed file name under `<home>/themes/backgrounds/`, never an
+    /// absolute path, URL or traversal string.
+    pub image: Option<String>,
+    pub fit: BackgroundFit,
+    /// Image contribution over the theme base colour (0 = hidden, 1 = full).
+    pub opacity: f32,
+    /// Pre-render blur strength in logical pixels (0–24). Blur is computed
+    /// into the cached backdrop, never during per-key painting.
+    pub blur: f32,
+    /// Theme-colour scrim opacity over the image (0–0.95).
+    pub tint: f32,
+    pub tint_color: Option<Rgb>,
+    /// Raise the scrim automatically when the image's mean luminance would
+    /// otherwise threaten text contrast. High contrast always disables images.
+    pub auto_readability: bool,
+}
+
+impl Default for ThemeBackground {
+    fn default() -> Self {
+        Self {
+            kind: BackgroundKind::Solid,
+            image: None,
+            fit: BackgroundFit::Cover,
+            opacity: 0.82,
+            blur: 0.0,
+            tint: 0.58,
+            tint_color: None,
+            auto_readability: true,
+        }
+    }
+}
+
+impl ThemeBackground {
+    pub fn acrylic() -> Self {
+        Self {
+            kind: BackgroundKind::Acrylic,
+            blur: 18.0,
+            tint: 0.30,
+            opacity: 1.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.image = self.image.and_then(|name| clean_asset_name(&name));
+        if self.kind == BackgroundKind::Image && self.image.is_none() {
+            self.kind = BackgroundKind::Solid;
+        }
+        self.fit = BackgroundFit::parse(self.fit.as_str());
+        self.opacity = clamp_finite(self.opacity, 0.0, 1.0, 0.82);
+        self.blur = clamp_finite(self.blur, 0.0, 24.0, 0.0);
+        self.tint = clamp_finite(self.tint, 0.0, 0.95, 0.58);
+        if self.auto_readability
+            && matches!(self.kind, BackgroundKind::Image | BackgroundKind::Wallpaper)
+        {
+            self.tint = self.tint.max(0.25);
+        }
+        self
+    }
+}
+
+/// Only a single portable filename is ever accepted from theme files.
+pub fn clean_asset_name(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 96
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".bmp")
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 /// Layer 1: colours. All fields are opaque sRGB; the separate shape opacity is
 /// applied to the whole candidate window, never only to text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +437,9 @@ pub struct ThemeSpec {
     pub palette: ThemePalette,
     pub shape: ThemeShape,
     pub typography: ThemeTypography,
+    /// Optional background material; absent in older exported themes = solid.
+    #[serde(default)]
+    pub background: ThemeBackground,
 }
 
 impl ThemeSpec {
@@ -311,6 +467,7 @@ impl ThemeSpec {
         out.typography.candidate_weight = out.typography.candidate_weight.clamp(300, 800);
         out.typography.preedit_weight = out.typography.preedit_weight.clamp(300, 800);
         out.typography.comment_weight = out.typography.comment_weight.clamp(300, 700);
+        out.background = out.background.normalized();
         out
     }
 
@@ -345,6 +502,16 @@ impl ThemeSpec {
         }
         if self.palette.bg == self.palette.text {
             return Err("背景色与正文色完全相同，主题不可读".into());
+        }
+        if self.background.kind == BackgroundKind::Image
+            && self
+                .background
+                .image
+                .as_deref()
+                .and_then(clean_asset_name)
+                .is_none()
+        {
+            return Err("主题背景为图片，但缺少合法的受管背景资源文件名".into());
         }
         Ok(self.normalized())
     }
@@ -498,6 +665,95 @@ impl ResolvedTheme {
     }
 }
 
+/// Effective background after system policy and asset availability checks.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackdropSource {
+    Solid,
+    Image(PathBuf),
+    Wallpaper(PathBuf),
+    Acrylic,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedBackdrop {
+    pub source: BackdropSource,
+    pub fit: BackgroundFit,
+    pub opacity: f32,
+    pub blur: f32,
+    pub tint: f32,
+    pub tint_color: Rgb,
+    pub auto_readability: bool,
+    pub fallback_reason: Option<String>,
+}
+
+impl ResolvedBackdrop {
+    pub fn is_solid(&self) -> bool {
+        matches!(self.source, BackdropSource::Solid)
+    }
+    pub fn is_acrylic(&self) -> bool {
+        matches!(self.source, BackdropSource::Acrylic)
+    }
+    pub fn is_image_based(&self) -> bool {
+        matches!(
+            self.source,
+            BackdropSource::Image(_) | BackdropSource::Wallpaper(_)
+        )
+    }
+}
+
+/// Resolve per-theme background material without touching pixels. Handles
+/// missing files, high contrast and reduced-transparency policy; pixel
+/// composition lives in [`crate::background`].
+pub fn resolve_backdrop(theme: &ResolvedTheme, paths: &AppPaths) -> ResolvedBackdrop {
+    let p = &theme.spec.palette;
+    let mut bg = theme.spec.background.clone().normalized();
+    let mut fallback_reason = None;
+    let mut source = BackdropSource::Solid;
+    if theme.high_contrast {
+        fallback_reason = Some("高对比模式已停用背景图片与透明材质".into());
+    } else {
+        match bg.kind {
+            BackgroundKind::Solid => {}
+            BackgroundKind::Acrylic => {
+                if theme.transparency_allowed {
+                    source = BackdropSource::Acrylic;
+                } else {
+                    fallback_reason = Some("当前远程桌面/减透明环境已降级为实色".into());
+                }
+            }
+            BackgroundKind::Image => {
+                let path = bg
+                    .image
+                    .as_ref()
+                    .map(|name| paths.home.join("themes").join("backgrounds").join(name));
+                if let Some(path) = path.filter(|path| path.is_file()) {
+                    source = BackdropSource::Image(path);
+                } else {
+                    fallback_reason = Some("背景图片资源不存在，已回退到主题底色".into());
+                }
+            }
+            BackgroundKind::Wallpaper => {
+                if let Some(path) = crate::background::current_wallpaper_path() {
+                    source = BackdropSource::Wallpaper(path);
+                } else {
+                    fallback_reason = Some("未找到当前桌面壁纸，已回退到主题底色".into());
+                }
+            }
+        }
+    }
+    let reduced = !theme.transparency_allowed;
+    ResolvedBackdrop {
+        source,
+        fit: bg.fit,
+        opacity: bg.opacity,
+        blur: if reduced { 0.0 } else { bg.blur },
+        tint: bg.tint,
+        tint_color: bg.tint_color.unwrap_or(p.bg),
+        auto_readability: bg.auto_readability,
+        fallback_reason,
+    }
+}
+
 /// Compact literal helper used only by the curated built-in table below.
 fn theme(
     id: &str,
@@ -575,6 +831,11 @@ fn theme(
             candidate_weight: if pixel { 700 } else { 600 },
             preedit_weight: 600,
             comment_weight: 400,
+        },
+        background: if glass {
+            ThemeBackground::acrylic()
+        } else {
+            ThemeBackground::default()
         },
     }
 }
@@ -890,7 +1151,8 @@ pub fn resolve_theme(settings: &ThemeSettings, system: SystemAppearance) -> Reso
             spec.palette.on_accent = contrast_ink(accent);
         }
     }
-    let transparency_allowed = !system.reduce_transparency && spec.style == ThemeStyle::Glass;
+    let high_contrast = settings.force_high_contrast || system.high_contrast;
+    let transparency_allowed = !system.reduce_transparency && !high_contrast;
     if !transparency_allowed && spec.style == ThemeStyle::Glass {
         // Fallback stays visually glassy via soft surfaces, but is fully
         // opaque so RDP/remote desktops and reduced-transparency users never
@@ -903,7 +1165,7 @@ pub fn resolve_theme(settings: &ThemeSettings, system: SystemAppearance) -> Reso
         auto_scheme: used_auto,
         system_accent: settings.follow_accent
             && !(settings.force_high_contrast || system.high_contrast),
-        high_contrast: settings.force_high_contrast || system.high_contrast,
+        high_contrast,
         transparency_allowed,
         layout: CandidateLayoutMode::parse(&settings.layout),
         density: CandidateDensity::parse(&settings.density),

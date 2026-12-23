@@ -5,6 +5,7 @@ pub mod ai;
 pub mod ai_health;
 pub mod anchor;
 pub mod appearance;
+pub mod background;
 #[cfg(windows)]
 pub mod brand_icon;
 pub mod catalog;
