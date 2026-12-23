@@ -18,7 +18,7 @@ $cargoArgs = @()
 if ($Offline) { $cargoArgs += "--offline" }
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { throw "Could not read the workspace version" }
-if (-not $PreviewVersion) { $PreviewVersion = "$version-rune.6" }
+if (-not $PreviewVersion) { $PreviewVersion = "$version-rune.1" }
 Write-Host "Building Imee $version Rune preview $PreviewVersion (release) ..."
 cargo build --workspace --release @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "release cargo build failed" }
