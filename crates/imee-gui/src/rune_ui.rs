@@ -4675,4 +4675,40 @@ mod rune_headless_tests {
         assert_eq!(spec2.palette.bg.hex(), "#123456");
         assert!(rt.find("theme-editor-notice").is_some());
     }
+
+    #[test]
+    fn theme_preview_footer_matches_native_alignment_contract() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        let (preview, _) = rt.presented("candidate-preview").expect("preview visible");
+        let center = preview[0] + preview[2] * 0.5;
+        // Default: pagination on, hints off -> pagination stays at bottom-left.
+        let (page, _) = rt
+            .presented("preview-pagination")
+            .expect("pagination preview visible");
+        assert!(
+            page[0] < center,
+            "pagination must be left-anchored: {page:?}"
+        );
+        assert!(rt.find("preview-hints").is_none());
+
+        // Both on -> pagination left, hints right, just like the GDI host.
+        rt.click("theme-show-hints");
+        rt.frame(1.0 / 60.0);
+        let (page, _) = rt.presented("preview-pagination").unwrap();
+        let (hints, _) = rt
+            .presented("preview-hints")
+            .expect("hints preview visible");
+        assert!(page[0] < center);
+        assert!(hints[0] > center, "hints must be right-anchored: {hints:?}");
+        assert!(page[0] + page[2] < hints[0]);
+
+        // Hints only -> still right-anchored; pagination must not be right.
+        rt.click("theme-show-pagination");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("preview-pagination").is_none());
+        let (hints, _) = rt.presented("preview-hints").unwrap();
+        assert!(hints[0] > center, "hints-only must remain right-anchored");
+    }
 }

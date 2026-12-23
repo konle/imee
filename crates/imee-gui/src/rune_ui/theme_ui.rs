@@ -778,18 +778,14 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     }
     out = out.child(body);
     if res.show_hints || res.show_pagination {
-        let mut footer = row().w_full().justify_between().items_center().child(
-            text(if res.show_hints {
-                "↑↓ 选择 · 空格上屏 · Esc 取消"
-            } else {
-                ""
-            })
-            .font(style_fn((ty.comment_size - 1.0).max(9.0) * scale, 500.0))
-            .color(rgb_color(p.muted)),
-        );
+        // Shared footer contract with the GDI host: pagination is always
+        // anchored left and hints always right. A flexible spacer keeps hints
+        // right when pagination is off; pagination alone must stay left.
+        let mut footer = row().w_full().items_center();
         if res.show_pagination {
             footer = footer.child(
                 row()
+                    .key("preview-pagination")
                     .w_fit()
                     .gap(6.0)
                     .items_center()
@@ -808,6 +804,14 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                             .font(style_fn(ty.label_size * scale, 700.0))
                             .color(rgb_color(p.accent)),
                     ),
+            );
+        }
+        if res.show_hints {
+            footer = footer.child(el().grow(1.0)).child(
+                text("↑↓ 选择 · 空格上屏 · Esc 取消")
+                    .key("preview-hints")
+                    .font(style_fn((ty.comment_size - 1.0).max(9.0) * scale, 500.0))
+                    .color(rgb_color(p.muted)),
             );
         }
         out = out.child(footer);
