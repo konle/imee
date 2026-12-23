@@ -1087,15 +1087,20 @@ namespace ImeeSetup
             string aiHost = Path.Combine(cfg.InstallDir, "imee-ai-host.exe");
             string uiHost = Path.Combine(cfg.InstallDir, "imee-ui-host.exe");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Imee");
-            // Stop our own previous GUI/engine in the chosen folder so their
-            // executables can be replaced. Graceful engine shutdown first.
-            if (File.Exists(cli))
+            // Upgrade path: first retire the previous installation's
+            // registration and supervisors, then replace its binaries. User
+            // data, settings, models and the Wanxiang source are preserved.
+            // Removing the TSF profile first also avoids leaving a stale
+            // registration if payload extraction or registration later fails.
+            bool existingInstallation = File.Exists(gui) || File.Exists(engine) || File.Exists(cli) || File.Exists(tray);
+            if (existingInstallation)
             {
-                Report("停止旧的引擎服务", 3);
-                CliResult old = RunCli(cli, "stop", null, 12000);
-                if (old.ExitCode == 0) LogLine("已停止该目录下先前启动的引擎。");
+                string previousVersion = "";
+                try { previousVersion = FileVersionInfo.GetVersionInfo(gui).FileVersion ?? ""; } catch { }
+                Report("检测到已安装的旧版本，准备升级", 3);
+                LogLine("检测到现有 Imee" + (String.IsNullOrEmpty(previousVersion) ? "" : " " + previousVersion) + "，先停止并注销旧组件，再安装新版本；保留个人设置与词库。");
+                QuiesceExistingInstall(cfg.InstallDir);
             }
-            StopOldProcesses(cfg.InstallDir);
 #if DEV_PREVIEW
             if (previewMode)
             {
@@ -1197,38 +1202,97 @@ namespace ImeeSetup
             return outcome;
         }
 
-        /// <summary>Close only processes loaded from this exact installation directory.</summary>
-        private void StopOldProcesses(string installDir)
+        private static readonly string[] ManagedProcessNames = new string[] { "imee-tray", "imee-ai-host", "imee-voice-worker", "imee-ui-host", "imee", "imee-engine" };
+
+        private static bool IsProcessFromDirectory(Process p, string target, string processName)
         {
-            string target = Path.GetFullPath(installDir).TrimEnd('\\');
-            foreach (string processName in new string[] { "imee", "imee-engine", "imee-tray", "imee-ui-host", "imee-voice-worker", "imee-ai-host" })
+            try
+            {
+                if (p.HasExited) return false;
+                string module = p.MainModule.FileName;
+                return String.Equals(Path.GetFullPath(module), Path.Combine(target, processName + ".exe"), StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        private static bool HasManagedProcesses(string target)
+        {
+            foreach (string processName in ManagedProcessNames)
             {
                 foreach (Process p in Process.GetProcessesByName(processName))
                 {
-                    try
-                    {
-                        string module = p.MainModule.FileName;
-                        if (!String.Equals(Path.GetFullPath(module), Path.Combine(target, processName + ".exe"), StringComparison.OrdinalIgnoreCase)) continue;
-                        if (processName == "imee")
-                        {
-                            LogLine("关闭正在运行的旧 Imee 设置窗口…");
-                            try { p.CloseMainWindow(); } catch { }
-                            if (!p.WaitForExit(2500))
-                            {
-                                try { p.Kill(); p.WaitForExit(2500); } catch { }
-                            }
-                        }
-                        else
-                        {
-                            if (!p.HasExited)
-                            {
-                                // Old CLI stop normally already handled this.
-                                if (!p.WaitForExit(1500)) { try { p.Kill(); p.WaitForExit(2000); } catch { } }
-                            }
-                        }
-                    }
-                    catch { }
+                    if (IsProcessFromDirectory(p, target, processName)) return true;
                 }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Stop one exact installed generation. The tray is the supervisor
+        /// that restarts the engine/AI; it must be stopped before its children.
+        /// Matching by executable path keeps unrelated processes untouched.
+        /// </summary>
+        private bool StopMatchingProcesses(string target, string processName)
+        {
+            bool stoppedAny = false;
+            foreach (Process p in Process.GetProcessesByName(processName))
+            {
+                if (!IsProcessFromDirectory(p, target, processName)) continue;
+                try
+                {
+                    if (processName == "imee")
+                    {
+                        LogLine("关闭正在运行的旧 Imee 设置窗口…");
+                        try { p.CloseMainWindow(); } catch { }
+                        if (!p.WaitForExit(2500)) { p.Kill(); p.WaitForExit(2500); }
+                    }
+                    else if (processName == "imee-engine")
+                    {
+                        // CLI stop has already been attempted; give a final
+                        // grace period before terminating a leftover process.
+                        if (!p.WaitForExit(2500)) { p.Kill(); p.WaitForExit(2500); }
+                    }
+                    else
+                    {
+                        if (!p.WaitForExit(800)) { p.Kill(); p.WaitForExit(2500); }
+                    }
+                    stoppedAny = true;
+                }
+                catch { }
+            }
+            return stoppedAny;
+        }
+
+        /// <summary>
+        /// Upgrade preflight: detect the existing generation, stop tray first,
+        /// stop its engine, terminate remaining old helpers, wait until every
+        /// matched process has exited, then unregister the old TSF/COM state.
+        /// Never removes user data or the Wanxiang source.
+        /// </summary>
+        private void QuiesceExistingInstall(string installDir)
+        {
+            string target = Path.GetFullPath(installDir).TrimEnd('\\');
+            string cli = Path.Combine(target, "imee-cli.exe");
+            if (StopMatchingProcesses(target, "imee-tray")) LogLine("已停止旧托盘监督进程。");
+            if (File.Exists(cli))
+            {
+                CliResult old = RunCli(cli, "stop", null, 12000);
+                if (old.ExitCode == 0) LogLine("已请求旧引擎优雅退出。");
+            }
+            foreach (string processName in ManagedProcessNames)
+            {
+                StopMatchingProcesses(target, processName);
+            }
+            for (int attempt = 0; attempt < 40 && HasManagedProcesses(target); attempt++) Thread.Sleep(100);
+            if (HasManagedProcesses(target))
+                throw new InvalidOperationException("旧版 Imee 的后台进程仍在运行，无法安全替换程序文件。请关闭正在运行的 Imee 设置窗口后重试。");
+            LogLine("已停止该目录下先前启动的全部旧进程。");
+            if (File.Exists(cli))
+            {
+                Report("注销旧版输入法组件（保留个人数据）", 3);
+                CliResult removal = RunCli(cli, "unregister-tsf", null, 30000);
+                if (removal.ExitCode != 0) LogLine("旧版注销返回非零状态，将继续覆盖安装并重新登记。" + Tail(removal.All, 400));
+                else LogLine("已注销旧版 TSF 组件；个人设置、词库、模型与日志均保留。");
             }
         }
 
