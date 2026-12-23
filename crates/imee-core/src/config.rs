@@ -16,6 +16,9 @@ pub struct Settings {
     pub enabled_schemas: Option<Vec<String>>,
     /// Candidate window palette: "ink" (warm paper), "midnight" (dark), "jade" (green).
     pub palette: String,
+    /// Full appearance/theme contract. `None` keeps compatibility with 0.14.x
+    /// settings files and migrates from `palette` without changing their look.
+    pub theme: Option<crate::appearance::ThemeSettings>,
     /// Accent used by the settings app: "auto", "light" or "dark".
     pub appearance: String,
     pub show_comments: bool,
@@ -156,6 +159,7 @@ impl Default for Settings {
             shared_data_dir: None,
             enabled_schemas: None,
             palette: "ink".into(),
+            theme: Some(crate::appearance::ThemeSettings::default()),
             appearance: "light".into(),
             show_comments: true,
             menu_hotkey: "Control+grave".into(),
@@ -166,6 +170,15 @@ impl Default for Settings {
             general: GeneralSettings::default(),
             ai: AiSettings::default(),
         }
+    }
+}
+
+impl Settings {
+    /// Full theme settings including migration from the legacy palette field.
+    pub fn effective_theme_settings(&self) -> crate::appearance::ThemeSettings {
+        self.theme
+            .clone()
+            .unwrap_or_else(|| crate::appearance::ThemeSettings::from_legacy_palette(&self.palette))
     }
 }
 

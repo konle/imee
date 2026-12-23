@@ -350,12 +350,15 @@ fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
     // Typed RenderState values are solely a rolling-upgrade fallback when the
     // settings file does not exist yet.
     let appearance = appearance_from_disk(&inner).unwrap_or_else(|| {
+        let legacy_theme =
+            imee_core::appearance::ThemeSettings::from_legacy_palette(&render.palette);
         RuntimeAppearance {
             palette: render.palette,
             candidate_scale: render.scale,
             show_comments: render.show_comments,
             candidate_font: render.candidate_font,
             candidate_font_path: render.candidate_font_path,
+            theme: legacy_theme,
         }
         .normalized()
     });
