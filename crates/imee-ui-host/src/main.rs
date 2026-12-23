@@ -9,8 +9,8 @@ mod window;
 
 use imee_core::anchor::{AnchorPolicy, AnchorSource, UiPoint};
 use imee_core::appearance::{
-    ResolvedTheme, RuntimeAppearance, detect_system_appearance, load_render_appearance,
-    resolve_theme, settings_changed_message_id,
+    ResolvedBackdrop, ResolvedTheme, RuntimeAppearance, detect_system_appearance,
+    load_render_appearance, resolve_backdrop, resolve_theme, settings_changed_message_id,
 };
 use imee_core::config::AppPaths;
 use imee_core::protocol::{EngineSnapshot, MenuModel};
@@ -213,6 +213,11 @@ pub struct UiState {
     /// candidate and menu painters read their colours/shape/typography from
     /// this snapshot, so a settings broadcast re-themes every native surface.
     pub theme: ResolvedTheme,
+    /// Environment-resolved candidate background material (solid / image /
+    /// wallpaper / acrylic). Menus keep using the plain theme palette.
+    pub backdrop: ResolvedBackdrop,
+    /// Cached candidate background pixels for the last rendered size/theme.
+    pub candidate_backdrop: Option<window::CandidateBackdropCache>,
     pub weak_self: Weak<RefCell<UiState>>,
     pub snapshot: EngineSnapshot,
     pub menu: Option<MenuModel>,
@@ -326,8 +331,16 @@ fn register_private_font(path: &str) -> bool {
 fn set_appearance(inner: &mut UiState, appearance: RuntimeAppearance) {
     let appearance = appearance.normalized();
     let resolved = resolve_theme(&appearance.theme, detect_system_appearance());
+    let backdrop = resolve_backdrop(&resolved, &inner.paths);
+    if backdrop != inner.backdrop {
+        // The pixels are also keyed by theme palette and size, but a changed
+        // material drops the old buffer immediately instead of holding it
+        // until the next candidate layout.
+        inner.candidate_backdrop = None;
+    }
     inner.palette = window::Palette::from_theme(&resolved);
     inner.theme = resolved;
+    inner.backdrop = backdrop;
     inner.candidate_scale = appearance.candidate_scale;
     inner.show_comments = appearance.show_comments;
     inner.candidate_font = appearance.candidate_font.clone();
@@ -583,11 +596,14 @@ fn main() {
         .filter(|path| register_private_font(path))
         .map(str::to_string);
     let initial_theme = resolve_theme(&initial.theme, detect_system_appearance());
+    let initial_backdrop = resolve_backdrop(&initial_theme, &paths);
     let state: Rc<RefCell<UiState>> = Rc::new_cyclic(|weak| {
         RefCell::new(UiState {
             paths: paths.clone(),
             palette: window::Palette::from_theme(&initial_theme),
             theme: initial_theme,
+            backdrop: initial_backdrop,
+            candidate_backdrop: None,
             candidate_scale: initial.candidate_scale,
             show_comments: initial.show_comments,
             candidate_font: initial.candidate_font.clone(),

@@ -3,9 +3,10 @@
 
 use crate::UiState;
 use imee_core::appearance::{
-    BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout, ResolvedTheme, Rgb,
-    SelectionStyle,
+    BackdropSource, BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout,
+    ResolvedBackdrop, ResolvedTheme, Rgb, SelectionStyle, ThemeStyle,
 };
+use imee_core::background::RenderedBackdrop;
 use imee_core::protocol::EngineSnapshot;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -18,13 +19,15 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
+    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    GetStockObject, GetTextExtentPoint32W, HALFTONE, HDC, HFONT, HGDIOBJ, HRGN, InvalidateRect,
+    NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SRCCOPY, SaveDC,
+    SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, SetWindowRgn,
+    StretchDIBits, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
@@ -34,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -533,14 +536,244 @@ fn footer_page_state(page_no: usize, is_last_page: bool) -> (bool, bool) {
     (page_no > 0, !is_last_page)
 }
 
-/// Whole-window alpha for the candidate popup. `None` means fully opaque (no
-/// `WS_EX_LAYERED`); `Some` is returned only while the core resolver says a
-/// glass theme is active and transparency is allowed.
-fn glass_alpha(theme: &ResolvedTheme) -> Option<u8> {
-    if !theme.glass_active() {
+/// Fallback window opacity for an Acrylic background on a non-Glass theme
+/// (a Classic theme whose background.kind was switched to Acrylic). Built-in
+/// Glass themes keep their own `shape.backdrop_opacity` (0.86).
+const ACRYLIC_FALLBACK_OPACITY: f32 = 0.86;
+
+/// Fixed render size for the blurred-wallpaper Acrylic fallback. Unlike real
+/// image backdrops (which are rendered at the exact candidate size), this
+/// preview sample is stretched to the panel so it can stay cached while
+/// candidate widths change from key to key.
+const ACRYLIC_PREVIEW_WIDTH: u32 = 512;
+const ACRYLIC_PREVIEW_HEIGHT: u32 = 256;
+
+/// `WINDOWCOMPOSITIONATTRIB` value for `ACCENT_POLICY`.
+const WCA_ACCENT_POLICY: i32 = 19;
+/// `ACCENT_STATE` values understood by `SetWindowCompositionAttribute`.
+const ACCENT_DISABLED: i32 = 0;
+const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
+
+/// Undocumented user32 `ACCENT_POLICY` (Win10 1803+ / Win11). Kept private and
+/// only passed through a dynamically resolved function pointer so the host
+/// still runs if the export disappears.
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: i32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: i32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackdropPaintMode {
+    Solid,
+    Image,
+    Acrylic,
+}
+
+/// What the host actually paints for the resolved backdrop.
+///
+/// The core resolver already turns high-contrast/graphics-unavailable Acrylic
+/// into `Solid`; the extra checks here are defensive (and make the policy pure
+/// and testable). Opaque image backgrounds remain allowed when the user only
+/// disabled transparency effects (RDP / IMEE_REDUCE_EFFECTS).
+fn backdrop_paint_mode(backdrop: &ResolvedBackdrop, theme: &ResolvedTheme) -> BackdropPaintMode {
+    match &backdrop.source {
+        BackdropSource::Image(_) | BackdropSource::Wallpaper(_) if !theme.high_contrast => {
+            BackdropPaintMode::Image
+        }
+        BackdropSource::Acrylic if theme.transparency_allowed && !theme.high_contrast => {
+            BackdropPaintMode::Acrylic
+        }
+        _ => BackdropPaintMode::Solid,
+    }
+}
+
+/// Alpha for the Acrylic fallback when no blurred wallpaper sample could be
+/// rendered (no wallpaper / decode failure): layered translucent theme colour.
+/// Glass themes keep their tuned `shape.backdrop_opacity`; other styles use the
+/// soft-glass default. Fully opaque (`1.0`) means no layered window.
+fn acrylic_window_alpha(theme: &ResolvedTheme) -> Option<u8> {
+    if !theme.transparency_allowed || theme.high_contrast {
         return None;
     }
-    Some((theme.spec.shape.backdrop_opacity.clamp(0.65, 1.0) * 255.0).round() as u8)
+    let opacity = if theme.spec.style == ThemeStyle::Glass {
+        theme.spec.shape.backdrop_opacity.clamp(0.65, 1.0)
+    } else {
+        ACRYLIC_FALLBACK_OPACITY
+    };
+    let alpha = (opacity * 255.0).round() as u8;
+    (alpha < 255).then_some(alpha)
+}
+
+/// Whole-window alpha for candidate painting.
+///
+/// Acrylic has two mutually exclusive fallbacks:
+/// * `preview_available == true`: the blurred wallpaper sample was rendered and
+///   is painted as an **opaque** background (`None`, `WS_EX_LAYERED` removed).
+///   Layering it as well would double-expose the live desktop behind the sample.
+/// * `preview_available == false`: no wallpaper/sample, so use layered alpha
+///   over the flat theme colour (`Some`).
+///
+/// Solid/Image backdrops, high contrast and reduced-transparency states are
+/// always opaque.
+fn window_alpha_for(
+    backdrop: &ResolvedBackdrop,
+    theme: &ResolvedTheme,
+    preview_available: bool,
+) -> Option<u8> {
+    match backdrop_paint_mode(backdrop, theme) {
+        BackdropPaintMode::Acrylic if !preview_available => acrylic_window_alpha(theme),
+        _ => None,
+    }
+}
+
+/// Native DWM accent state for an Acrylic backdrop. `gradient_color` is
+/// `0xAABBGGRR` as required by `ACCENT_POLICY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AcrylicAccent {
+    state: i32,
+    gradient_color: u32,
+}
+
+fn acrylic_accent_plan(
+    backdrop: &ResolvedBackdrop,
+    theme: &ResolvedTheme,
+    preview_available: bool,
+) -> Option<AcrylicAccent> {
+    // Native accent is only relevant for the layered fallback; an opaque
+    // blurred-wallpaper sample paints over it and needs no DWM accent.
+    if window_alpha_for(backdrop, theme, preview_available).is_none() {
+        return None;
+    }
+    // Keep the DWM tint light so the blur stays visible through the layered
+    // window, but never zero: some Win10 builds render acrylic black at zero.
+    let tint = backdrop.tint.clamp(0.0, 0.95);
+    let alpha = ((tint * 0.75).clamp(0.10, 0.55) * 255.0).round() as u32;
+    let c = backdrop.tint_color;
+    let gradient_color = (alpha << 24) | ((c.b as u32) << 16) | ((c.g as u32) << 8) | c.r as u32;
+    Some(AcrylicAccent {
+        state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+        gradient_color,
+    })
+}
+
+/// Cached candidate backdrop pixels for the current window size/theme. The key
+/// covers the source file identity (path + modified + size), every compositor
+/// input, the theme's paint colours, and the target size/scale. `rendered=None`
+/// records a solid fallback (or a failed decode) so it is not retried on every
+/// paint/frame.
+#[derive(Clone)]
+pub struct CandidateBackdropCache {
+    pub key: String,
+    pub rendered: Option<RenderedBackdrop>,
+    pub error: Option<String>,
+}
+
+fn backdrop_path_signature(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos()))
+                .unwrap_or_else(|| "0".into());
+            format!("{}|{}|{}", path.display(), meta.len(), modified)
+        }
+        Err(_) => format!("{}|missing", path.display()),
+    }
+}
+
+fn backdrop_source_signature(backdrop: &ResolvedBackdrop) -> String {
+    match &backdrop.source {
+        BackdropSource::Solid => "solid".into(),
+        BackdropSource::Acrylic => "acrylic".into(),
+        BackdropSource::Image(path) => format!("image:{}", backdrop_path_signature(path)),
+        BackdropSource::Wallpaper(path) => format!("wallpaper:{}", backdrop_path_signature(path)),
+    }
+}
+
+/// Stable cache key for the rendered candidate background. Pure except for the
+/// file metadata lookup used to notice replaced/edited assets.
+fn candidate_backdrop_key(
+    backdrop: &ResolvedBackdrop,
+    theme: &ResolvedTheme,
+    width: i32,
+    height: i32,
+    scale: f32,
+) -> String {
+    let p = &theme.spec.palette;
+    let tc = backdrop.tint_color;
+    format!(
+        "{}|fit={}|opacity={:.4}|blur={:.4}|tint={:.4}|tint_color={:02x}{:02x}{:02x}|auto={}|theme={}/{}|bg={:02x}{:02x}{:02x}|text={:02x}{:02x}{:02x}|w={}|h={}|s={:.4}",
+        backdrop_source_signature(backdrop),
+        backdrop.fit.as_str(),
+        backdrop.opacity,
+        backdrop.blur,
+        backdrop.tint,
+        tc.r,
+        tc.g,
+        tc.b,
+        backdrop.auto_readability,
+        theme.selected_id,
+        theme.spec.id,
+        p.bg.r,
+        p.bg.g,
+        p.bg.b,
+        p.text.r,
+        p.text.g,
+        p.text.b,
+        width,
+        height,
+        scale,
+    )
+}
+
+/// Cache key selection matching the render strategy: Image/Wallpaper backdrops
+/// are rendered at the exact window size and scale, while the Acrylic
+/// blurred-wallpaper fallback is rendered once at its fixed preview size and
+/// stretched to any panel size (so candidate width changes keep the cache).
+fn candidate_backdrop_cache_key(
+    backdrop: &ResolvedBackdrop,
+    theme: &ResolvedTheme,
+    width: i32,
+    height: i32,
+    scale: f32,
+) -> String {
+    match backdrop_paint_mode(backdrop, theme) {
+        BackdropPaintMode::Acrylic => {
+            // The fallback samples the current desktop wallpaper even though
+            // the resolved source is Acrylic, so track that file's identity too.
+            let wallpaper = imee_core::background::current_wallpaper_path()
+                .map(|path| backdrop_path_signature(&path))
+                .unwrap_or_else(|| "none".into());
+            format!(
+                "{}|wallpaper={}",
+                candidate_backdrop_key(
+                    backdrop,
+                    theme,
+                    ACRYLIC_PREVIEW_WIDTH as i32,
+                    ACRYLIC_PREVIEW_HEIGHT as i32,
+                    1.0,
+                ),
+                wallpaper
+            )
+        }
+        _ => candidate_backdrop_key(backdrop, theme, width, height, scale),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -918,6 +1151,83 @@ fn themed_subtle(theme: &ResolvedTheme, towards_bg: f32) -> COLORREF {
     colorref(p.highlight.mix(p.bg, towards_bg))
 }
 
+/// Draw the pre-rendered opaque backdrop inside the panel's rounded interior.
+/// `RenderedBackdrop.rgba` is opaque RGBA while a 32bpp `BI_RGB` DIB expects
+/// BGRA bytes. The clip region uses the panel radius inset by the border width,
+/// so the theme border stays visible and pixels cannot leak past rounded edges.
+unsafe fn paint_backdrop_pixels(
+    dc: HDC,
+    rendered: &RenderedBackdrop,
+    w: i32,
+    h: i32,
+    inset: i32,
+    radius: i32,
+) {
+    unsafe {
+        if w <= 0 || h <= 0 || rendered.width == 0 || rendered.height == 0 {
+            return;
+        }
+        let src_w = rendered.width as i32;
+        let src_h = rendered.height as i32;
+        let src_expected = (rendered.width as usize)
+            .saturating_mul(rendered.height as usize)
+            .saturating_mul(4);
+        if rendered.rgba.len() != src_expected {
+            return;
+        }
+        if w - inset <= inset || h - inset <= inset {
+            return;
+        }
+        let mut bgra = vec![0u8; src_expected];
+        for (src, dst) in rendered.rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = src_w;
+        info.bmiHeader.biHeight = -src_h; // top-down DIB
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        info.bmiHeader.biSizeImage = src_expected as u32;
+        let saved = SaveDC(dc);
+        let clip = if radius > 0 {
+            CreateRoundRectRgn(inset, inset, w - inset, h - inset, radius * 2, radius * 2)
+        } else {
+            CreateRectRgn(inset, inset, w - inset, h - inset)
+        };
+        if !clip.0.is_null() {
+            let _ = SelectClipRgn(dc, clip);
+            // Covers both 1:1 image backdrops and the fixed-size blurred
+            // Acrylic wallpaper fallback, which is stretched to the panel.
+            let _ = SetStretchBltMode(dc, HALFTONE);
+            let _ = StretchDIBits(
+                dc,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                src_w,
+                src_h,
+                Some(bgra.as_ptr() as *const c_void),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            let _ = SelectClipRgn(dc, HRGN(ptr::null_mut()));
+            let _ = DeleteObject(HGDIOBJ(clip.0));
+        }
+        if saved != 0 {
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+}
+
 fn display_label(label: &str, index: usize) -> String {
     let trimmed = label.trim();
     if trimmed.is_empty() {
@@ -1285,6 +1595,20 @@ unsafe fn paint(hwnd: HWND, is_menu: bool) {
             );
         } else {
             fill_round(mem, rc, radius, pal.bg);
+        }
+        if !is_menu {
+            // The pre-rendered backdrop already includes opacity, tint and
+            // readability scrim from the shared compositor. Draw it above the
+            // flat theme colour and below every header/candidate/footer item,
+            // clipped to the rounded panel interior so the border stays intact.
+            let inner = full.borrow();
+            if let Some(rendered) = inner
+                .candidate_backdrop
+                .as_ref()
+                .and_then(|cache| cache.rendered.as_ref())
+            {
+                paint_backdrop_pixels(mem, rendered, w, h, border_w, inner_radius);
+            }
         }
         if is_menu {
             paint_menu(&full, mem, w, h);
@@ -2441,16 +2765,143 @@ unsafe fn drop_layered_style(hwnd: HWND) {
     }
 }
 
-/// Glass themes get a whole-window backdrop alpha through `WS_EX_LAYERED` when
-/// the core resolver allows transparency (not RDP / reduced-transparency / high
-/// contrast). Every other theme, and the status menu, stays fully opaque. When
-/// switching away from glass, alpha is reset to 255 before the layered style is
-/// removed so a failed style update can never leave a translucent window.
-unsafe fn apply_candidate_alpha(hwnd: HWND, theme: &ResolvedTheme) {
+/// Render (or reuse) the candidate backdrop pixels. Image/Wallpaper backdrops
+/// are rendered at the exact window width/height and candidate scale; the
+/// Acrylic fallback is a fixed-size blurred wallpaper sample stretched to the
+/// panel and cached across width changes, so typing does not re-decode or
+/// re-blur the wallpaper whenever candidate widths differ. A failed decode is
+/// cached too, so a broken asset falls back to the theme colour without
+/// retrying every frame.
+fn refresh_candidate_backdrop(inner: &mut UiState, width: i32, height: i32, scale: f32) {
+    let mode = backdrop_paint_mode(&inner.backdrop, &inner.theme);
+    let key = candidate_backdrop_cache_key(&inner.backdrop, &inner.theme, width, height, scale);
+    if inner
+        .candidate_backdrop
+        .as_ref()
+        .is_some_and(|cache| cache.key == key)
+    {
+        return;
+    }
+    let width = width.max(1);
+    let height = height.max(1);
+    let (rendered, error) = match mode {
+        BackdropPaintMode::Solid => (None, None),
+        BackdropPaintMode::Image => match imee_core::background::render_backdrop(
+            &inner.backdrop,
+            &inner.theme.spec,
+            width as u32,
+            height as u32,
+            scale,
+        ) {
+            Ok(pixels) => (Some(pixels), None),
+            Err(reason) => {
+                crate::broker_log(
+                    &inner.paths,
+                    &format!("candidate background fallback to solid: {reason}"),
+                );
+                (None, Some(reason))
+            }
+        },
+        BackdropPaintMode::Acrylic => match imee_core::background::render_preview_acrylic(
+            &inner.backdrop,
+            &inner.theme.spec,
+            ACRYLIC_PREVIEW_WIDTH,
+            ACRYLIC_PREVIEW_HEIGHT,
+            1.0,
+        ) {
+            Ok(pixels) => (Some(pixels), None),
+            Err(reason) => {
+                // No wallpaper available: layered alpha over the flat theme
+                // colour still provides the soft-glass fallback.
+                crate::broker_log(
+                    &inner.paths,
+                    &format!("candidate acrylic preview fallback to layered colour: {reason}"),
+                );
+                (None, Some(reason))
+            }
+        },
+    };
+    inner.candidate_backdrop = Some(CandidateBackdropCache {
+        key,
+        rendered,
+        error,
+    });
+}
+
+/// Dynamically resolve and call `SetWindowCompositionAttribute` from user32.
+/// Returns false when the undocumented export is missing or the call is
+/// rejected; the caller keeps the layered-alpha fallback.
+unsafe fn set_window_composition_accent(hwnd: HWND, state: i32, gradient_color: u32) -> bool {
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return false;
+        };
+        if user32.0.is_null() {
+            return false;
+        }
+        let Some(addr) = GetProcAddress(user32, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()))
+        else {
+            return false;
+        };
+        let func: SetWindowCompositionAttributeFn = std::mem::transmute(addr);
+        let mut policy = AccentPolicy {
+            accent_state: state,
+            accent_flags: 0,
+            gradient_color,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &mut policy as *mut _ as *mut c_void,
+            cb_data: size_of::<AccentPolicy>(),
+        };
+        func(hwnd, &mut data) != 0
+    }
+}
+
+/// Apply (or clear) the native DWM accent policy. Native acrylic is opt-in via
+/// `IMEE_NATIVE_ACRYLIC`: on Windows 11 build 26300 the undocumented
+/// `ACCENT_ENABLE_ACRYLICBLURBEHIND` (and blur-behind) path made the GDI client
+/// content invisible, with or without a layered window. The default path is
+/// therefore layered alpha + the blurred-wallpaper fallback, and `None` always
+/// clears any accent so switching to Solid/Image cannot leave a tint behind.
+unsafe fn apply_candidate_accent(hwnd: HWND, plan: Option<AcrylicAccent>) {
+    unsafe {
+        match plan {
+            Some(plan) => {
+                if !set_window_composition_accent(hwnd, plan.state, plan.gradient_color) {
+                    // Try the older blur-behind accent before giving up;
+                    // WS_EX_LAYERED alpha still keeps a soft glass effect.
+                    let _ = set_window_composition_accent(
+                        hwnd,
+                        ACCENT_ENABLE_BLURBEHIND,
+                        plan.gradient_color,
+                    );
+                }
+            }
+            None => {
+                let _ = set_window_composition_accent(hwnd, ACCENT_DISABLED, 0);
+            }
+        }
+    }
+}
+
+/// Only the Acrylic fallback without a wallpaper sample uses a whole-window
+/// alpha through `WS_EX_LAYERED`. A rendered wallpaper sample is painted opaque
+/// (no layered window), and Solid/Image backgrounds and the status menu stay
+/// fully opaque too. When leaving the layered fallback, alpha is reset to 255
+/// before the style is removed so a failed update cannot leave a translucent
+/// window behind.
+unsafe fn apply_candidate_alpha(
+    hwnd: HWND,
+    backdrop: &ResolvedBackdrop,
+    theme: &ResolvedTheme,
+    preview_available: bool,
+) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
         let layered = ex & WS_EX_LAYERED.0 as usize != 0;
-        match glass_alpha(theme) {
+        match window_alpha_for(backdrop, theme, preview_available) {
             Some(alpha) => {
                 if !layered {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0 as usize) as isize);
@@ -2489,7 +2940,8 @@ unsafe fn apply_candidate_alpha(hwnd: HWND, theme: &ResolvedTheme) {
 
 /// Update layout, place under the caret (flipping above when near the screen edge) and show.
 pub fn show_candidate_window(inner: &mut UiState) -> bool {
-    let radius = candidate_metrics(&inner.theme, inner.candidate_scale).panel_radius;
+    let s = inner.candidate_scale.clamp(0.8, 1.6);
+    let radius = candidate_metrics(&inner.theme, s).panel_radius;
     let hwnd = match inner.candidate_hwnd {
         Some(h) if !h.0.is_null() => h,
         _ => {
@@ -2520,9 +2972,27 @@ pub fn show_candidate_window(inner: &mut UiState) -> bool {
         ReleaseDC(hwnd, dc);
     }
     inner.candidate_layout = layout.clone();
+    refresh_candidate_backdrop(inner, layout.width, layout.height, s);
+    // A successfully rendered Acrylic wallpaper sample is painted opaque; only
+    // its absence falls back to layered alpha over the flat theme colour.
+    let preview_available = inner
+        .candidate_backdrop
+        .as_ref()
+        .is_some_and(|cache| cache.rendered.is_some());
     let (x, y) = clamp_to_work(anchor, 6, layout.width, layout.height);
+    // Native DWM acrylic is opt-in: on the current Win11 build the undocumented
+    // accent path hid the GDI client content. The default path never touches
+    // SetWindowCompositionAttribute; it paints the opaque blurred-wallpaper
+    // sample, or layered alpha when no sample is available.
+    let native_acrylic = std::env::var_os("IMEE_NATIVE_ACRYLIC").is_some();
     unsafe {
-        apply_candidate_alpha(hwnd, &inner.theme);
+        apply_candidate_alpha(hwnd, &inner.backdrop, &inner.theme, preview_available);
+        if native_acrylic {
+            apply_candidate_accent(
+                hwnd,
+                acrylic_accent_plan(&inner.backdrop, &inner.theme, preview_available),
+            );
+        }
         apply_window_frame_style(hwnd, radius, Some(inner.theme.spec.shape.shadow_strength));
     }
     update_window_geometry(hwnd, x, y, layout.width, layout.height, radius);
@@ -2581,7 +3051,12 @@ pub fn hide_window(hwnd: Option<HWND>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use imee_core::appearance::{SystemAppearance, ThemeSettings, resolve_theme};
+    use imee_core::appearance::{
+        BackgroundFit, BackgroundKind, SystemAppearance, ThemeBackground, ThemeSettings,
+        resolve_backdrop, resolve_theme,
+    };
+    use imee_core::config::AppPaths;
+    use std::path::PathBuf;
 
     fn resolved(id: &str) -> ResolvedTheme {
         let mut settings = ThemeSettings::default();
@@ -2593,6 +3068,25 @@ mod tests {
     fn with_settings(mut settings: ThemeSettings) -> ResolvedTheme {
         settings.auto_scheme = false;
         resolve_theme(&settings, SystemAppearance::default())
+    }
+
+    fn test_paths(tag: &str) -> AppPaths {
+        let dir = std::env::temp_dir().join(format!("imee-host-bg-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        AppPaths::new(dir)
+    }
+
+    fn image_backdrop(path: PathBuf, theme: &ResolvedTheme) -> ResolvedBackdrop {
+        ResolvedBackdrop {
+            source: BackdropSource::Image(path),
+            fit: BackgroundFit::Cover,
+            opacity: 0.82,
+            blur: 0.0,
+            tint: 0.58,
+            tint_color: theme.spec.palette.bg,
+            auto_readability: true,
+            fallback_reason: None,
+        }
     }
 
     fn row_counts(plan: &RowPlan) -> Vec<usize> {
@@ -2760,25 +3254,331 @@ mod tests {
     }
 
     #[test]
-    fn glass_alpha_is_only_returned_when_core_allows_transparency() {
+    fn acrylic_policy_and_native_plan_follow_the_resolved_backdrop() {
+        let paths = test_paths("acrylic-policy");
         let mut settings = ThemeSettings::default();
         settings.id = "frosted".into();
         settings.auto_scheme = false;
-        let normal = resolve_theme(&settings, SystemAppearance::default());
-        assert!(normal.glass_active());
-        assert_eq!(glass_alpha(&normal), Some(219)); // 0.86 * 255 = 219.3
+        let theme = resolve_theme(&settings, SystemAppearance::default());
+        let backdrop = resolve_backdrop(&theme, &paths);
+        assert!(backdrop.is_acrylic());
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Acrylic
+        );
+        // With a rendered wallpaper sample the panel is opaque: layering it as
+        // well would double-expose the live desktop behind the blurred sample.
+        assert_eq!(window_alpha_for(&backdrop, &theme, true), None);
+        assert_eq!(acrylic_accent_plan(&backdrop, &theme, true), None);
+        // Only without a sample does layered alpha take over (0.86 * 255).
+        assert_eq!(window_alpha_for(&backdrop, &theme, false), Some(219));
+        let plan = acrylic_accent_plan(&backdrop, &theme, false).expect("native acrylic plan");
+        assert_eq!(plan.state, ACCENT_ENABLE_ACRYLICBLURBEHIND);
+        assert_eq!((plan.gradient_color >> 24) as u8, 57); // tint 0.30 * 0.75
+        let p = &theme.spec.palette;
+        assert_eq!((plan.gradient_color & 0xff) as u8, p.bg.r);
+        assert_eq!(((plan.gradient_color >> 8) & 0xff) as u8, p.bg.g);
+        assert_eq!(((plan.gradient_color >> 16) & 0xff) as u8, p.bg.b);
 
         let mut reduced = SystemAppearance::default();
         reduced.reduce_transparency = true;
-        let opaque = resolve_theme(&settings, reduced);
-        assert!(!opaque.glass_active());
-        assert_eq!(glass_alpha(&opaque), None);
+        let theme_r = resolve_theme(&settings, reduced);
+        let backdrop_r = resolve_backdrop(&theme_r, &paths);
+        assert!(backdrop_r.is_solid());
+        assert_eq!(
+            backdrop_paint_mode(&backdrop_r, &theme_r),
+            BackdropPaintMode::Solid
+        );
+        assert_eq!(window_alpha_for(&backdrop_r, &theme_r, false), None);
+        assert_eq!(acrylic_accent_plan(&backdrop_r, &theme_r, false), None);
 
         let mut high_contrast = SystemAppearance::default();
         high_contrast.high_contrast = true;
-        assert_eq!(glass_alpha(&resolve_theme(&settings, high_contrast)), None);
-        assert_eq!(glass_alpha(&resolved("ink")), None);
-        assert_eq!(glass_alpha(&resolved("pixel")), None);
+        let theme_hc = resolve_theme(&settings, high_contrast);
+        let backdrop_hc = resolve_backdrop(&theme_hc, &paths);
+        assert!(backdrop_hc.is_solid());
+        assert_eq!(window_alpha_for(&backdrop_hc, &theme_hc, false), None);
+        assert_eq!(acrylic_accent_plan(&backdrop_hc, &theme_hc, false), None);
+
+        let ink = resolved("ink");
+        let ink_backdrop = resolve_backdrop(&ink, &paths);
+        assert!(ink_backdrop.is_solid());
+        assert_eq!(window_alpha_for(&ink_backdrop, &ink, false), None);
+        assert_eq!(acrylic_accent_plan(&ink_backdrop, &ink, false), None);
+
+        // A Classic theme switched to Acrylic still gets the soft-glass alpha.
+        let mut classic_acrylic = resolved("ink");
+        classic_acrylic.spec.background = ThemeBackground::acrylic();
+        let ca_backdrop = resolve_backdrop(&classic_acrylic, &paths);
+        assert!(ca_backdrop.is_acrylic());
+        assert_eq!(
+            backdrop_paint_mode(&ca_backdrop, &classic_acrylic),
+            BackdropPaintMode::Acrylic
+        );
+        assert_eq!(window_alpha_for(&ca_backdrop, &classic_acrylic, true), None);
+        assert_eq!(
+            window_alpha_for(&ca_backdrop, &classic_acrylic, false),
+            Some(219)
+        );
+        assert_eq!(
+            acrylic_accent_plan(&ca_backdrop, &classic_acrylic, false)
+                .unwrap()
+                .state,
+            ACCENT_ENABLE_ACRYLICBLURBEHIND
+        );
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn custom_glass_theme_with_solid_background_stays_opaque() {
+        let paths = test_paths("glass-solid");
+        let mut theme = resolved("frosted");
+        // Built-in Glass themes ship background.kind=Acrylic; a custom Glass
+        // theme may deliberately choose Solid and must get no layered alpha.
+        theme.spec.background = ThemeBackground::default();
+        assert_eq!(theme.spec.background.kind, BackgroundKind::Solid);
+        let backdrop = resolve_backdrop(&theme, &paths);
+        assert!(backdrop.is_solid());
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Solid
+        );
+        assert_eq!(window_alpha_for(&backdrop, &theme, true), None);
+        assert_eq!(window_alpha_for(&backdrop, &theme, false), None);
+        assert_eq!(acrylic_accent_plan(&backdrop, &theme, true), None);
+        assert_eq!(acrylic_accent_plan(&backdrop, &theme, false), None);
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn resolve_backdrop_falls_back_for_missing_image_assets() {
+        let paths = test_paths("missing-image");
+        let mut theme = resolved("ink");
+        theme.spec.background = ThemeBackground {
+            kind: BackgroundKind::Image,
+            image: Some("does-not-exist.png".into()),
+            fit: BackgroundFit::Cover,
+            opacity: 0.9,
+            blur: 0.0,
+            tint: 0.3,
+            tint_color: None,
+            auto_readability: true,
+        };
+        let backdrop = resolve_backdrop(&theme, &paths);
+        assert!(backdrop.is_solid());
+        assert!(backdrop.fallback_reason.is_some());
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Solid
+        );
+        assert_eq!(window_alpha_for(&backdrop, &theme, false), None);
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn backdrop_cache_key_strategy_matches_render_mode() {
+        let paths = test_paths("cache-strategy");
+        let mut settings = ThemeSettings::default();
+        settings.id = "frosted".into();
+        settings.auto_scheme = false;
+        let theme = resolve_theme(&settings, SystemAppearance::default());
+        let acrylic = resolve_backdrop(&theme, &paths);
+        assert!(acrylic.is_acrylic());
+        let small = candidate_backdrop_cache_key(&acrylic, &theme, 420, 180, 1.0);
+        let larger = candidate_backdrop_cache_key(&acrylic, &theme, 700, 260, 1.25);
+        // The blurred wallpaper fallback is a fixed-size preview, so panel size
+        // and scale changes reuse the cache; a theme change still invalidates.
+        assert_eq!(small, larger);
+        let mut night = theme.clone();
+        night.selected_id = "frosted_night".into();
+        night.spec.palette.bg = Rgb::new(1, 2, 3);
+        assert_ne!(
+            small,
+            candidate_backdrop_cache_key(&acrylic, &night, 420, 180, 1.0)
+        );
+
+        // Real image backdrops are rendered at the exact panel size + scale.
+        let ink = resolved("ink");
+        let image = image_backdrop(PathBuf::from("x.png"), &ink);
+        let image_key = candidate_backdrop_cache_key(&image, &ink, 420, 180, 1.0);
+        assert_ne!(
+            image_key,
+            candidate_backdrop_cache_key(&image, &ink, 421, 180, 1.0)
+        );
+        assert_ne!(
+            image_key,
+            candidate_backdrop_cache_key(&image, &ink, 420, 181, 1.0)
+        );
+        assert_ne!(
+            image_key,
+            candidate_backdrop_cache_key(&image, &ink, 420, 180, 1.25)
+        );
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn image_backdrops_stay_opaque_images_except_in_high_contrast() {
+        let mut theme = resolved("ink");
+        let backdrop = image_backdrop(PathBuf::from("x.png"), &theme);
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Image
+        );
+        assert_eq!(window_alpha_for(&backdrop, &theme, true), None);
+        assert_eq!(acrylic_accent_plan(&backdrop, &theme, true), None);
+        assert_eq!(window_alpha_for(&backdrop, &theme, false), None);
+        assert_eq!(acrylic_accent_plan(&backdrop, &theme, false), None);
+
+        // RDP / reduced transparency keeps the opaque (already composited) image.
+        theme.transparency_allowed = false;
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Image
+        );
+        assert_eq!(window_alpha_for(&backdrop, &theme, false), None);
+
+        // High contrast always falls back to the solid theme colour.
+        theme.high_contrast = true;
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Solid
+        );
+
+        theme.high_contrast = false;
+        let solid = ResolvedBackdrop {
+            source: BackdropSource::Solid,
+            ..backdrop
+        };
+        assert_eq!(
+            backdrop_paint_mode(&solid, &theme),
+            BackdropPaintMode::Solid
+        );
+    }
+
+    #[test]
+    fn backdrop_cache_key_tracks_source_tokens_theme_and_size() {
+        let paths = test_paths("cache-key");
+        let bg_dir = paths.home.join("themes").join("backgrounds");
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        let image = bg_dir.join("bg-test.png");
+        std::fs::write(&image, b"first").unwrap();
+        let theme = resolved("ink");
+        let base = image_backdrop(image.clone(), &theme);
+        let key = candidate_backdrop_key(&base, &theme, 420, 180, 1.0);
+        assert_eq!(key, candidate_backdrop_key(&base, &theme, 420, 180, 1.0));
+        assert_ne!(key, candidate_backdrop_key(&base, &theme, 421, 180, 1.0));
+        assert_ne!(key, candidate_backdrop_key(&base, &theme, 420, 181, 1.0));
+        assert_ne!(key, candidate_backdrop_key(&base, &theme, 420, 180, 1.25));
+
+        let variants: Vec<ResolvedBackdrop> = vec![
+            ResolvedBackdrop {
+                fit: BackgroundFit::Tile,
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                fit: BackgroundFit::Contain,
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                opacity: 0.5,
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                blur: 4.0,
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                tint: 0.3,
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                tint_color: Rgb::new(1, 2, 3),
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                auto_readability: false,
+                ..base.clone()
+            },
+            ResolvedBackdrop {
+                source: BackdropSource::Image(bg_dir.join("other.png")),
+                ..base.clone()
+            },
+        ];
+        for variant in &variants {
+            assert_ne!(key, candidate_backdrop_key(variant, &theme, 420, 180, 1.0));
+        }
+
+        let mut jade = theme.clone();
+        jade.selected_id = "jade".into();
+        assert_ne!(key, candidate_backdrop_key(&base, &jade, 420, 180, 1.0));
+        let mut bg_changed = theme.clone();
+        bg_changed.spec.palette.bg = Rgb::new(1, 2, 3);
+        assert_ne!(
+            key,
+            candidate_backdrop_key(&base, &bg_changed, 420, 180, 1.0)
+        );
+        let mut text_changed = theme.clone();
+        text_changed.spec.palette.text = Rgb::new(3, 2, 1);
+        assert_ne!(
+            key,
+            candidate_backdrop_key(&base, &text_changed, 420, 180, 1.0)
+        );
+
+        // A replaced/edited asset invalidates the key via size + mtime.
+        std::fs::write(&image, b"second-longer").unwrap();
+        assert_ne!(key, candidate_backdrop_key(&base, &theme, 420, 180, 1.0));
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn image_backdrop_renders_through_the_shared_compositor() {
+        // 2x2 red PNG.
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x3c, 0x21, 0xa7, 0xc1, 0xc0, 0xc0, 0xc0, 0xc4, 0x00, 0x06, 0x00, 0x0d,
+            0x72, 0x01, 0x12, 0x41, 0x5a, 0x23, 0x35, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+            0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let paths = test_paths("render");
+        let bg_dir = paths.home.join("themes").join("backgrounds");
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        std::fs::write(bg_dir.join("bg-test.png"), TINY_PNG).unwrap();
+        let mut theme = resolved("ink");
+        theme.spec.background = ThemeBackground {
+            kind: BackgroundKind::Image,
+            image: Some("bg-test.png".into()),
+            fit: BackgroundFit::Cover,
+            opacity: 0.82,
+            blur: 0.0,
+            tint: 0.58,
+            tint_color: None,
+            auto_readability: true,
+        };
+        let backdrop = resolve_backdrop(&theme, &paths);
+        assert!(backdrop.is_image_based());
+        assert_eq!(
+            backdrop_paint_mode(&backdrop, &theme),
+            BackdropPaintMode::Image
+        );
+        // The host calls the exact same core compositor for every fit mode; the
+        // resulting RGBA is opaque and matches the target size for DIB upload.
+        for fit in [
+            BackgroundFit::Cover,
+            BackgroundFit::Contain,
+            BackgroundFit::Tile,
+        ] {
+            let mut sample = backdrop.clone();
+            sample.fit = fit;
+            let rendered =
+                imee_core::background::render_backdrop(&sample, &theme.spec, 40, 24, 1.0)
+                    .expect("shared compositor renders the managed image");
+            assert_eq!((rendered.width, rendered.height), (40, 24));
+            assert_eq!(rendered.rgba.len(), 40 * 24 * 4);
+            assert!(rendered.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        }
+        let _ = std::fs::remove_dir_all(&paths.home);
     }
 
     #[test]
