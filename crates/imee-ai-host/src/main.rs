@@ -553,9 +553,20 @@ impl AiState {
     }
 
     fn handle_hotkey(&mut self, event: Hotkey) {
+        if matches!(event, Hotkey::Show) {
+            // The settings process must not ShowWindow our HWND externally:
+            // that makes the native window visible without waking Rune's
+            // activation/focus state, leaving text input and title-bar mouse
+            // handling inert. Route the request through our event loop and
+            // the same AppHandle path as a real global hotkey instead.
+            self.focus_input = true;
+            self.show_window(true);
+            return;
+        }
         let (kind, target) = match event {
             Hotkey::Open { target } => ("open", target),
             Hotkey::Translate { target } => ("translate", target),
+            Hotkey::Show => unreachable!(),
         };
         if self.visible && kind == "open" {
             let minimized = own_main_window()
@@ -2135,5 +2146,29 @@ mod tests {
             tree_after.contains(&new_badge),
             "poll must dirty the frame so a background settings refresh is painted"
         );
+    }
+
+    #[test]
+    fn settings_show_request_uses_host_activation_and_preserves_the_draft() {
+        let (_dir, mut rt) = boot_host(Settings::default());
+        rt.state.visible = false;
+        rt.state.context = TextEdit::new("保留的原文草稿");
+        rt.state.instruction = TextEdit::new("保留的指令草稿");
+        rt.state.status = Status::Idle;
+        rt.state.focus_input = false;
+        rt.state.handle_hotkey(hotkeys::Hotkey::Show);
+        assert!(
+            rt.state.visible,
+            "host must activate through its own window state"
+        );
+        assert!(
+            rt.state.focus_input,
+            "instruction field must receive native focus"
+        );
+        assert_eq!(rt.state.context.text, "保留的原文草稿");
+        assert_eq!(rt.state.instruction.text, "保留的指令草稿");
+        assert_eq!(rt.state.status, Status::Idle);
+        // Wire value shared by imee-gui's FindWindow/PostMessage sender.
+        assert_eq!(hotkeys::MSG_SHOW_FROM_SETTINGS, 0x8000 + 0x41);
     }
 }

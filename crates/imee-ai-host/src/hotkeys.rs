@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    RegisterClassExW, SetTimer, TranslateMessage, WM_HOTKEY, WM_TIMER, WNDCLASSEXW,
+    RegisterClassExW, SetTimer, TranslateMessage, WM_APP, WM_HOTKEY, WM_TIMER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -21,12 +21,22 @@ use windows::core::{PCWSTR, w};
 const CLASS: PCWSTR = w!("ImeeAiHotkeys.v1");
 const ID_OPEN: i32 = 0x4941;
 const ID_TRANSLATE: i32 = 0x4942;
+/// Private window message used by another Imee process to ask the resident host
+/// to present its existing window through Rune's own AppHandle activation path.
+pub const MSG_SHOW_FROM_SETTINGS: u32 = WM_APP + 0x41;
 const TIMER_CONFIG: usize = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Hotkey {
-    Open { target: isize },
-    Translate { target: isize },
+    Open {
+        target: isize,
+    },
+    Translate {
+        target: isize,
+    },
+    /// Settings-page "start/show": raise the existing panel without capturing
+    /// the settings window or discarding the user's draft.
+    Show,
 }
 
 struct State {
@@ -85,6 +95,15 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 };
                 if let Some(tx) = SENDER.get() {
                     let _ = tx.send(event);
+                    if let Some(wake) = WAKE.get() {
+                        wake();
+                    }
+                }
+                LRESULT(0)
+            }
+            MSG_SHOW_FROM_SETTINGS => {
+                if let Some(tx) = SENDER.get() {
+                    let _ = tx.send(Hotkey::Show);
                     if let Some(wake) = WAKE.get() {
                         wake();
                     }

@@ -293,19 +293,31 @@ impl App {
     }
 
     pub(super) fn launch_ai_panel(&mut self) {
+        // The resident Rune host must activate itself. Showing its HWND from
+        // this process with Win32 ShowWindow bypasses Rune's internal window
+        // state: the panel appears but its text fields/title bar stay inert.
+        // Send a private wake to the host's hotkey-window message pump so it
+        // performs handle.show()/focus() on its UI thread, exactly like the
+        // working global-hotkey path. This is deliberately not a hotkey-open
+        // event: it must not capture the settings window or clear a draft.
+        const MSG_SHOW_FROM_SETTINGS: u32 = 0x8000 + 0x41; // WM_APP + 0x41
         unsafe {
             if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                None,
-                windows::core::w!("Imee AI"),
+                windows::core::w!("ImeeAiHotkeys.v1"),
+                windows::core::w!("Imee AI hotkeys"),
             ) {
                 if !hwnd.0.is_null() {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                    );
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-                    self.ai_status = Some(("已显示常驻 AI 面板。".into(), true));
-                    return;
+                        MSG_SHOW_FROM_SETTINGS,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    )
+                    .is_ok()
+                    {
+                        self.ai_status = Some(("已激活常驻 AI 面板。".into(), true));
+                        return;
+                    }
                 }
             }
         }
