@@ -432,6 +432,34 @@ namespace ImeeSetup
             return null;
         }
 
+        private static bool HasExistingInstallation(string directory)
+        {
+            if (String.IsNullOrEmpty(directory)) return false;
+            try
+            {
+                return File.Exists(Path.Combine(directory, "imee.exe"))
+                    || File.Exists(Path.Combine(directory, "imee-engine.exe"))
+                    || File.Exists(Path.Combine(directory, "imee-cli.exe"))
+                    || File.Exists(Path.Combine(directory, "imee-tray.exe"));
+            }
+            catch { return false; }
+        }
+
+        private static string ExistingInstallVersion(string directory)
+        {
+            try
+            {
+                string gui = Path.Combine(directory, "imee.exe");
+                if (File.Exists(gui))
+                {
+                    string version = FileVersionInfo.GetVersionInfo(gui).FileVersion;
+                    if (!String.IsNullOrEmpty(version)) return version;
+                }
+            }
+            catch { }
+            return "旧版本";
+        }
+
         /// <summary>
         /// Read the existing per-user Imee configuration before falling back to
         /// legacy Rime defaults. This is deliberately a tiny JSON string-field
@@ -924,6 +952,23 @@ namespace ImeeSetup
                 return;
             }
             lblSelectError.Text = "";
+            string registeredOld = DetectExistingInstallDir();
+            string existingDir = registeredOld ?? (HasExistingInstallation(cfg.InstallDir) ? NormalizeDir(cfg.InstallDir) : null);
+            if (existingDir != null)
+            {
+                string oldVersion = ExistingInstallVersion(existingDir);
+                string message =
+                    "检测到系统已经安装 Imee " + oldVersion + "：\r\n" + existingDir + "\r\n\r\n"
+                    + "继续将先卸载旧版本：停止旧的引擎、托盘与助手进程，注销旧输入法注册，并移除旧程序文件。\r\n\r\n"
+                    + "你的个人设置、词库、模型、日志和学习记录会保留，不会删除或改写万象词库；随后自动安装新版本并重新注册输入法。\r\n\r\n"
+                    + "是否卸载旧版本并安装新版本？";
+                DialogResult answer = MessageBox.Show(this, message, "检测到旧版 Imee · 升级确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                if (answer != DialogResult.Yes)
+                {
+                    lblSelectError.Text = "已取消升级；系统没有做任何改动。";
+                    return;
+                }
+            }
             StartInstall(cfg);
         }
 
@@ -1092,14 +1137,14 @@ namespace ImeeSetup
             // data, settings, models and the Wanxiang source are preserved.
             // Removing the TSF profile first also avoids leaving a stale
             // registration if payload extraction or registration later fails.
-            bool existingInstallation = File.Exists(gui) || File.Exists(engine) || File.Exists(cli) || File.Exists(tray);
-            if (existingInstallation)
+            string previousDir = DetectExistingInstallDir();
+            if (previousDir == null && HasExistingInstallation(cfg.InstallDir)) previousDir = NormalizeDir(cfg.InstallDir);
+            if (previousDir != null)
             {
-                string previousVersion = "";
-                try { previousVersion = FileVersionInfo.GetVersionInfo(gui).FileVersion ?? ""; } catch { }
+                string previousVersion = ExistingInstallVersion(previousDir);
                 Report("检测到已安装的旧版本，准备升级", 3);
-                LogLine("检测到现有 Imee" + (String.IsNullOrEmpty(previousVersion) ? "" : " " + previousVersion) + "，先停止并注销旧组件，再安装新版本；保留个人设置与词库。");
-                QuiesceExistingInstall(cfg.InstallDir);
+                LogLine("检测到现有 Imee " + previousVersion + "（" + previousDir + "），先卸载旧程序并注销旧组件，再安装新版本；保留个人设置与词库。");
+                QuiesceExistingInstall(previousDir);
             }
 #if DEV_PREVIEW
             if (previewMode)
@@ -1287,6 +1332,29 @@ namespace ImeeSetup
             if (HasManagedProcesses(target))
                 throw new InvalidOperationException("旧版 Imee 的后台进程仍在运行，无法安全替换程序文件。请关闭正在运行的 Imee 设置窗口后重试。");
             LogLine("已停止该目录下先前启动的全部旧进程。");
+            string uninstallScript = Path.Combine(target, "uninstall.ps1");
+            if (File.Exists(uninstallScript))
+            {
+                Report("卸载旧版本程序（保留个人数据）", 3);
+                LogLine("调用旧版本卸载脚本：" + uninstallScript);
+                string powershell = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe");
+                string scriptArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(uninstallScript) + " -InstallDir " + Quote(target);
+                CliResult uninstall = RunCli(powershell, scriptArgs, delegate(string line)
+                {
+                    if (!String.IsNullOrWhiteSpace(line)) LogLine("卸载：" + line.Trim());
+                }, 60000);
+                if (uninstall.TimedOut || uninstall.ExitCode != 0)
+                    throw new InvalidOperationException("旧版本卸载脚本没有成功完成，已停止安装以保护现有文件。" + Tail(uninstall.All, 500));
+                // uninstall.ps1 hands directory removal to a short-lived helper
+                // so it is not deleting the folder that contains itself. Wait
+                // for that helper to finish before extracting the new release.
+                for (int attempt = 0; attempt < 200 && Directory.Exists(target); attempt++) Thread.Sleep(100);
+                if (Directory.Exists(target))
+                    throw new InvalidOperationException("旧版本卸载脚本已返回，但旧安装目录仍未移除：" + target + "。请关闭仍占用旧目录的程序后重试。");
+                LogLine("旧版本程序与输入法注册已卸载；个人设置、词库、模型与日志均保留。");
+                return;
+            }
+            // Compatibility fallback for installations predating uninstall.ps1.
             if (File.Exists(cli))
             {
                 Report("注销旧版输入法组件（保留个人数据）", 3);
