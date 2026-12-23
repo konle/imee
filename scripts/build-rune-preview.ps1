@@ -6,7 +6,7 @@
 #   ... [-SkipTests] [-Offline]
 [CmdletBinding()]
 param(
-    [string]$PreviewVersion = "0.14.2-rune.1",
+    [string]$PreviewVersion = "",
     [switch]$SkipTests,
     [switch]$Offline
 )
@@ -18,6 +18,7 @@ $cargoArgs = @()
 if ($Offline) { $cargoArgs += "--offline" }
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { throw "Could not read the workspace version" }
+if (-not $PreviewVersion) { $PreviewVersion = "$version-rune.1" }
 Write-Host "Building Imee $version Rune preview $PreviewVersion (release) ..."
 cargo build --workspace --release @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "release cargo build failed" }
@@ -40,7 +41,8 @@ $stage = Join-Path $output "Imee-Rune-Preview"
 $baseName = "Imee-Rune-Preview-$PreviewVersion-win-x64"
 $zip = Join-Path $output "$baseName.zip"
 $setup = Join-Path $output "$baseName-Setup.exe"
-if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Recurse -Force }
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $output | Out-Null
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 foreach ($name in @("imee.exe", "imee-tray.exe", "imee-ui-host.exe", "imee-voice-worker.exe", "imee-ai-host.exe", "imee-cli.exe", "imee-engine.exe", "imee_tsf.dll")) {
@@ -79,7 +81,10 @@ $marker = @(
 )
 $marker | Set-Content -LiteralPath (Join-Path $stage "RUNE-PREVIEW.txt") -Encoding utf8
 
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+if (-not (Test-Path -LiteralPath $zip)) { throw "portable archive was not created" }
 
 # Keep the production installer untouched; compile a preview copy with a clear
 # channel badge and the portable zip embedded under the same resource name.

@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "imee-ai-host"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64",
  "image",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "imee-cli"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "imee-core",
  "serde",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "imee-core"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "imee-engine"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "imee-core",
  "serde",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "imee-gui"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "imee-core",
  "rfd",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "imee-tray"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "imee-core",
  "windows 0.58.0",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "imee-tsf"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "imee-core",
  "serde",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "imee-ui-host"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "imee-core",
  "serde",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "imee-voice-worker"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "cpal",
  "imee-core",
