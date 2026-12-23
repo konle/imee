@@ -1,4 +1,4 @@
-//! Rune view layer for the Imee settings application.
+﻿//! Rune view layer for the Imee settings application.
 //!
 //! The configuration, deployment, voice and update logic stays in `main.rs`;
 //! this module owns only presentation and event wiring. Rune's retained `El`
@@ -9,6 +9,8 @@ use rune::{
     AppSpec, Color, Cx, Drag, El, Family, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, col, el, row,
     text, text_input,
 };
+
+mod theme_ui;
 
 fn c(hex: &str) -> Color {
     rune::hex(hex).expect("static GUI color")
@@ -2450,37 +2452,9 @@ fn palette_card(
 }
 
 fn appearance_page(s: &App) -> El {
-    let palette = s.settings.palette.as_str();
-    let palettes = row()
-        .w_full()
-        .gap(10.0)
-        .child(palette_card(
-            "palette-ink",
-            "宣纸 · Ink",
-            "暖白纸感，朱砂强调",
-            c("#faf7f1"),
-            accent(),
-            c("#2d2621"),
-            palette == "ink",
-        ))
-        .child(palette_card(
-            "palette-midnight",
-            "午夜 · Midnight",
-            "深色界面，琥珀高亮",
-            c("#181b23"),
-            c("#f2b55c"),
-            c("#f5f2e9"),
-            palette == "midnight",
-        ))
-        .child(palette_card(
-            "palette-jade",
-            "青瓷 · Jade",
-            "浅青底色，松石绿强调",
-            c("#f3f9f6"),
-            c("#188063"),
-            c("#18322b"),
-            palette == "jade",
-        ));
+    let theme_settings = theme_ui::state(s);
+    let theme_resolved = theme_ui::resolved(s);
+    let palettes = theme_ui::gallery(s, &theme_settings, &theme_resolved);
     let scale = s.settings.candidate_scale;
     let scale_row = slider_control(
         "scale-slider",
@@ -2493,110 +2467,7 @@ fn appearance_page(s: &App) -> El {
         format!("{:.0}%", scale * 100.0),
         set_candidate_scale,
     );
-    // The mock candidate uses the real selected face. The controls and page
-    // chrome keep Inter / the UI sans family.
-    let preview_family = s
-        .preview_font_family
-        .as_deref()
-        .and_then(Family::try_intern)
-        .unwrap_or(Family::Sans);
-    let preview_style =
-        move |size: f32, weight: f32| TextStyle::new(size, weight).family(preview_family);
-    let (preview_bg, preview_accent, preview_text, preview_highlight) = match palette {
-        "midnight" => (c("#181b23"), c("#f2b55c"), c("#f5f2e9"), c("#2e3648")),
-        "jade" => (c("#f3f9f6"), c("#188063"), c("#18322b"), c("#d4ebdf")),
-        _ => (c("#faf7f1"), accent(), c("#2d2621"), c("#ebe1d2")),
-    };
-    let candidate_scale = scale.max(0.8);
-    let mut candidates = row().gap(2.0);
-    for (index, (word, comment)) in [
-        ("万象", "wan xiang"),
-        ("万象更新", "更新"),
-        ("输入法", "ru fu fa"),
-        ("词库", "ci ku"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let mut candidate = col()
-            .key(format!("preview-candidate-{index}"))
-            .gap(1.0)
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(if index == 0 {
-                preview_highlight
-            } else {
-                Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                }
-            })
-            .child(
-                row()
-                    .gap(4.0)
-                    .items_center()
-                    .child(
-                        text(format!("{}.", index + 1))
-                            .font(preview_style(11.0 * candidate_scale, 700.0))
-                            .color(preview_accent),
-                    )
-                    .child(
-                        text(*word)
-                            .font(preview_style(20.0 * candidate_scale, 650.0))
-                            .color(preview_text),
-                    ),
-            );
-        if s.settings.show_comments {
-            candidate = candidate.child(
-                text(*comment)
-                    .font(preview_style(10.5 * candidate_scale, 400.0))
-                    .color(if index == 0 {
-                        preview_accent
-                    } else {
-                        c("#8f8679")
-                    }),
-            );
-        }
-        candidates = candidates.child(candidate);
-    }
-    let preview = col()
-        .key("candidate-preview")
-        .w_full()
-        .gap(7.0)
-        .px(16.0)
-        .py(12.0)
-        .radius(6.0)
-        .fill(preview_bg)
-        .border(1.0, line())
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text("wan xiang")
-                        .key("preview-composition")
-                        .font(preview_style(15.0 * candidate_scale, 650.0))
-                        .color(preview_text),
-                )
-                .child(
-                    row()
-                        .w_fit()
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(4.0)
-                        .fill(preview_highlight)
-                        .child(
-                            text("万象拼音PRO · 中文")
-                                .font(preview_style(10.5 * candidate_scale, 650.0))
-                                .color(preview_accent),
-                        ),
-                ),
-        )
-        .child(candidates);
+    let preview = theme_ui::preview(s, &theme_resolved);
     let current_face = s
         .settings
         .candidate_font
@@ -2766,18 +2637,25 @@ fn appearance_page(s: &App) -> El {
         .gap(14.0)
         .child(page_header(
             "外观与交互",
-            "候选窗与状态菜单使用同一套配色。设置会保存到当前用户的 Imee 配置中，并由独立宿主读取重绘。",
+            "四层主题系统：配色、字体、形状与布局。所有内置与自定义主题都使用共享 Token，由 Rune 预览与独立候选宿主一致解析。",
             s.ping.as_ref(),
         ))
         .child(panel(
             col()
                 .w_full()
                 .gap(10.0)
-                .child(section("候选窗配色"))
-                .child(palettes)
-                .child(section("候选窗大小（所有窗口统一）"))
+                .child(section("主题画廊 · 15 套内置主题"))
+                .child(hint("浅色、深色与风格主题成对调校；跟随系统时会选择同组配对主题。点击卡片立即应用并广播到可见的真实候选窗。"))
+                .child(palettes),
+        ))
+        .child(panel(theme_ui::controls(s, &theme_settings, &theme_resolved)))
+        .child(panel(
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(section("候选窗大小与注释"))
                 .child(scale_row)
-                .child(hint("100% 为统一的紧凑物理像素基准（正文 22px、注释 12.5px）；这里只使用你的全局缩放，不再因某个窗口是 150% DPI 而隐性放大。调整保存后，正在显示的独立候选窗会立即按相同比例重排，其余已迁移窗口共享同一设置。"))
+                .child(hint("100% 为统一物理像素基准；这里的全局缩放会叠加到主题字体 Token 上。主题、缩放、布局与注释修改保存后，独立候选宿主立即按同一份 Token 重绘。"))
                 .child(
                     check("show-comments", "在候选中显示万象注释（读音、辅助码等由方案返回的 comment）", s.settings.show_comments).on_press(|s: &mut App, _tx: &mut Tx| {
                         s.settings.show_comments = !s.settings.show_comments;
@@ -2789,7 +2667,7 @@ fn appearance_page(s: &App) -> El {
             col()
                 .w_full()
                 .gap(9.0)
-                .child(section("输入体验预览"))
+                .child(section("实时主题预览 · 与候选宿主共用同一 Token"))
                 .child(preview)
                 .child(
                     text(s.preview_font_info.clone())
@@ -2799,9 +2677,11 @@ fn appearance_page(s: &App) -> El {
                         .w_full()
                         .wrap(),
                 )
-                .child(hint("提示：候选预览直接加载上方选择的真实字体文件；界面导航仍使用清晰的固定 UI 字体。配色、大小、注释与字体保存在统一设置中，独立宿主自行读取并在保存后重绘可见候选窗。仍加载旧内嵌渲染器的程序需正常重启一次完成迁移。")),
-        ));
-    content.child(panel(font_card))
+                .child(hint("预览直接使用主题 Token 与真实所选字体文件绘制。布局、密度、选中态、品牌胶囊、注释排版、分页与操作提示会随选择即时变化；真实 GDI 候选窗消费同一份解析后的主题。")),
+        ))
+        .child(panel(theme_ui::editor_panel(s)))
+        .child(panel(font_card));
+    content
 }
 
 fn persist_voice_model_dir(s: &mut App) {
@@ -4705,5 +4585,73 @@ mod rune_headless_tests {
             rt.find("diag-copy").is_none(),
             "Rune-only copy-summary action removed"
         );
+    }
+
+    #[test]
+    fn theme_gallery_behaviors_and_custom_editor_persist_through_run_ui() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        for id in [
+            "ink", "midnight", "jade", "pine", "mist", "night_blue", "begonia",
+            "amber_night", "porcelain", "obsidian", "daylight_hc", "pixel",
+            "pixel_night", "frosted", "frosted_night",
+        ] {
+            assert!(rt.find(&format!("theme-card-{id}")).is_some(), "missing gallery card {id}");
+        }
+        rt.click("theme-card-mist");
+        let saved = persisted(&rt);
+        let theme = saved.theme.expect("theme settings persisted");
+        assert_eq!(theme.id, "mist");
+        assert!(!theme.auto_scheme, "explicit gallery click must honor that exact theme");
+        assert_eq!(saved.palette, "mist");
+        rt.click("theme-layout-vertical");
+        rt.click("theme-selection-minimal");
+        rt.click("theme-brand-hidden");
+        rt.click("theme-show-labels");
+        rt.click("theme-follow-system");
+        rt.click("theme-copy-edit");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("theme-editor").is_some(), "custom editor opens with fields");
+        let custom = rt.state.settings.theme.as_ref().unwrap();
+        assert!(custom.id.starts_with("custom-"));
+        assert!(!custom.auto_scheme);
+        assert_eq!(custom.layout, "vertical");
+        assert_eq!(custom.selection, "minimal");
+        assert_eq!(custom.brand, "hidden");
+        assert!(!custom.show_labels);
+
+        rt.click("theme-color-0");
+        rt.key(KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods::CTRL,
+        });
+        rt.paste("#123456");
+        rt.frame(1.0 / 60.0);
+        let edited = persisted(&rt).theme.unwrap();
+        let spec = edited
+            .custom_themes
+            .iter()
+            .find(|t| t.id == edited.id)
+            .expect("active custom theme stored");
+        assert_eq!(spec.palette.bg.hex(), "#123456");
+        assert!(rt.state.settings.theme.is_some());
+
+        // Invalid hex must never write a broken colour into the shared theme.
+        rt.click("theme-color-0");
+        rt.key(KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods::CTRL,
+        });
+        rt.paste("not-a-color");
+        rt.frame(1.0 / 60.0);
+        let unchanged = persisted(&rt).theme.unwrap();
+        let spec2 = unchanged
+            .custom_themes
+            .iter()
+            .find(|t| t.id == unchanged.id)
+            .unwrap();
+        assert_eq!(spec2.palette.bg.hex(), "#123456");
+        assert!(rt.find("theme-editor-notice").is_some());
     }
 }
