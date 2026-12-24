@@ -25,12 +25,12 @@ pub mod menu_hotkey;
 pub mod native_sink;
 pub mod options;
 pub mod protocol;
-#[cfg(windows)]
 pub mod render_protocol;
 pub mod rime;
 pub mod runtime;
 mod secrets;
 pub mod text_commit;
+#[cfg(windows)]
 pub mod tsf_install;
 pub mod tsf_port;
 pub mod upstream;

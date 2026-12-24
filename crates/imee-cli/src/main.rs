@@ -942,6 +942,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(windows)]
         "register-tsf" => {
             let dll = args.value("dll").map(PathBuf::from).unwrap_or_else(|| {
                 std::env::current_exe()
@@ -990,6 +991,7 @@ fn main() {
                 false
             }
         }
+        #[cfg(windows)]
         "unregister-tsf" => {
             let _ = imee_core::tsf_install::unregister();
             if imee_core::tsf_install::is_elevated() {
@@ -1011,6 +1013,11 @@ fn main() {
                 eprintln!("已清理当前用户的 Imee COM 信息；系统语言栏条目需要管理员权限才能移除。");
                 false
             }
+        }
+        #[cfg(not(windows))]
+        "register-tsf" | "unregister-tsf" => {
+            eprintln!("TSF 注册仅适用于 Windows；macOS 请使用输入法应用包安装入口。");
+            false
         }
         other => {
             eprintln!("未知命令：{other}\n");

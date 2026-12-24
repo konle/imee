@@ -188,8 +188,23 @@ fn auto_detect_wanxiang() -> Option<PathBuf> {
             return Some(PathBuf::from(raw));
         }
     }
-    let roaming = std::env::var_os("APPDATA")?;
-    let candidate = PathBuf::from(roaming).join("Rime");
+    let candidate = {
+        #[cfg(windows)]
+        {
+            let roaming = std::env::var_os("APPDATA")?;
+            PathBuf::from(roaming).join("Rime")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME")?;
+            PathBuf::from(home).join("Library").join("Rime")
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let home = std::env::var_os("HOME")?;
+            PathBuf::from(home).join(".config").join("rime")
+        }
+    };
     if candidate.join("wanxiang_pro.schema.yaml").is_file()
         || candidate.join("wanxiang.schema.yaml").is_file()
     {
@@ -231,7 +246,8 @@ impl AppPaths {
         }
     }
 
-    /// Resolve `%IMEE_HOME%` or `%LOCALAPPDATA%\Imee`. An explicit environment
+    /// Resolve `%IMEE_HOME%`, `%LOCALAPPDATA%\Imee` on Windows, or
+    /// `~/Library/Application Support/Imee` on macOS. An explicit environment
     /// override keeps development/test instances isolated from the installed one.
     pub fn discover() -> Self {
         if let Some(raw) = std::env::var_os("IMEE_HOME") {
@@ -239,10 +255,22 @@ impl AppPaths {
                 return Self::new(PathBuf::from(raw));
             }
         }
+        #[cfg(windows)]
         let base = effective_local_appdata()
             .or_else(|| {
                 std::env::var_os("USERPROFILE")
                     .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(target_os = "macos")]
+        let base = std::env::var_os("HOME")
+            .map(|p| PathBuf::from(p).join("Library").join("Application Support"))
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local").join("share"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
         Self::new(base.join("Imee"))
@@ -274,26 +302,46 @@ impl AppPaths {
         Ok(())
     }
 
-    /// Per-home named pipe so test instances never talk to the installed daemon.
-    pub fn pipe_name(&self) -> String {
+    fn endpoint_hash(&self) -> u64 {
         let normalized = self.home.to_string_lossy().to_lowercase();
         let mut hash: u64 = 0xcbf29ce484222325;
         for b in normalized.bytes() {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        format!(r"\\.\pipe\imee-engine-{hash:016x}")
+        hash
     }
 
-    /// Desktop renderer broker shared by every TSF host for this Imee home.
-    pub fn render_pipe_name(&self) -> String {
-        let normalized = self.home.to_string_lossy().to_lowercase();
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for b in normalized.bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100000001b3);
+    /// Per-home local IPC endpoint so test instances never talk to the installed daemon.
+    /// Windows uses a named pipe; Unix platforms use a short socket path under the
+    /// system temporary directory (macOS `sun_path` is limited to 104 bytes).
+    pub fn pipe_name(&self) -> String {
+        #[cfg(windows)]
+        {
+            format!(r"\\.\pipe\imee-engine-{:016x}", self.endpoint_hash())
         }
-        format!(r"\\.\pipe\imee-render-{hash:016x}")
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir();
+            dir.join(format!("imee-engine-{:016x}.sock", self.endpoint_hash()))
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    /// Desktop renderer broker shared by every front-end for this Imee home.
+    pub fn render_pipe_name(&self) -> String {
+        #[cfg(windows)]
+        {
+            format!(r"\\.\pipe\imee-render-{:016x}", self.endpoint_hash())
+        }
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir();
+            dir.join(format!("imee-render-{:016x}.sock", self.endpoint_hash()))
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -324,6 +372,7 @@ pub fn clean_path(path: PathBuf) -> PathBuf {
 /// The desktop engine still lives in the signed-in user's real profile, and
 /// the pipe name is derived from that directory, so resolve the real path via
 /// USERPROFILE (which AppContainer retains) before constructing AppPaths.
+#[cfg(windows)]
 fn effective_local_appdata() -> Option<PathBuf> {
     resolve_local_appdata(
         std::env::var_os("LOCALAPPDATA"),
@@ -331,6 +380,7 @@ fn effective_local_appdata() -> Option<PathBuf> {
     )
 }
 
+#[cfg(any(windows, test))]
 fn resolve_local_appdata(
     local: Option<std::ffi::OsString>,
     profile: Option<std::ffi::OsString>,

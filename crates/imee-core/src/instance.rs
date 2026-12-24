@@ -63,6 +63,47 @@ pub fn acquire_instance(kind: &str, home: &Path) -> std::io::Result<Option<Insta
     Ok(Some(InstanceGuard { handle }))
 }
 
+/// Owns an exclusive `flock` on a per-home lock file on Unix platforms.
+#[cfg(unix)]
+pub struct InstanceGuard {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+pub fn acquire_instance(kind: &str, home: &Path) -> std::io::Result<Option<InstanceGuard>> {
+    use std::os::unix::io::AsRawFd;
+    let state = home.join("state");
+    std::fs::create_dir_all(&state)?;
+    let safe_kind: String = kind
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = state.join(format!("{safe_kind}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EAGAIN)
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(InstanceGuard { _file: file }))
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

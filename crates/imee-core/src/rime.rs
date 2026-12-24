@@ -7,8 +7,6 @@ use crate::error::{ImeeError, Result};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
-use windows_sys::Win32::Foundation::FreeLibrary;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
 pub type RimeSessionId = usize;
 pub type Bool = c_int;
@@ -324,7 +322,7 @@ pub struct RimeApiRaw {
     pub get_state_label: Option<FnGetStateLabel>,
 }
 
-/// Owns the loaded DLL and a pointer to librime's global API table.
+/// Owns the loaded runtime library and a pointer to librime's global API table.
 pub struct RimeLibrary {
     module: *mut c_void,
     api: *mut RimeApiRaw,
@@ -333,38 +331,93 @@ pub struct RimeLibrary {
 // The engine owns this handle and serialises every call through a mutex.
 unsafe impl Send for RimeLibrary {}
 
+#[cfg(windows)]
+fn load_module(path: &Path) -> Result<(*mut c_void, *mut c_void)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), 0) };
+    if module.is_null() {
+        return Err(ImeeError::Rime(format!(
+            "LoadLibraryExW 失败（{}）：{}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let symbol = unsafe { GetProcAddress(module, c"rime_get_api".as_ptr() as *const u8) };
+    let Some(symbol) = symbol else {
+        unsafe { FreeLibrary(module) };
+        return Err(ImeeError::Rime(format!(
+            "{} 不包含 rime_get_api 导出，可能不是 librime。",
+            path.display()
+        )));
+    };
+    Ok((module as *mut c_void, symbol as *const () as *mut c_void))
+}
+
+#[cfg(unix)]
+fn load_module(path: &Path) -> Result<(*mut c_void, *mut c_void)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ImeeError::Rime(format!("路径包含 NUL：{}", path.display())))?;
+    let module = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if module.is_null() {
+        let detail = unsafe {
+            let p = libc::dlerror();
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(ImeeError::Rime(format!(
+            "dlopen 失败（{}）：{}",
+            path.display(),
+            detail
+        )));
+    }
+    let symbol = unsafe { libc::dlsym(module, c"rime_get_api".as_ptr()) };
+    if symbol.is_null() {
+        unsafe { libc::dlclose(module) };
+        return Err(ImeeError::Rime(format!(
+            "{} 不包含 rime_get_api 导出，可能不是 librime。",
+            path.display()
+        )));
+    }
+    Ok((module, symbol))
+}
+
+#[cfg(windows)]
+unsafe fn unload_module(module: *mut c_void) {
+    unsafe {
+        let _ = windows_sys::Win32::Foundation::FreeLibrary(module);
+    }
+}
+
+#[cfg(unix)]
+unsafe fn unload_module(module: *mut c_void) {
+    unsafe {
+        let _ = libc::dlclose(module);
+    }
+}
+
 impl RimeLibrary {
     pub fn load(dll_path: &Path) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(ImeeError::RimeMissing(dll_path.display().to_string()));
         }
-        let wide: Vec<u16> = dll_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), 0) };
-        if module.is_null() {
-            return Err(ImeeError::Rime(format!(
-                "LoadLibraryExW 失败（{}）：{}",
-                dll_path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        let symbol = unsafe { GetProcAddress(module, c"rime_get_api".as_ptr() as *const u8) };
-        let Some(symbol) = symbol else {
-            unsafe { FreeLibrary(module) };
-            return Err(ImeeError::Rime(format!(
-                "{} 不包含 rime_get_api 导出，可能不是 librime。",
-                dll_path.display()
-            )));
-        };
+        let (module, symbol) = load_module(dll_path)?;
         // SAFETY: the exported symbol has the documented `RimeApi* rime_get_api()` signature.
         let getter: unsafe extern "C" fn() -> *mut RimeApiRaw =
             unsafe { std::mem::transmute(symbol) };
         let api = unsafe { getter() };
         if api.is_null() {
-            unsafe { FreeLibrary(module) };
+            unsafe { unload_module(module) };
             return Err(ImeeError::Rime("rime_get_api 返回空指针。".into()));
         }
         Ok(Self { module, api })
@@ -392,13 +445,11 @@ impl RimeLibrary {
 impl Drop for RimeLibrary {
     fn drop(&mut self) {
         if !self.module.is_null() {
-            unsafe { FreeLibrary(self.module) };
+            unsafe { unload_module(self.module) };
             self.module = ptr::null_mut();
         }
     }
 }
-
-use std::os::windows::ffi::OsStrExt;
 
 /// Copy and free a C string allocated by librime.
 pub(crate) unsafe fn take_c_string(ptr: *mut c_char) -> String {

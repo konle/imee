@@ -309,8 +309,124 @@ fn font_value_score(value_name: &str, family: &str) -> Option<i32> {
 }
 
 #[cfg(not(windows))]
+fn font_family_from_file(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head).ok()?;
+    let font_off = if &head[0..4] == b"ttcf" {
+        let mut off = [0u8; 4];
+        file.seek(SeekFrom::Start(12)).ok()?;
+        file.read_exact(&mut off).ok()?;
+        u32::from_be_bytes(off) as u64
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(font_off)).ok()?;
+    let mut sfnt = [0u8; 12];
+    file.read_exact(&mut sfnt).ok()?;
+    let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+    if num_tables == 0 || num_tables > 512 {
+        return None;
+    }
+    let mut records = vec![0u8; num_tables * 16];
+    file.read_exact(&mut records).ok()?;
+    let mut name_off = None;
+    let mut name_len = 0usize;
+    for i in 0..num_tables {
+        let rec = &records[i * 16..i * 16 + 16];
+        if &rec[0..4] == b"name" {
+            name_off = Some(u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as u64);
+            name_len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+            break;
+        }
+    }
+    let name_off = name_off?;
+    if name_len == 0 || name_len > 8 * 1024 * 1024 {
+        return None;
+    }
+    let mut name_table = vec![0u8; name_len];
+    file.seek(SeekFrom::Start(name_off)).ok()?;
+    file.read_exact(&mut name_table).ok()?;
+    // Re-wrap the name table as a minimal one-table sfnt so the shared parser
+    // can be reused for TTF/OTF/TTC faces.
+    let mut synthetic = vec![0u8; 12 + 16 + name_len];
+    synthetic[4..6].copy_from_slice(&1u16.to_be_bytes());
+    synthetic[12..16].copy_from_slice(b"name");
+    synthetic[12 + 8..12 + 12].copy_from_slice(&(28u32).to_be_bytes());
+    synthetic[12 + 12..12 + 16].copy_from_slice(&(name_len as u32).to_be_bytes());
+    synthetic[28..].copy_from_slice(&name_table);
+    font_family_from_bytes(&synthetic)
+}
+
+#[cfg(not(windows))]
+fn system_font_index() -> &'static Vec<(String, PathBuf)> {
+    use std::sync::OnceLock;
+    static INDEX: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        roots.push(PathBuf::from("/System/Library/Fonts"));
+        roots.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Library").join("Fonts"));
+        }
+        roots.push(PathBuf::from("/usr/share/fonts"));
+        let mut files = Vec::new();
+        fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+            if depth > 3 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, depth + 1, out);
+                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "ttf" | "otf" | "ttc" | "otc"
+                    ) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        for root in roots {
+            walk(&root, 0, &mut files);
+        }
+        let mut out = Vec::new();
+        for file in files {
+            if let Some(family) = font_family_from_file(&file) {
+                out.push((family, file));
+            }
+        }
+        out
+    })
+}
+
+#[cfg(not(windows))]
 pub fn system_font_families() -> Vec<String> {
-    Vec::new()
+    let mut names: Vec<String> = system_font_index()
+        .iter()
+        .map(|(family, _)| family.clone())
+        .collect();
+    names.sort_by_key(|s| s.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+#[cfg(not(windows))]
+pub fn resolve_system_font_file(family: &str) -> Option<PathBuf> {
+    let family = family.trim();
+    if family.is_empty() {
+        return None;
+    }
+    system_font_index()
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(family))
+        .map(|(_, path)| path.clone())
 }
 
 #[cfg(test)]

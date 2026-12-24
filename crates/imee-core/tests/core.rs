@@ -385,6 +385,7 @@ fn settings_round_trip_and_isolated_pipe_names() {
     assert!(loaded.wanxiang_path.unwrap().ends_with("我的词库\\Rime") || cfg!(not(windows)));
 }
 
+#[cfg(windows)]
 #[test]
 fn machine_tsf_registration_is_guarded_by_elevation() {
     use imee_core::tsf_install;

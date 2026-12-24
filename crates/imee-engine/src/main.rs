@@ -2,7 +2,7 @@
 //! and grammar state) and serves any number of TSF client threads over a local
 //! named pipe. All menus are generated from the compiled YAML catalog.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use imee_core::VERSION;
 use imee_core::catalog::{Catalog, SwitchInfo};

@@ -5,14 +5,10 @@ use crate::error::{ImeeError, Result};
 use crate::ipc::connect_pipe;
 use crate::protocol::{Request, Response};
 use crate::runtime::engine_daemon_path;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
-};
 
+#[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// One synchronous request to a running daemon. A zero timeout makes a single probe.
@@ -48,7 +44,14 @@ pub fn daemon_engine_path() -> Result<std::path::PathBuf> {
     })
 }
 
+#[cfg(windows)]
 pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
     // Use CreateProcessW with bInheritHandles = FALSE. Rust's Command on Windows
     // may still let the resident daemon inherit a caller's redirected stdout pipe,
     // which would keep consoles and CI runners waiting until the daemon exits.
@@ -101,6 +104,27 @@ pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
         CloseHandle(info.hProcess);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(engine_exe);
+    command
+        .arg("--home")
+        .arg(&paths.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| ImeeError::Ipc(format!("无法启动 {}：{e}", engine_exe.display())))
 }
 
 /// Start the daemon if it is not already running and wait for a Pong.
