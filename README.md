@@ -394,6 +394,25 @@ imee-cli unregister-tsf                    # 移除 Imee 的 TSF 注册
 
 `imee-engine.exe` 由 GUI / TSF 自动在后台拉起，不需要手动运行。它用 `CreateProcessW` 以不继承句柄的分离方式启动，因此关闭终端不会停掉引擎，重定向输出也不会被常驻进程卡住。
 
+## macOS 平台（InputMethodKit + AppKit + Rune）
+
+macOS 前端与 Windows TSF 分开实现，共享同一个 Rust 引擎、JSON 协议和 Rune 设置应用：
+
+- `macos/InputMethod/`：InputMethodKit 输入法进程、原生 AppKit 候选窗/状态面板与 `NSStatusItem` 菜单栏；
+- `crates/imee-core`：Unix domain socket IPC、`librime*.dylib` 加载、macOS 应用路径、Keychain 凭据和系统字体枚举；
+- `crates/imee-gui`：Rune 设置窗口与主题编辑器按平台条件编译，在 macOS 上也能构建；
+- `runtime/rime-runtime.json` 同时固定官方 macOS universal librime 包（含 `rime-plugins/` 与 OpenCC 运行时依赖）。
+
+在 macOS 上构建与安装：
+
+```bash
+bash scripts/prepare-rime.sh
+bash scripts/build-macos.sh --release
+bash macos/install.sh dist/macos/Imee.app
+```
+
+产物在 `dist/macos/Imee.app` 和 `dist/macos/Imee-<version>-macOS.zip`。当前 macOS 阶段已覆盖输入法前端、引擎、设置和菜单栏；语音/AI 的 macOS 原生适配、universal2 合并、正式 Developer ID 公证仍需在 Mac 上继续验收。
+
 ## 从源码构建
 
 环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。设置中心 `imee.exe` 与 AI 面板 `imee-ai-host.exe` 使用 **Rune**（`anomalyco/rune`）：它是固定在根 `Cargo.toml` / `Cargo.lock` 的 **git 依赖**（rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084`），不是 crates.io 上的同名脚本语言，也没有可用的 tagged 发布；首次构建需能访问 `https://github.com/anomalyco/rune` 拉取该 rev（或已有 Cargo 缓存/离线镜像）。当前依赖树不含 eframe/egui；候选窗、托盘与语音胶囊仍为原生 Win32/GDI 与 Rust，不经过 Rune。librime 运行时不再提交到仓库：`runtime\rime-runtime.json` 固定官方 1.17.0 预编译包的版本、URL 与 SHA-256，`scripts\prepare-rime.ps1` 在构建期间下载并校验到 `target\rime-runtime\`；共享数据固定在 `runtime\rime-data`。构建发布包不需要本机安装 Weasel/Rime。

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core and settings tests
+        run: cargo test -p imee-core -p imee-gui
+      - name: Prepare pinned librime runtime
+        shell: pwsh
+        run: ./scripts/prepare-rime.ps1
+      - name: Build Windows release (no installer)
+        shell: pwsh
+        run: cargo build --workspace --release
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core/engine/CLI/settings compile check
+        run: |
+          cargo check -p imee-core -p imee-engine -p imee-cli -p imee-gui
+          cargo test -p imee-core
+      - name: Build macOS InputMethodKit app
+        run: bash scripts/build-macos.sh --release
+      - name: Upload macOS app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Imee-macOS
+          path: dist/macos/Imee-*.zip

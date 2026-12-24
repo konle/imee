@@ -104,6 +104,15 @@ Windows 高分屏有多个坐标空间。Electron/Chromium TSF 宿主为 PMv2、
 
 开发机最初从已安装 Weasel 1.17.0 读取 `rime.dll` 和共享数据，随后曾将该运行时原样固定在仓库 `vendor/rime/win-x64`。现已移除仓库内的 librime 二进制：`runtime/rime-runtime.json` 固定官方 `rime/librime` Release 的资产、版本、插件与 SHA-256；`scripts/prepare-rime.ps1` / `prepare-rime.sh` 在构建期间下载官方预编译包并校验到 `target/rime-runtime/<version>/<platform>/`，仓库只保留共享预设与许可数据 `runtime/rime-data/`。Windows 与 macOS 共用这一清单（macOS universal 包含 `librime*.dylib` 与 `rime-plugins/`），显式 `-RimeRuntimeDir` / `IMEE_RIME_RUNTIME_DIR` 仍作为实验覆盖；`build-release.ps1` 默认自动准备运行时。当前固定版本 1.17.0 与先前 vendored `rime.dll` 哈希 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b` 一致；后续升级需在 Windows 与 macOS 上重新跑 Wanxiang 部署/Lua/OpenCC 回归并更新许可证说明。
 
+## 跨平台接入：macOS InputMethodKit 前端（进行中）
+
+Windows 与 macOS 共享 `imee-core` / `imee-engine` / `imee-cli` 的 Rust 引擎、YAML 菜单模型和 JSON 协议，平台前端按目标系统分别实现：
+
+- **IPC / 路径 / 运行时**：`imee-core::ipc` 在 Windows 使用命名管道，在 Unix 使用 `/tmp/imee-*.sock` Unix domain socket；`AppPaths` 在 macOS 使用 `~/Library/Application Support/Imee`，`rime.rs` 用 `dlopen` 加载 `librime*.dylib`，`runtime.rs` 从 `Contents/Frameworks` 与 `Contents/Resources/rime-data` 解析应用包内运行时；`instance.rs` 在 Unix 使用 `flock`；凭据在 macOS 走登录 Keychain。
+- **macOS 输入法前端**：`macos/InputMethod/` 为 Swift + InputMethodKit + AppKit 的约 500 行 MVP，`EngineClient` 通过同一 Unix socket 协议与 `imee-engine` 通信并自动拉起引擎，原生 `NSPanel` 渲染候选窗与 `Ctrl + \`` 状态面板，`NSStatusItem` 提供菜单栏入口；`scripts/build-macos.sh` 组装 `Imee.app`、复制官方 universal librime/dylib/plugins、共享 `rime-data` 并 ad-hoc/Developer ID 签名、打包 zip。
+- **Rune 设置**：`imee-gui` 去掉无条件 Windows 依赖与 `creation_flags`，字体枚举在 mac 上通过扫描系统字体目录的 OpenType `name` 表实现，AI 面板唤醒/目录打开按平台分支；`cargo check --target x86_64-apple-darwin -p imee-gui` 已通过。
+- **未完成边界**：macOS 语音 worker/全局热键、AI 选区捕获与原生提交、universal2 合并、正式公证仍需在真实 Mac 上开发验收；当前 Windows 构建与回归保持通过。
+
 ## 0.15.0 Rune 主界面、候选窗主题/背景与事务式安装器
 
 ### Rune 设置与 AI 面板

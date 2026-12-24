@@ -94,12 +94,23 @@ cp -R "$ROOT/runtime/rime-data/." "$STAGE/Contents/Resources/rime-data/"
 
 # Fix install names for the non-system dylibs. librime and its plugins already
 # use @rpath/@loader_path on official builds; re-signing below preserves them.
+ENTITLEMENTS="$ROOT/macos/entitlements.plist"
 if [ -n "$SIGN_IDENTITY" ]; then
   echo "Signing Imee.app with $SIGN_IDENTITY ..."
-  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$STAGE"
+  codesign --force --deep --options runtime --timestamp \
+    --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$STAGE"
 else
   echo "Ad-hoc signing Imee.app (development only) ..."
   codesign --force --deep --sign - "$STAGE"
 fi
+
+# Package a portable zip for manual verification/distribution.
+PACKAGE="$ROOT/dist/macos/Imee-${VERSION}-macOS.zip"
+rm -f "$PACKAGE" "$PACKAGE.sha256"
+ditto -c -k --keepParent "$STAGE" "$PACKAGE"
+HASH="$(shasum -a 256 "$PACKAGE" | awk '{print $1}')"
+printf '%s  %s\n' "$HASH" "$(basename "$PACKAGE")" > "$PACKAGE.sha256"
+echo "Packaged $PACKAGE"
+echo "SHA256 $HASH"
 
 echo "Built $STAGE"
