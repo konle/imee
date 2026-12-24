@@ -322,10 +322,7 @@ impl AppPaths {
         }
         #[cfg(unix)]
         {
-            let dir = std::env::temp_dir();
-            dir.join(format!("imee-engine-{:016x}.sock", self.endpoint_hash()))
-                .to_string_lossy()
-                .into_owned()
+            format!("/tmp/imee-engine-{:016x}.sock", self.endpoint_hash())
         }
     }
 
@@ -337,10 +334,7 @@ impl AppPaths {
         }
         #[cfg(unix)]
         {
-            let dir = std::env::temp_dir();
-            dir.join(format!("imee-render-{:016x}.sock", self.endpoint_hash()))
-                .to_string_lossy()
-                .into_owned()
+            format!("/tmp/imee-render-{:016x}.sock", self.endpoint_hash())
         }
     }
 
