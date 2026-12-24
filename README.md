@@ -396,7 +396,7 @@ imee-cli unregister-tsf                    # 移除 Imee 的 TSF 注册
 
 ## 从源码构建
 
-环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。设置中心 `imee.exe` 与 AI 面板 `imee-ai-host.exe` 使用 **Rune**（`anomalyco/rune`）：它是固定在根 `Cargo.toml` / `Cargo.lock` 的 **git 依赖**（rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084`），不是 crates.io 上的同名脚本语言，也没有可用的 tagged 发布；首次构建需能访问 `https://github.com/anomalyco/rune` 拉取该 rev（或已有 Cargo 缓存/离线镜像）。当前依赖树不含 eframe/egui；候选窗、托盘与语音胶囊仍为原生 Win32/GDI 与 Rust，不经过 Rune。运行库已随仓库固定在 `vendor\rime\win-x64`，构建发布包不需要本机安装 Weasel/Rime。
+环境：Windows 10/11 x64、Rust stable（edition 2024，已用 Rust 1.99.1 验证）、Visual Studio Build Tools（MSVC 链接器）与 Windows SDK；图形安装器由 Windows 自带的 .NET Framework 4.x x64 `csc.exe` 编译（Windows 11 默认已有）。设置中心 `imee.exe` 与 AI 面板 `imee-ai-host.exe` 使用 **Rune**（`anomalyco/rune`）：它是固定在根 `Cargo.toml` / `Cargo.lock` 的 **git 依赖**（rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084`），不是 crates.io 上的同名脚本语言，也没有可用的 tagged 发布；首次构建需能访问 `https://github.com/anomalyco/rune` 拉取该 rev（或已有 Cargo 缓存/离线镜像）。当前依赖树不含 eframe/egui；候选窗、托盘与语音胶囊仍为原生 Win32/GDI 与 Rust，不经过 Rune。librime 运行时不再提交到仓库：`runtime\rime-runtime.json` 固定官方 1.17.0 预编译包的版本、URL 与 SHA-256，`scripts\prepare-rime.ps1` 在构建期间下载并校验到 `target\rime-runtime\`；共享数据固定在 `runtime\rime-data`。构建发布包不需要本机安装 Weasel/Rime。
 
 ### 一条命令从源码生成 Setup EXE
 
@@ -416,7 +416,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 1. `cargo build --workspace --release`：编译 workspace 全部 9 个 crate，生成 `imee.exe`（Rune 设置）、`imee-ai-host.exe`（Rune AI）、`imee-ui-host.exe`（原生 GDI 宿主）、`imee-tray.exe`、`imee-voice-worker.exe`、`imee-cli.exe`、`imee-engine.exe` 与 `imee_tsf.dll`；随后安装 `i686-pc-windows-msvc` target 并执行 `cargo build -p imee-tsf --target i686-pc-windows-msvc --release` 生成 x86 TSF 伴随 DLL。首次编译需拉取 crates（含 Rune git 依赖）并编译，耗时数分钟；后续增量编译较快。
 2. `cargo test -p imee-core --quiet`：运行核心 72 项库内单元测试 + 10 项集成测试（共 82 项），失败则中止打包；可加 `-SkipTests` 跳过。**注意**：正式脚本目前只跑 `imee-core` 测试；完整回归请另跑下方命令（四目标 143 项，或 `cargo test --workspace --offline` 全量 146 项）。
-3. 在 `dist\Imee\` 组装便携目录：复制上述发布二进制与 `imee_tsf_0_15_0_x86.dll`，使用仓库内哈希固定的 librime `rime.dll`、`data/`、许可文本，复制安装/卸载脚本、README 与许可，并写入版本标记 `BUILD-INFO.txt`（`Imee 0.15.0`、`Channel: official main (Rune)`、提交与构建时间；安装器同时兼容历史预览包的 `RUNE-PREVIEW.txt`）。
+3. 在 `dist\Imee\` 组装便携目录：复制上述发布二进制与 `imee_tsf_0_15_0_x86.dll`，使用构建期间下载并校验的官方 librime 1.17.0 `rime.dll`、`runtime\rime-data\` 共享数据、许可文本，复制安装/卸载脚本、README 与许可，并写入版本标记 `BUILD-INFO.txt`（`Imee 0.15.0`、`Channel: official main (Rune)`、提交与构建时间；安装器同时兼容历史预览包的 `RUNE-PREVIEW.txt`）。
 4. 用 `Compress-Archive` 生成 `dist\Imee-0.15.0-win-x64.zip`（便携包），它同时是安装器的内嵌载荷。
 5. 用 `csc.exe` 编译 `target\release-build\ImeeSetup.Release.cs`（从 `packaging\ImeeSetup.cs` 复制并按 `Cargo.toml` 版本写入正式徽标），将 `packaging\setup.manifest`（`requireAdministrator`、x64 Common Controls）嵌入 PE，通过 `/resource:<zip>,ImeePayload.zip` 把整个载荷嵌入单文件。
 6. 输出最终产物与各自的 SHA-256 文件：
@@ -429,13 +429,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 **预览脚本的历史定位**：`scripts/build-rune-preview.ps1` 属于 0.14.3–0.14.5-rune.1 的 Rune 预览通道，产物在 `dist\rune-preview\` 下、命名带 `Imee-Rune-Preview-…`，并写入历史标记 `RUNE-PREVIEW.txt` 与预览徽标；它不是 0.15.0 的发布入口，0.15.0 正式包请使用 `scripts/build-release.ps1`（或 `build.cmd`）。预览通道的构建记录与人工验收要点保留在 [docs/RUNE-PREVIEW.md](docs/RUNE-PREVIEW.md)。
 
-**运行时来源说明（重要）**：这个仓库包含 Imee 的全部 Rust/C#/安装器源码、打包脚本，以及 **vendored 的 Weasel 0.17.4 运行时**：`vendor\rime\win-x64\rime.dll`（librime 1.17.0）、共享 `data/` 与许可文本均原样固定，`runtime.json` 记录上游、来源、文件数及每个文件的 SHA-256。默认发布构建直接使用该目录，不探测或依赖本机的 Weasel 安装，也不联网下载运行时。它仍是第三方预编译运行时，不从本仓库源码重编 librime；覆盖目录前可用 `runtime.json` 校验。若要显式测试另一份本地运行时，可传：
+**运行时来源说明（重要）**：这个仓库包含 Imee 的全部 Rust/C#/安装器源码和打包脚本，但**不再提交 librime 二进制**。`runtime\rime-runtime.json` 固定官方 `rime/librime` 1.17.0 Release 的 Windows/x64 与 macOS/universal 预编译包地址、字节数和 SHA-256（含 librime-lua、librime-octagram、librime-predict 插件记录）；共享 Rime 预设与 OpenCC 数据固定在 `runtime\rime-data\` 与 `runtime\WEASEL-LICENSE.txt`。默认发布构建会调用 `scripts\prepare-rime.ps1`，把官方包下载到 `target\rime-runtime\downloads\`、校验哈希并解压到 `target\rime-runtime\<版本>\<平台>\`，不探测或依赖本机的 Weasel 安装；也可以提前运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\prepare-rime.ps1
+```
+
+macOS 使用对应的 `bash scripts/prepare-rime.sh`（当前固定了官方 universal 包）。若要显式测试另一份本地运行时，仍可传：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -RimeRuntimeDir "D:\Tools\weasel-0.17.4"
 ```
 
-也可以设置环境变量 `IMEE_RIME_RUNTIME_DIR` 后运行 `build.cmd`。若目录中没有 `rime.dll`、`data\default.yaml` 或 C# 编译器，脚本会明确报错中止。生成物未签名；每次 `csc` 重新链接的 EXE 可能带不同时间戳/哈希，但对应 `.sha256` 始终由本次构建写入。
+也可以设置环境变量 `IMEE_RIME_RUNTIME_DIR` 后运行 `build.cmd`。若缓存、下载或哈希校验失败，或目录中没有 `rime.dll`、`data\default.yaml`、C# 编译器，脚本会明确报错中止。生成物未签名；每次 `csc` 重新链接的 EXE 可能带不同时间戳/哈希，但对应 `.sha256` 始终由本次构建写入。运行时的固定与升级流程见 [runtime/README.md](runtime/README.md)。
 
 只编译、不打包时可以使用常规 Cargo 命令：
 

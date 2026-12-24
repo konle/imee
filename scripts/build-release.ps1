@@ -11,25 +11,27 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 
-$vendoredRuntime = Join-Path $root "vendor\rime\win-x64"
-if (-not $RimeRuntimeDir -and (Test-Path -LiteralPath (Join-Path $vendoredRuntime "rime.dll"))) {
-    # Release builds use the checked-in, hash-pinned runtime and need neither
-    # Weasel nor any other Rime installation on the build machine.
-    $RimeRuntimeDir = $vendoredRuntime
-    Write-Host "Using vendored Rime runtime: $vendoredRuntime"
-}
+$runtimeData = Join-Path $root "runtime\rime-data"
 if (-not $RimeRuntimeDir) {
-    $base = Join-Path $env:ProgramFiles "Rime"
-    $candidate = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "rime.dll") } |
-        Sort-Object Name -Descending | Select-Object -First 1
-    if (-not $candidate) { throw "No installed Weasel/librime runtime found under $base. Pass -RimeRuntimeDir." }
-    $RimeRuntimeDir = $candidate.FullName
+    # Fetch the pinned official librime release into target/rime-runtime and
+    # verify its SHA-256. The binary is not stored in Git.
+    $prepare = Join-Path $PSScriptRoot "prepare-rime.ps1"
+    Write-Host "Preparing pinned librime runtime ..."
+    $prepared = & $prepare -DataDir $runtimeData
+    $RimeRuntimeDir = [string](@($prepared) | Select-Object -Last 1)
+    $RimeRuntimeDir = $RimeRuntimeDir.Trim()
+    if (-not $RimeRuntimeDir) { throw "prepare-rime.ps1 did not return a runtime directory" }
+    Write-Host "Using prepared Rime runtime: $RimeRuntimeDir"
+} else {
+    Write-Host "Using explicit Rime runtime: $RimeRuntimeDir"
 }
 $rimeDll = Join-Path $RimeRuntimeDir "rime.dll"
 $rimeData = Join-Path $RimeRuntimeDir "data"
+if (-not (Test-Path -LiteralPath (Join-Path $rimeData "default.yaml"))) {
+    $rimeData = $runtimeData
+}
 if (-not (Test-Path -LiteralPath $rimeDll)) { throw "rime.dll not found in $RimeRuntimeDir" }
-if (-not (Test-Path -LiteralPath (Join-Path $rimeData "default.yaml"))) { throw "Rime shared data/ not found in $RimeRuntimeDir" }
+if (-not (Test-Path -LiteralPath (Join-Path $rimeData "default.yaml"))) { throw "Rime shared data/ not found in $RimeRuntimeDir or $runtimeData" }
 
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { $version = "0.1.0" }
@@ -74,7 +76,7 @@ foreach ($name in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
     $src = Join-Path $root $name
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $stage -Force }
 }
-$weaselLicense = Join-Path $RimeRuntimeDir "LICENSE.txt"
+$weaselLicense = Join-Path $root "runtime\WEASEL-LICENSE.txt"
 if (Test-Path -LiteralPath $weaselLicense) { Copy-Item -LiteralPath $weaselLicense -Destination (Join-Path $stage "WEASEL-LICENSE.txt") -Force }
 
 # Official release marker consumed by the transactional installer's staged

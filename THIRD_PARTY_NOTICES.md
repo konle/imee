@@ -6,15 +6,15 @@ Imee 自己的源代码采用 MIT License（见 [LICENSE](LICENSE)）。
 
 ## Rime 输入法引擎（librime）
 
-- 文件：`rime.dll`（由本机已安装的 Weasel 发行版原样复制；开发验证时版本为 librime 1.17.0）。
+- 文件：`rime.dll`（Windows）或 `librime*.dylib` 与 `rime-plugins/*.dylib`（macOS）。构建期间由 `scripts/prepare-rime.ps1` / `scripts/prepare-rime.sh` 从官方 `rime/librime` GitHub Release 1.17.0 下载，并按 `runtime/rime-runtime.json` 校验字节数与 SHA-256；仓库本身不保存这些二进制文件。
 - 项目：<https://github.com/rime/librime>
-- 许可：BSD 3-Clause；同时该构建包含 Rime 生态的插件（如 librime-lua、librime-octagram、OpenCC 数据等），其各自许可与版权归原作者所有。
-- 随包 `WEASEL-LICENSE.txt` 是运行时的上游发行说明与许可文本；请以其为准。
+- 许可：BSD 3-Clause；该官方构建包含 Rime 生态插件 `hchunhui/librime-lua`、`lotem/librime-octagram`、`rime/librime-predict`（版本记录于 `runtime/rime-runtime.json`），OpenCC 等第三方组件各自许可与版权归原作者所有。
+- 随包 `WEASEL-LICENSE.txt` 与 `THIRD_PARTY_NOTICES.md` 作为上游说明与许可提示；请以各上游项目的许可文本为准。
 
 ## Rime 共享预设数据
 
-- 目录：`data/`（例如 `default.yaml`、`key_bindings.yaml`、`punct_translator` 所需预设、OpenCC 配置、内置预览配置）。
-- 来源：本机安装的 Weasel 0.17.4 的只读 `data/` 目录，原样随包提供。
+- 目录：`runtime/rime-data/`（打包后为 `data/`，例如 `default.yaml`、`key_bindings.yaml`、`punct_translator` 所需预设、OpenCC 配置与内置预览配置）。
+- 来源：自本机安装的 Weasel 0.17.4 的只读 `data/` 目录整理而来，原样随包提供；运行时下载的官方 librime 包本身不含这些预设文件。
 - 项目：<https://github.com/rime/weasel>、<https://github.com/rime/rime-prelude> 等。
 - 许可：以各预设文件所属上游项目为准；Weasel 整体采用 GPL-3.0。
 

@@ -51,17 +51,22 @@ foreach ($name in @("imee.exe", "imee-tray.exe", "imee-ui-host.exe", "imee-voice
 $tsfVersion = $version.Replace('.', '_')
 $x86TsfName = "imee_tsf_${tsfVersion}_x86.dll"
 Copy-Item -LiteralPath (Join-Path $root "target\i686-pc-windows-msvc\release\imee_tsf.dll") -Destination (Join-Path $stage $x86TsfName) -Force
-$runtimeDir = Join-Path $root "vendor\rime\win-x64"
+$runtimeData = Join-Path $root "runtime\rime-data"
+$prepare = Join-Path $PSScriptRoot "prepare-rime.ps1"
+$prepared = & $prepare -DataDir $runtimeData
+$runtimeDir = [string](@($prepared) | Select-Object -Last 1)
+$runtimeDir = $runtimeDir.Trim()
+if (-not $runtimeDir) { throw "prepare-rime.ps1 did not return a runtime directory" }
 Copy-Item -LiteralPath (Join-Path $runtimeDir "rime.dll") -Destination (Join-Path $stage "rime.dll") -Force
-Copy-Item -LiteralPath (Join-Path $runtimeDir "data") -Destination (Join-Path $stage "data") -Recurse -Force
+Copy-Item -LiteralPath $runtimeData -Destination (Join-Path $stage "data") -Recurse -Force
 foreach ($name in @("install.ps1", "install.cmd", "uninstall.ps1", "uninstall.cmd")) {
     Copy-Item -LiteralPath (Join-Path $root "packaging\$name") -Destination $stage -Force
 }
 foreach ($name in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $stage -Force
 }
-if (Test-Path -LiteralPath (Join-Path $runtimeDir "LICENSE.txt")) {
-    Copy-Item -LiteralPath (Join-Path $runtimeDir "LICENSE.txt") -Destination (Join-Path $stage "WEASEL-LICENSE.txt") -Force
+if (Test-Path -LiteralPath (Join-Path $root "runtime\WEASEL-LICENSE.txt")) {
+    Copy-Item -LiteralPath (Join-Path $root "runtime\WEASEL-LICENSE.txt") -Destination (Join-Path $stage "WEASEL-LICENSE.txt") -Force
 }
 
 $commit = (git rev-parse --short HEAD).Trim()

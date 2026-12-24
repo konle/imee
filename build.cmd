@@ -1,8 +1,8 @@
 @echo off
 setlocal
 rem One-command release build for Imee.
-rem Usage: build.cmd [-RimeRuntimeDir "C:\Program Files\Rime\weasel-0.17.4"] [-SkipTests]
-rem Optional: set IMEE_RIME_RUNTIME_DIR to point at the installed Weasel folder.
+rem Usage: build.cmd [-SkipTests] [-RimeRuntimeDir <override-directory>]
+rem By default the pinned official librime release is fetched and verified by scripts\prepare-rime.ps1.
 set "SCRIPT=%~dp0scripts\build-release.ps1"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" %*
 set "RC=%ERRORLEVEL%"
