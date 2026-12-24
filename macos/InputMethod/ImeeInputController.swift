@@ -22,6 +22,16 @@ final class ImeeInputController: IMKInputController {
         candidatePanel.onSelect = { [weak self] index in
             self?.selectCandidate(index)
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMenuBarShowPanel),
+            name: .imeeShowStatusPanel,
+            object: nil
+        )
+    }
+
+    @objc private func handleMenuBarShowPanel() {
+        showStatusPanel(at: NSEvent.mouseLocation)
     }
 
     override func activateServer(_ sender: Any!) {

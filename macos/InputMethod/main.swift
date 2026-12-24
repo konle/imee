@@ -11,8 +11,9 @@ let bundleIdentifier = bundle.bundleIdentifier ?? "com.konle.imee.inputmethod"
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
 let server = IMKServer(name: connectionName, bundleIdentifier: bundleIdentifier)
+let menuBar = MenuBarController()
 
-// Keep the server and application alive for the lifetime of the input method.
-withExtendedLifetime(server) {
+// Keep the server, menu bar item and application alive for the lifetime of the input method.
+withExtendedLifetime((server, menuBar)) {
     application.run()
 }

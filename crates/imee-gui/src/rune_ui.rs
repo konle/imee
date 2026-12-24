@@ -302,42 +302,51 @@ impl App {
         // performs handle.show()/focus() on its UI thread, exactly like the
         // working global-hotkey path. This is deliberately not a hotkey-open
         // event: it must not capture the settings window or clear a draft.
-        const MSG_SHOW_FROM_SETTINGS: u32 = 0x8000 + 0x41; // WM_APP + 0x41
-        unsafe {
-            if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                windows::core::w!("ImeeAiHotkeys.v1"),
-                windows::core::w!("Imee AI hotkeys"),
-            ) {
-                if !hwnd.0.is_null() {
-                    if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        hwnd,
-                        MSG_SHOW_FROM_SETTINGS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    )
-                    .is_ok()
-                    {
-                        self.ai_status = Some(("已激活常驻 AI 面板。".into(), true));
-                        return;
+        #[cfg(windows)]
+        {
+            const MSG_SHOW_FROM_SETTINGS: u32 = 0x8000 + 0x41; // WM_APP + 0x41
+            unsafe {
+                if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    windows::core::w!("ImeeAiHotkeys.v1"),
+                    windows::core::w!("Imee AI hotkeys"),
+                ) {
+                    if !hwnd.0.is_null() {
+                        if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd,
+                            MSG_SHOW_FROM_SETTINGS,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        )
+                        .is_ok()
+                        {
+                            self.ai_status = Some(("已激活常驻 AI 面板。".into(), true));
+                            return;
+                        }
                     }
                 }
             }
         }
         let exe = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("imee-ai-host.exe")));
+            .and_then(|p| p.parent().map(|d| d.join(platform_exe("imee-ai-host"))));
         let Some(exe) = exe.filter(|p| p.is_file()) else {
-            self.ai_status = Some(("找不到 imee-ai-host.exe；请使用完整安装包。".into(), false));
+            self.ai_status = Some((
+                format!(
+                    "找不到 {}；请使用完整安装包。",
+                    platform_exe("imee-ai-host")
+                ),
+                false,
+            ));
             return;
         };
-        match std::process::Command::new(&exe)
+        let mut command = std::process::Command::new(&exe);
+        command
             .arg("--show")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn()
-        {
+            .stderr(std::process::Stdio::null());
+        background_command(&mut command);
+        match command.spawn() {
             Ok(child) => {
                 self.ai_status = Some((
                     format!(
@@ -3576,8 +3585,25 @@ fn ai_page(s: &App) -> El {
 }
 
 fn open_directory_in_explorer(path: &PathBuf) {
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(path)
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    let _ = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -3866,6 +3892,8 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
 }
 
 pub(super) fn run() {
+    #[cfg(target_os = "macos")]
+    rune::prewarm_gpu();
     let mut spec = AppSpec::<App>::new(
         "Imee · 万象输入法",
         (1100.0, 720.0),

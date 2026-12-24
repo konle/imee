@@ -41,7 +41,7 @@ fi
 
 if [ "$SKIP_RUST" -eq 0 ]; then
   echo "Building Rust engine/CLI for macOS ($PROFILE) ..."
-  (cd "$ROOT" && cargo build -p imee-core -p imee-engine -p imee-cli "${CARGO_ARGS[@]}")
+  (cd "$ROOT" && cargo build -p imee-core -p imee-engine -p imee-cli -p imee-gui "${CARGO_ARGS[@]}")
   TARGET_DIR="$ROOT/target/$PROFILE"
 else
   TARGET_DIR="$ROOT/target/$PROFILE"
@@ -58,6 +58,7 @@ xcrun swiftc -O \
   -o "$STAGE/Contents/MacOS/imee-inputmethod" \
   "$ROOT/macos/InputMethod/EngineClient.swift" \
   "$ROOT/macos/InputMethod/Panels.swift" \
+  "$ROOT/macos/InputMethod/MenuBarController.swift" \
   "$ROOT/macos/InputMethod/ImeeInputController.swift" \
   "$ROOT/macos/InputMethod/main.swift"
 
@@ -65,13 +66,20 @@ cp "$ROOT/macos/InputMethod/Info.plist" "$STAGE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGE/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$STAGE/Contents/Info.plist" >/dev/null 2>&1 || true
 
-for bin in imee-engine imee-cli imee; do
+for bin in imee-engine imee-cli; do
   if [ -f "$TARGET_DIR/$bin" ]; then
-    # Put the engine helper in Contents/Helpers (resolved by the Swift front-end
-    # and by imee-core::runtime::engine_daemon_path). imee-cli/imee also live here.
+    # Engine helpers live in Contents/Helpers (resolved by the Swift front-end
+    # and by imee-core::runtime::engine_daemon_path).
     cp "$TARGET_DIR/$bin" "$STAGE/Contents/Helpers/$bin"
   fi
 done
+if [ -f "$TARGET_DIR/imee" ]; then
+  # Rune settings app: ordinary GUI executable inside Contents/MacOS.
+  cp "$TARGET_DIR/imee" "$STAGE/Contents/MacOS/imee"
+fi
+if [ -f "$TARGET_DIR/imee-ai-host" ]; then
+  cp "$TARGET_DIR/imee-ai-host" "$STAGE/Contents/MacOS/imee-ai-host"
+fi
 
 # Librime universal dylibs/plugins and shared Rime presets/OpenCC data.
 cp -R "$RUNTIME_DIR/lib/." "$STAGE/Contents/Frameworks/"

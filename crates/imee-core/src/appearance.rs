@@ -1309,7 +1309,24 @@ pub fn detect_system_appearance() -> SystemAppearance {
             .unwrap_or(false);
         system.reduce_transparency = remote || forced_reduce || system.high_contrast;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        system.dark = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .map(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .eq_ignore_ascii_case("Dark")
+            })
+            .unwrap_or(false);
+        let forced_reduce = std::env::var("IMEE_REDUCE_EFFECTS")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
+        system.reduce_transparency = forced_reduce || system.high_contrast;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         system.reduce_transparency = true;
     }

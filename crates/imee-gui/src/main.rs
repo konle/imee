@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod rune_ui;
 
@@ -14,6 +14,7 @@ use imee_core::github_auth::{
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use imee_core::runtime::{RimeRuntime, detect_runtime};
+#[cfg(windows)]
 use imee_core::tsf_install;
 use imee_core::upstream::{
     EDITIONS, INPUT_SCHEMES, InstallReport, UpstreamRelease, apply_input_scheme,
@@ -27,10 +28,37 @@ use imee_core::voice_local::{
 };
 use imee_core::workspace::{SourceInspection, inspect_source};
 use rune::{Pixels, TextEdit};
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
+
+#[cfg(windows)]
+fn background_command(cmd: &mut std::process::Command) {
+    cmd.creation_flags(0x08000000);
+}
+
+#[cfg(not(windows))]
+fn background_command(_cmd: &mut std::process::Command) {}
+
+fn platform_exe(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn input_method_registered() -> bool {
+    tsf_install::is_registered()
+}
+
+#[cfg(not(windows))]
+fn input_method_registered() -> bool {
+    false
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -220,7 +248,7 @@ impl App {
             task_label: String::new(),
             toast: None,
             need_inspect: true,
-            tsf_registered: tsf_install::is_registered(),
+            tsf_registered: input_method_registered(),
             font_choices: imee_fonts::system_font_families(),
             font_filter: String::new(),
             edition: initial_edition,
@@ -300,7 +328,7 @@ impl App {
             }
         }
         self.refresh_live_menu();
-        self.tsf_registered = tsf_install::is_registered();
+        self.tsf_registered = input_method_registered();
         let token_saved = has_saved_token(&self.paths);
         if token_saved != self.github_token_saved {
             self.github_token_saved = token_saved;
@@ -565,23 +593,23 @@ impl App {
             .or_else(|| {
                 std::env::current_exe()
                     .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("imee-voice-worker.exe")))
+                    .and_then(|p| p.parent().map(|d| d.join(platform_exe("imee-voice-worker"))))
                     .filter(|p| p.is_file())
             });
         let Some(exe) = exe else {
             self.toast = Some(("找不到语音服务程序 imee-voice-worker.exe。".into(), false));
             return;
         };
-        match std::process::Command::new(&exe)
+        let mut command = std::process::Command::new(&exe);
+        command
             .arg("serve")
             .arg("--home")
             .arg(&self.paths.home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn()
-        {
+            .stderr(std::process::Stdio::null());
+        background_command(&mut command);
+        match command.spawn() {
             Ok(child) => {
                 let message = format!(
                     "已唤醒后台语音服务（启动请求 pid {}）。若已有实例在运行，它会继续复用；首次预热模型约 1 秒。现在可直接按 {}，无需打开候选窗。",
@@ -606,7 +634,7 @@ impl App {
             .or_else(|| {
                 std::env::current_exe()
                     .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("imee-voice-worker.exe")))
+                    .and_then(|p| p.parent().map(|d| d.join(platform_exe("imee-voice-worker"))))
                     .filter(|p| p.is_file())
             });
         let Some(exe) = exe else {
@@ -625,14 +653,16 @@ impl App {
         self.voice_test_result = None;
         std::thread::spawn(move || {
             let result = (|| -> std::result::Result<VoiceWorkerReply, String> {
-                let output = std::process::Command::new(&exe)
+                let mut command = std::process::Command::new(&exe);
+                command
                     .arg("listen")
                     .arg("--home")
                     .arg(&home)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .creation_flags(0x08000000)
+                    .stderr(std::process::Stdio::piped());
+                background_command(&mut command);
+                let output = command
                     .output()
                     .map_err(|e| format!("无法启动 {}：{e}", exe.display()))?;
                 parse_worker_reply(&String::from_utf8_lossy(&output.stdout)).map_err(|mut e| {
@@ -705,7 +735,7 @@ impl App {
                         self.live_menu = None;
                     }
                     TaskOutcome::Registered(result) => {
-                        self.tsf_registered = tsf_install::is_registered();
+                        self.tsf_registered = input_method_registered();
                         self.toast = Some(match result {
                             Ok(()) => ("已写入当前用户的 TSF 组件注册。系统语言栏的启用请使用随附安装脚本（需要管理员确认）。".into(), true),
                             Err(e) => (format!("TSF 注册失败：{e}"), false),
@@ -929,16 +959,26 @@ impl App {
     }
 
     fn register_tsf(&mut self) {
-        let (tx, rx) = channel();
-        self.start_task("正在注册 TSF 组件…", rx);
-        std::thread::spawn(move || {
-            let dll = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("imee_tsf.dll")))
-                .unwrap_or_else(|| PathBuf::from("imee_tsf.dll"));
-            let result = tsf_install::register_tsf(&dll).map_err(|e| e.to_string());
-            let _ = tx.send(TaskOutcome::Registered(result));
-        });
+        #[cfg(windows)]
+        {
+            let (tx, rx) = channel();
+            self.start_task("正在注册 TSF 组件…", rx);
+            std::thread::spawn(move || {
+                let dll = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("imee_tsf.dll")))
+                    .unwrap_or_else(|| PathBuf::from("imee_tsf.dll"));
+                let result = tsf_install::register_tsf(&dll).map_err(|e| e.to_string());
+                let _ = tx.send(TaskOutcome::Registered(result));
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            self.toast = Some((
+                "TSF 注册仅适用于 Windows；macOS 请在系统设置中添加 Imee 输入法。".into(),
+                false,
+            ));
+        }
     }
 
     fn apply_menu_action(&mut self, action: MenuAction) {
