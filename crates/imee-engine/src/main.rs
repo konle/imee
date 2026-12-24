@@ -267,7 +267,11 @@ fn build_menu(shared: &Shared, engine: &RimeEngine, session: usize) -> MenuModel
         schema_name: snapshot.status.schema_name.clone(),
         schemas,
         switches: snapshot.options,
-        hotkey: shared.state.hotkey.clone(),
+        hotkey: shared
+            .paths
+            .load_settings()
+            .map(|settings| settings.menu_hotkey)
+            .unwrap_or_else(|_| shared.state.hotkey.clone()),
         notice: String::new(),
     }
 }

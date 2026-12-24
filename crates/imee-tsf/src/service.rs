@@ -1,7 +1,7 @@
 //! TSF text service: thin in-process adapter for key routing, caret
 //! observation, commit edit sessions and forwarding renderer commands.
 
-use crate::keys::{self, ALT_MASK, CONTROL_MASK, GRAVE};
+use crate::keys::{self, ALT_MASK, CONTROL_MASK, SHIFT_MASK};
 use crate::langbar::LangBarBinding;
 use imee_core::appearance::APPEARANCE_OWNER_RENDERER;
 use imee_core::brand_icon::BrandMode;
@@ -9,6 +9,7 @@ use imee_core::client::{restart_daemon_with, spawn_daemon};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::context_menu::ContextAction;
 use imee_core::ipc::{PipeEndpoint, connect_pipe};
+use imee_core::menu_hotkey::{MenuHotkey, parse_menu_hotkey};
 use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
 use imee_core::render_protocol::{
     CaretEvidence, HostCommand, HostEvent, MenuHitMsg, RENDER_PROTOCOL, RenderState, UiRect,
@@ -908,21 +909,34 @@ impl Inner {
         if self.context_active {
             return false;
         }
+        let menu_hotkey = parse_menu_hotkey(&self.settings.menu_hotkey)
+            .unwrap_or_else(MenuHotkey::ctrl_grave);
+        let is_menu_hotkey = |key: crate::keys::RimeKey| {
+            menu_hotkey.matches(
+                key.keycode,
+                key.mask & CONTROL_MASK != 0,
+                key.mask & ALT_MASK != 0,
+                key.mask & SHIFT_MASK != 0,
+            )
+        };
         if self.menu.is_some() {
             if is_up {
                 return false;
+            }
+            if let Some(key) = keys::translate(vk, lparam, is_up)
+                && is_menu_hotkey(key)
+            {
+                self.close_menu();
+                return true;
             }
             return self.handle_menu_key(vk);
         }
         let Some(key) = keys::translate(vk, lparam, is_up) else {
             return false;
         };
-        // The YAML-declared Wanxiang switcher hotkey is owned by Imee's generated menu.
-        if !is_up
-            && key.keycode == GRAVE
-            && key.mask & CONTROL_MASK != 0
-            && key.mask & ALT_MASK == 0
-        {
+        // Imee owns the configured status-panel hotkey (Ctrl+` by default);
+        // the Wanxiang switcher entry in YAML never receives it.
+        if !is_up && is_menu_hotkey(key) {
             self.open_menu();
             return self.menu.is_some();
         }

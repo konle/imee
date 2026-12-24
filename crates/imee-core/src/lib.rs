@@ -20,6 +20,7 @@ pub mod fonts;
 pub mod github_auth;
 pub mod instance;
 pub mod ipc;
+pub mod menu_hotkey;
 #[cfg(windows)]
 pub mod native_sink;
 pub mod options;

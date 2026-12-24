@@ -11,8 +11,6 @@ pub const CONTROL_MASK: u32 = 1 << 2;
 pub const ALT_MASK: u32 = 1 << 3;
 pub const RELEASE_MASK: u32 = 1 << 14;
 
-pub const GRAVE: i32 = 0x60;
-
 /// Information captured from the Win32 event before sending to librime.
 #[derive(Clone, Copy, Debug)]
 pub struct RimeKey {

@@ -489,10 +489,11 @@ fn rune_hotkey_label(ev: &KeyEvent) -> Option<String> {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.recording_hotkey || s.recording_ai_hotkey != 0 {
+    if s.recording_hotkey || s.recording_ai_hotkey != 0 || s.recording_menu_hotkey {
         if ev.key == rune::Key::Escape {
             s.recording_hotkey = false;
             s.recording_ai_hotkey = 0;
+            s.recording_menu_hotkey = false;
             tx.request_poll();
             return true;
         }
@@ -505,11 +506,14 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.settings.voice.hotkey = label;
             } else if s.recording_ai_hotkey == 1 {
                 s.settings.ai.hotkey = label;
-            } else {
+            } else if s.recording_ai_hotkey == 2 {
                 s.settings.ai.translate_hotkey = label;
+            } else {
+                s.settings.menu_hotkey = label;
             }
             s.recording_hotkey = false;
             s.recording_ai_hotkey = 0;
+            s.recording_menu_hotkey = false;
             s.save_and_broadcast();
             tx.request_poll();
         }
@@ -2080,7 +2084,7 @@ fn menu_preview(model: &MenuModel, live: bool) -> El {
         .child(
             text(format!(
                 "Imee · 由 Rime YAML 实时生成 · 状态自动保存 · {}",
-                model.hotkey
+                imee_core::menu_hotkey::friendly_menu_hotkey(&model.hotkey)
             ))
             .font(label_style(11.5, 400.0))
             .color(muted()),
@@ -2099,30 +2103,51 @@ fn menu_preview(model: &MenuModel, live: bool) -> El {
                 .color(amber()),
         );
     }
-    panel_el = panel_el.child(text("输入方案").font(label_style(13.5, 650.0)).color(ink()));
+    panel_el = panel_el.child(
+        text("输入方案 · 点击切换要配置的方案")
+            .font(label_style(13.5, 650.0))
+            .color(ink()),
+    );
     for (index, schema) in model.schemas.iter().enumerate() {
-        panel_el = panel_el.child(
-            row()
-                .key(format!("menu-schema-{index}"))
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    text(if schema.active { "◉" } else { "○" })
-                        .font(label_style(15.0, 600.0))
-                        .color(if schema.active { accent() } else { muted() }),
-                )
-                .child(
-                    text(schema.name.clone())
-                        .font(label_style(13.5, if schema.active { 650.0 } else { 450.0 }))
-                        .color(if schema.active { accent() } else { ink() }),
-                )
-                .child(
-                    text(schema.id.clone())
-                        .font(label_style(11.5, 400.0).mono())
-                        .color(muted()),
-                ),
-        );
+        let mut schema_row = row()
+            .key(format!("menu-schema-{index}"))
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .px(8.0)
+            .py(5.0)
+            .radius(7.0)
+            .fill(if schema.active { accent_soft() } else { paper })
+            .child(
+                text(if schema.active { "◉" } else { "○" })
+                    .font(label_style(15.0, 600.0))
+                    .color(if schema.active { accent() } else { muted() }),
+            )
+            .child(
+                text(schema.name.clone())
+                    .font(label_style(13.5, if schema.active { 650.0 } else { 450.0 }))
+                    .color(if schema.active { accent() } else { ink() }),
+            )
+            .child(
+                text(schema.id.clone())
+                    .font(label_style(11.5, 400.0).mono())
+                    .color(muted()),
+            );
+        if live && !schema.active {
+            let id = schema.id.clone();
+            let label = format!("切换到 {} 的配置", schema.name);
+            schema_row = schema_row
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
+                .hover(c("#f1e7da"))
+                .press(accent_soft())
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.apply_menu_action(MenuAction::SelectSchema { id: id.clone() });
+                });
+        }
+        panel_el = panel_el.child(schema_row);
     }
     panel_el = panel_el.child(
         text(format!(
@@ -2202,7 +2227,7 @@ fn menu_preview(model: &MenuModel, live: bool) -> El {
 fn menus_page(s: &App) -> El {
     let mut body = col().w_full().gap(14.0).key("menus-page").child(page_header(
         "方案与菜单，由 YAML 驱动",
-        "读取当前方案的 switches 与 schema_list，离线时预览样式，连接引擎后直接操作真实 Rime 状态。",
+        "点击预览中的方案即可切换要配置的开关；各方案的状态独立保存，离线时仅显示样式预览。",
         s.ping.as_ref(),
     ));
     let Some(catalog) = &s.catalog else {
@@ -2224,6 +2249,9 @@ fn menus_page(s: &App) -> El {
         .clone()
         .unwrap_or_else(|| preview_menu(s, catalog));
     body = body.child(panel(menu_preview(&model, live)));
+    if let Some((message, ok)) = &s.toast {
+        body = body.child(banner(message, *ok, true).key("menus-toast"));
+    }
     let busy = s.task_rx.is_some();
     let mut list = col()
         .w_full()
@@ -2353,15 +2381,65 @@ fn menus_page(s: &App) -> El {
             }),
     );
     body = body.child(panel(list));
+    let menu_hotkey_display =
+        imee_core::menu_hotkey::friendly_menu_hotkey(&s.settings.menu_hotkey);
+    let recording_label = if s.recording_menu_hotkey {
+        "请按下新的组合键…（Esc 取消）".to_string()
+    } else {
+        menu_hotkey_display.clone()
+    };
     let mut usage = col()
         .key("menus-usage")
         .w_full()
         .gap(8.0)
-        .child(section("在 Imee 输入法里使用菜单"));
+        .child(section("在 Imee 输入法里使用菜单"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    text("状态面板呼出快捷键")
+                        .font(label_style(13.5, 650.0))
+                        .color(ink()),
+                )
+                .child(
+                    button("menu-hotkey-record", recording_label)
+                        .fill(accent_soft())
+                        .child(
+                            el().key("menu-hotkey-capture-state")
+                                .size(0.0, 0.0)
+                                .a11y_value(if s.recording_menu_hotkey {
+                                    "recording"
+                                } else {
+                                    "idle"
+                                }),
+                        )
+                        .on_press(|s: &mut App, _tx: &mut Tx| {
+                            s.recording_menu_hotkey = true;
+                            s.recording_hotkey = false;
+                            s.recording_ai_hotkey = 0;
+                            s.hotkey_capture_down = false;
+                        }),
+                )
+                .child(
+                    button("menu-hotkey-reset", "恢复默认 Ctrl + `").on_press(
+                        |s: &mut App, _tx: &mut Tx| {
+                            s.settings.menu_hotkey = "Control+grave".into();
+                            s.recording_menu_hotkey = false;
+                            s.recording_hotkey = false;
+                            s.recording_ai_hotkey = 0;
+                            s.save_and_broadcast();
+                        },
+                    ),
+                ),
+        )
+        .child(hint("点击按钮后按下新的组合键（Ctrl / Alt / Shift + 字母、数字、空格或 F1–F12），保存后下一次按键立即生效。"));
     for (keys, explanation) in [
         (
-            "Ctrl + `",
-            "呼出 / 收起万象状态面板（由方案 switcher.hotkeys 与 Imee 接管）",
+            menu_hotkey_display.as_str(),
+            "呼出 / 收起万象状态面板（可在上方修改，立即生效）",
         ),
         ("右键候选窗", "在任意应用里打开同一份动态菜单"),
         (
@@ -2622,13 +2700,15 @@ fn appearance_page(s: &App) -> El {
             .items_center()
             .child(
                 row().w_fit().px(9.0).py(5.0).radius(4.0).fill(bg()).child(
-                    text("Control+grave")
-                        .font(label_style(12.0, 650.0).mono())
-                        .color(accent()),
+                    text(imee_core::menu_hotkey::friendly_menu_hotkey(
+                        &s.settings.menu_hotkey,
+                    ))
+                    .font(label_style(12.0, 650.0).mono())
+                    .color(accent()),
                 ),
             )
             .child(
-                text("即 Ctrl + `；也可随时右键候选窗打开菜单。")
+                text("可在「方案与菜单」中修改；也可随时右键候选窗打开菜单。")
                     .font(label_style(11.5, 400.0))
                     .color(muted()),
             ),
@@ -2784,6 +2864,7 @@ fn voice_page(s: &App) -> El {
                 .on_press(|s: &mut App, _tx: &mut Tx| {
                     s.recording_hotkey = true;
                     s.recording_ai_hotkey = 0;
+                    s.recording_menu_hotkey = false;
                     s.hotkey_capture_down = false;
                 }),
         )
@@ -3359,6 +3440,7 @@ fn ai_page(s: &App) -> El {
                         .on_press(|s: &mut App, _tx: &mut Tx| {
                             s.recording_ai_hotkey = 1;
                             s.recording_hotkey = false;
+                            s.recording_menu_hotkey = false;
                             s.hotkey_capture_down = false;
                         }),
                 ),
@@ -3380,6 +3462,7 @@ fn ai_page(s: &App) -> El {
                         .on_press(|s: &mut App, _tx: &mut Tx| {
                             s.recording_ai_hotkey = 2;
                             s.recording_hotkey = false;
+                            s.recording_menu_hotkey = false;
                             s.hotkey_capture_down = false;
                         }),
                 ),
@@ -4336,6 +4419,257 @@ mod rune_headless_tests {
             default_enabled: vec!["primary".into()],
             warnings: vec![],
         }
+    }
+
+    fn fake_menu(
+        current: &str,
+        primary_state: usize,
+        component_state: usize,
+    ) -> MenuModel {
+        use imee_core::protocol::{OptionState, SchemaMenuEntry};
+        let switch = |name: &str, labels: &[&str], active: usize| OptionState {
+            name: Some(name.into()),
+            options: vec![name.into()],
+            labels: labels.iter().map(|label| (*label).into()).collect(),
+            active,
+            active_label: labels[active].into(),
+            values: (0..labels.len()).map(|index| index == active).collect(),
+            shortcut: None,
+        };
+        let switches = if current == "comp" {
+            vec![switch("en_mode", &["组件关", "组件开"], component_state)]
+        } else {
+            vec![switch("zh_mode", &["简体", "繁体"], primary_state)]
+        };
+        let schema_name = if current == "comp" {
+            "万象组件方案"
+        } else {
+            "万象主方案"
+        };
+        MenuModel {
+            title: "「万象状态面板」".into(),
+            caption: "「万象状态面板」".into(),
+            engine_ready: true,
+            schema_id: current.into(),
+            schema_name: schema_name.into(),
+            schemas: vec![
+                SchemaMenuEntry {
+                    id: "primary".into(),
+                    name: "万象主方案".into(),
+                    description: String::new(),
+                    role: "primary".into(),
+                    active: current == "primary",
+                },
+                SchemaMenuEntry {
+                    id: "comp".into(),
+                    name: "万象组件方案".into(),
+                    description: String::new(),
+                    role: "component".into(),
+                    active: current == "comp",
+                },
+            ],
+            switches,
+            hotkey: "Control+grave".into(),
+            notice: String::new(),
+        }
+    }
+
+    fn spawn_fake_menu_engine(
+        paths: AppPaths,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        String,
+    ) {
+        let pipe = paths.pipe_name();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let state = std::sync::Arc::new(std::sync::Mutex::new((
+            "primary".to_string(),
+            0usize,
+            0usize,
+        )));
+        let handle = std::thread::spawn(move || {
+            let mut listener =
+                imee_core::ipc::PipeListener::bind(&paths.pipe_name()).expect("bind fake engine");
+            let _ = ready_tx.send(());
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok(endpoint) = listener.accept() else {
+                    return;
+                };
+                let state = std::sync::Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let mut endpoint = endpoint;
+                    while let Ok(request) = endpoint.recv::<Request>() {
+                        let response = {
+                            let mut guard = state.lock().unwrap();
+                            let (current, primary_state, component_state) = &mut *guard;
+                            match request {
+                                Request::Ping => Response::Pong {
+                                    pid: 1,
+                                    version: "test".into(),
+                                    engine_ready: true,
+                                    notice: String::new(),
+                                    home: String::new(),
+                                },
+                                Request::CreateSession => Response::Session { session: 1 },
+                                Request::GetMenu => Response::Menu(fake_menu(
+                                    current,
+                                    *primary_state,
+                                    *component_state,
+                                )),
+                                Request::SelectSchema { id } => {
+                                    *current = id;
+                                    Response::State(
+                                        imee_core::protocol::EngineSnapshot::default(),
+                                    )
+                                }
+                                Request::MenuAction { action } => match action {
+                                    MenuAction::SelectSchema { id } => {
+                                        *current = id;
+                                        Response::Menu(fake_menu(
+                                            current,
+                                            *primary_state,
+                                            *component_state,
+                                        ))
+                                    }
+                                    MenuAction::SetSwitch { index, state } => {
+                                        if index == 0 {
+                                            if current == "comp" {
+                                                *component_state = state;
+                                            } else {
+                                                *primary_state = state;
+                                            }
+                                        }
+                                        Response::Menu(fake_menu(
+                                            current,
+                                            *primary_state,
+                                            *component_state,
+                                        ))
+                                    }
+                                    MenuAction::CycleSwitch { index } => {
+                                        if index == 0 {
+                                            if current == "comp" {
+                                                *component_state = (*component_state + 1) % 2;
+                                            } else {
+                                                *primary_state = (*primary_state + 1) % 2;
+                                            }
+                                        }
+                                        Response::Menu(fake_menu(
+                                            current,
+                                            *primary_state,
+                                            *component_state,
+                                        ))
+                                    }
+                                },
+                                _ => Response::Error {
+                                    message: "unexpected request".into(),
+                                },
+                            }
+                        };
+                        if endpoint.send(&response).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        ready_rx.recv().expect("fake engine listener ready");
+        (handle, stop, pipe)
+    }
+
+    #[test]
+    fn live_menu_preview_switches_schemes_and_edits_the_selected_scheme() {
+        let dir = tempfile::tempdir().expect("temp home");
+        let paths = AppPaths::new(dir.path().join("imee-home"));
+        let settings = Settings {
+            enabled_schemas: Some(vec!["primary".into(), "comp".into()]),
+            ..Settings::default()
+        };
+        paths.save_settings(&settings).unwrap();
+        let (server, stop, pipe) = spawn_fake_menu_engine(paths.clone());
+        let mut app = App::new_for(paths);
+        app.page = Page::Menus;
+        app.catalog = Some(test_catalog());
+        app.enabled = vec!["primary".into(), "comp".into()];
+        app.refresh_live_menu();
+        let mut rt = runtime(app);
+        assert_eq!(
+            rt.state.live_menu.as_ref().map(|menu| menu.schema_id.as_str()),
+            Some("primary")
+        );
+        // Click the component scheme row: the persistent preview session
+        // switches and paints that scheme's own switch row.
+        rt.click("menu-schema-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.live_menu.as_ref().map(|menu| menu.schema_id.as_str()),
+            Some("comp")
+        );
+        assert!(rt.find("menu-switch-0-1").is_some());
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("组件开"));
+        // Set the component switch, then switch back to primary and make sure
+        // its own state is untouched and still editable.
+        rt.click("menu-switch-0-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.live_menu.as_ref().unwrap().switches[0].active,
+            1
+        );
+        rt.click("menu-schema-0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.live_menu.as_ref().map(|menu| menu.schema_id.as_str()),
+            Some("primary")
+        );
+        assert_eq!(
+            rt.state.live_menu.as_ref().unwrap().switches[0].active,
+            0
+        );
+        rt.click("menu-switch-0-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.live_menu.as_ref().unwrap().switches[0].active,
+            1
+        );
+        drop(rt);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let wake = connect_pipe(&pipe, Duration::ZERO);
+        drop(wake);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn menu_hotkey_recorder_persists_and_resets_to_default() {
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Menus;
+        app.catalog = Some(test_catalog());
+        app.enabled = vec!["primary".into()];
+        let mut rt = runtime(app);
+        rt.click("menu-hotkey-record");
+        assert!(rt.state.recording_menu_hotkey);
+        let chord = rune::KeyEvent {
+            key: rune::Key::Command('m'),
+            mods: rune::Mods {
+                ctrl: true,
+                alt: true,
+                ..rune::Mods::NONE
+            },
+        };
+        rt.key(chord.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.recording_menu_hotkey);
+        assert_eq!(rt.state.settings.menu_hotkey, "Ctrl+Alt+M");
+        assert_eq!(persisted(&rt).menu_hotkey, "Ctrl+Alt+M");
+        rt.key_up(chord);
+        rt.frame(1.0 / 60.0);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Ctrl + Alt + M"));
+        rt.click("menu-hotkey-reset");
+        assert_eq!(rt.state.settings.menu_hotkey, "Control+grave");
+        assert_eq!(persisted(&rt).menu_hotkey, "Control+grave");
     }
 
     #[test]

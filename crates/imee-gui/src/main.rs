@@ -11,7 +11,7 @@ use imee_core::fonts as imee_fonts;
 use imee_core::github_auth::{
     GithubAuthStatus, has_saved_token, load_saved_token, remove_saved_token, save_pat,
 };
-use imee_core::ipc::connect_pipe;
+use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::protocol::{MenuAction, MenuModel, Request, Response};
 use imee_core::runtime::{RimeRuntime, detect_runtime};
 use imee_core::tsf_install;
@@ -86,6 +86,13 @@ struct App {
     enabled: Vec<String>,
     ping: Option<(u32, bool, String)>,
     live_menu: Option<MenuModel>,
+    /// Dedicated engine connection/session used by the settings menu preview.
+    /// Keeping it alive preserves the scheme selected for configuration across
+    /// switch edits; a fresh connection per action would fall back to Rime's
+    /// remembered schema and edit the wrong scheme.
+    menu_client: Option<PipeEndpoint>,
+    /// Scheme currently selected in the settings preview session.
+    menu_schema: Option<String>,
     task_rx: Option<Receiver<TaskOutcome>>,
     task_label: String,
     toast: Option<(String, bool)>,
@@ -121,6 +128,7 @@ struct App {
     voice_test_result: Option<(String, bool)>,
     recording_hotkey: bool,
     recording_ai_hotkey: u8,
+    recording_menu_hotkey: bool,
     hotkey_capture_down: bool,
     ai_api_key_input: String,
     ai_api_key_saved: bool,
@@ -206,6 +214,8 @@ impl App {
             enabled: Vec::new(),
             ping: None,
             live_menu: None,
+            menu_client: None,
+            menu_schema: None,
             task_rx: None,
             task_label: String::new(),
             toast: None,
@@ -241,6 +251,7 @@ impl App {
             voice_test_result: None,
             recording_hotkey: false,
             recording_ai_hotkey: 0,
+            recording_menu_hotkey: false,
             hotkey_capture_down: false,
             ai_api_key_input: String::new(),
             ai_api_key_saved,
@@ -298,7 +309,99 @@ impl App {
     }
 
     fn refresh_live_menu(&mut self) {
-        self.live_menu = fetch_live_menu(&self.paths);
+        self.live_menu = self.fetch_live_menu();
+    }
+
+    fn ensure_menu_client(&mut self) -> bool {
+        if self.menu_client.is_some() {
+            return true;
+        }
+        let Ok(mut endpoint) = connect_pipe(&self.paths.pipe_name(), Duration::ZERO) else {
+            return false;
+        };
+        match endpoint.request::<_, Response>(&Request::CreateSession) {
+            Ok(Response::Session { .. }) => {}
+            _ => return false,
+        }
+        // Re-align a fresh preview session with the scheme selected in the
+        // settings page. The selection is scoped to this dedicated session;
+        // live TSF sessions keep their own active scheme.
+        if let Some(schema) = self.menu_schema.clone() {
+            if self.enabled.iter().any(|id| id == &schema) {
+                match endpoint.request::<_, Response>(&Request::SelectSchema { id: schema }) {
+                    Ok(Response::State(_)) => {}
+                    _ => self.menu_schema = None,
+                }
+            } else {
+                self.menu_schema = None;
+            }
+        }
+        self.menu_client = Some(endpoint);
+        true
+    }
+
+    fn menu_request(&mut self, request: Request) -> std::result::Result<Response, String> {
+        if !self.ensure_menu_client() {
+            return Err("无法连接 Rime 引擎（请确认引擎正在运行）".into());
+        }
+        let first = self
+            .menu_client
+            .as_mut()
+            .expect("menu client checked")
+            .request::<_, Response>(&request);
+        match first {
+            Ok(response) => Ok(response),
+            Err(_) => {
+                // Deploy/restart replaces the engine process and closes the old
+                // pipe. Reconnect once and retry with the selected scheme
+                // restored by ensure_menu_client.
+                self.menu_client = None;
+                if !self.ensure_menu_client() {
+                    return Err("无法重新连接 Rime 引擎".into());
+                }
+                self.menu_client
+                    .as_mut()
+                    .expect("reconnected menu client")
+                    .request::<_, Response>(&request)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn fetch_live_menu(&mut self) -> Option<MenuModel> {
+        let response = self.menu_request(Request::GetMenu).ok()?;
+        let Response::Menu(mut model) = response else {
+            return None;
+        };
+        // If the preview session fell back to another schema (for example
+        // after an engine restart), explicitly switch back to the scheme the
+        // user selected in settings, provided it is still enabled.
+        if let Some(wanted) = self.menu_schema.clone()
+            && wanted != model.schema_id
+            && model.schemas.iter().any(|schema| schema.id == wanted)
+        {
+            if let Ok(Response::Menu(selected)) = self.menu_request(Request::MenuAction {
+                action: MenuAction::SelectSchema { id: wanted },
+            }) {
+                model = selected;
+            }
+        }
+        if self.menu_schema.is_none() || self.menu_schema.as_deref() != Some(model.schema_id.as_str())
+        {
+            // Keep the current valid selection on first open, but drop a stale
+            // selection that is no longer in the enabled schema list.
+            if model.schemas.iter().any(|schema| schema.id == model.schema_id) {
+                self.menu_schema = Some(model.schema_id.clone());
+            } else if let Some(first) = self.enabled.first().cloned() {
+                if let Ok(Response::Menu(selected)) = self.menu_request(Request::MenuAction {
+                    action: MenuAction::SelectSchema { id: first },
+                }) {
+                    model = selected;
+                    self.menu_schema = Some(model.schema_id.clone());
+                }
+            }
+        }
+        Some(model)
     }
 
     fn start_task(&mut self, label: &str, rx: Receiver<TaskOutcome>) {
@@ -572,15 +675,22 @@ impl App {
                             self.toast = Some((msg, true));
                             self.need_inspect = true;
                             self.enabled = report.enabled_schemas.clone();
+                            self.menu_client = None;
                             self.refresh();
                         }
-                        Err(e) => self.toast = Some((format!("部署失败：{e}"), false)),
+                        Err(e) => {
+                            self.menu_client = None;
+                            self.live_menu = None;
+                            self.ping = try_ping(&self.paths);
+                            self.toast = Some((format!("部署失败：{e}"), false));
+                        }
                     },
                     TaskOutcome::Engine(result) => {
                         self.toast = Some(match result {
                             Ok(()) => ("引擎服务已就绪，可以切换输入法开始输入。".into(), true),
                             Err(e) => (format!("引擎启动失败：{e}"), false),
                         });
+                        self.menu_client = None;
                         self.ping = try_ping(&self.paths);
                         self.refresh_live_menu();
                     }
@@ -591,6 +701,7 @@ impl App {
                             Err(e) => (format!("停止失败：{e}"), false),
                         });
                         self.ping = try_ping(&self.paths);
+                        self.menu_client = None;
                         self.live_menu = None;
                     }
                     TaskOutcome::Registered(result) => {
@@ -831,16 +942,28 @@ impl App {
     }
 
     fn apply_menu_action(&mut self, action: MenuAction) {
+        let previous_schema = self.menu_schema.clone();
+        let select_schema = match &action {
+            MenuAction::SelectSchema { id } => Some(id.clone()),
+            _ => None,
+        };
+        if let Some(id) = &select_schema {
+            if !self.enabled.iter().any(|enabled| enabled == id) {
+                self.toast = Some((
+                    "该方案尚未启用；请先在「启用的输入方案」中勾选并应用。".into(),
+                    false,
+                ));
+                return;
+            }
+            self.menu_schema = Some(id.clone());
+        } else if self.menu_schema.is_none() {
+            self.menu_schema = self
+                .live_menu
+                .as_ref()
+                .map(|model| model.schema_id.clone());
+        }
         let result = (|| -> std::result::Result<MenuModel, String> {
-            let mut endpoint =
-                connect_pipe(&self.paths.pipe_name(), Duration::ZERO).map_err(|e| e.to_string())?;
-            let _: Response = endpoint
-                .request(&Request::CreateSession)
-                .map_err(|e| e.to_string())?;
-            match endpoint
-                .request::<_, Response>(&Request::MenuAction { action })
-                .map_err(|e| e.to_string())?
-            {
+            match self.menu_request(Request::MenuAction { action })? {
                 Response::Menu(model) => Ok(model),
                 Response::Error { message } => Err(message),
                 _ => Err("引擎返回了意外的响应".into()),
@@ -848,27 +971,24 @@ impl App {
         })();
         match result {
             Ok(model) => {
+                self.menu_schema = Some(model.schema_id.clone());
+                let schema_name = model.schema_name.clone();
                 self.live_menu = Some(model);
                 self.ping = try_ping(&self.paths);
-                self.toast = Some((
-                    "状态已改变并固定保存，切换输入法或重启后仍保留。".into(),
-                    true,
-                ));
+                let message = if select_schema.is_some() {
+                    format!("已切换到「{schema_name}」的配置；下方显示该方案的开关。")
+                } else {
+                    "状态已改变并固定保存，切换输入法或重启后仍保留。".into()
+                };
+                self.toast = Some((message, true));
             }
-            Err(e) => self.toast = Some((format!("切换开关失败：{e}"), false)),
+            Err(e) => {
+                if select_schema.is_some() {
+                    self.menu_schema = previous_schema;
+                }
+                self.toast = Some((format!("切换失败：{e}"), false));
+            }
         }
-    }
-}
-
-fn fetch_live_menu(paths: &AppPaths) -> Option<MenuModel> {
-    let mut endpoint = connect_pipe(&paths.pipe_name(), Duration::ZERO).ok()?;
-    let response: Response = endpoint.request(&Request::CreateSession).ok()?;
-    if !matches!(response, Response::Session { .. }) {
-        return None;
-    }
-    match endpoint.request::<_, Response>(&Request::GetMenu).ok()? {
-        Response::Menu(model) => Some(model),
-        _ => None,
     }
 }
 
