@@ -250,31 +250,106 @@ fn write_com_registration_at(root: HKEY, cls: &str, dll: &str) -> Result<()> {
 /// Native TSF binaries are deployed beside Windows' own input services.
 /// Windows Search loads TIP servers from System32 rather than an arbitrary
 /// install folder, and 32-bit hosts (for example WPS Office x86) require the
-/// SysWOW64 build. Names are versioned so an in-use older generation is never
-/// overwritten.
-fn system_tsf_names() -> (String, String) {
-    let version = env!("CARGO_PKG_VERSION").replace('.', "_");
-    (
-        format!("imee_tsf_{version}.dll"),
-        format!("imee_tsf_{version}_x86.dll"),
-    )
+/// SysWOW64 build.
+///
+/// The deployed filename includes a content digest in addition to the package
+/// version. Rebuilding the same version (or installing a patched 0.15.0 over a
+/// running 0.15.0) must never overwrite `System32\imee_tsf_<version>.dll`
+/// while Explorer, QQ or SearchHost still has that image mapped: Windows
+/// returns `ERROR_SHARING_VIOLATION` (os error 32) and aborts activation.
+/// A content-addressed copy lets old hosts keep their mapped image while new
+/// instances resolve the fresh DLL.
+fn tsf_version_tag() -> String {
+    env!("CARGO_PKG_VERSION").replace('.', "_")
 }
 
-fn deploy_system_binary(source: &Path, directory: &str, name: &str) -> Result<PathBuf> {
+fn staged_x86_tsf_name() -> String {
+    format!("imee_tsf_{}_x86.dll", tsf_version_tag())
+}
+
+fn tsf_content_tag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn deployed_tsf_filename(bytes: &[u8], x86: bool) -> String {
+    let version = tsf_version_tag();
+    let digest = tsf_content_tag(bytes);
+    if x86 {
+        format!("imee_tsf_{version}_{digest}_x86.dll")
+    } else {
+        format!("imee_tsf_{version}_{digest}.dll")
+    }
+}
+
+fn deploy_system_binary(source: &Path, directory: &str, x86: bool) -> Result<PathBuf> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    let dest = PathBuf::from(root).join(directory).join(name);
     let input = std::fs::read(source)
         .map_err(|e| ImeeError::Other(format!("无法读取 TSF 组件 {}：{e}", source.display())))?;
+    let name = deployed_tsf_filename(&input, x86);
+    let dest = PathBuf::from(&root).join(directory).join(&name);
     if std::fs::read(&dest).ok().as_deref() == Some(input.as_slice()) {
         return Ok(dest);
     }
-    std::fs::copy(source, &dest).map_err(|e| {
+    let tmp = PathBuf::from(&root)
+        .join(directory)
+        .join(format!(".{name}.imee-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &input).map_err(|e| {
         ImeeError::Other(format!(
-            "无法部署 TSF 组件到 {}（需要管理员权限）：{e}",
-            dest.display()
+            "无法写入 TSF 组件临时文件 {}（需要管理员权限）：{e}",
+            tmp.display()
         ))
     })?;
-    Ok(clean_path(dest))
+    let mut last_error = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, &dest) {
+            Ok(()) => return Ok(clean_path(dest)),
+            Err(e) => {
+                last_error = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(ImeeError::Other(format!(
+        "无法部署版本化 TSF 组件到 {}（需要管理员权限）：{}",
+        dest.display(),
+        last_error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "未知错误".into())
+    )))
+}
+
+fn cleanup_deployed_tsf(root: &std::ffi::OsStr, directory: &str, x86: bool) {
+    let dir = PathBuf::from(root).join(directory);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let matches = name.starts_with("imee_tsf_")
+            && if x86 {
+                name.ends_with("_x86.dll")
+            } else {
+                name.ends_with(".dll") && !name.ends_with("_x86.dll")
+            };
+        if matches {
+            // Loaded images keep their file until the host exits; a failed
+            // delete is expected and harmless because new versions use a
+            // content-addressed name.
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Write the COM in-proc server registration for the current user (HKCU).
@@ -602,8 +677,8 @@ pub fn register_system(dll: &Path) -> Result<SystemRegistration> {
             "注册到系统输入法列表需要管理员权限，请从安装程序或“以管理员身份运行”执行".into(),
         ));
     }
-    let (x64_name, x86_name) = system_tsf_names();
-    let dll = deploy_system_binary(&source_dll, "System32", &x64_name)?;
+    let x86_name = staged_x86_tsf_name();
+    let dll = deploy_system_binary(&source_dll, "System32", false)?;
     let x86_source = source_dll
         .parent()
         .map(|dir| dir.join(&x86_name))
@@ -616,7 +691,7 @@ pub fn register_system(dll: &Path) -> Result<SystemRegistration> {
                 x86_name
             ))
         })?;
-    let x86_dll = deploy_system_binary(&x86_source, "SysWOW64", &x86_name)?;
+    let x86_dll = deploy_system_binary(&x86_source, "SysWOW64", true)?;
     let dll_s = dll.to_string_lossy().into_owned();
     write_com_registration(HKEY_LOCAL_MACHINE, &dll_s)?;
     let wow_cls = format!("Software\\Classes\\WOW6432Node\\CLSID\\{TSF_CLSID}");
@@ -666,12 +741,12 @@ pub fn unregister_system() -> Result<SystemRemoval> {
     reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_key())?;
     let wow_cls = format!("Software\\Classes\\WOW6432Node\\CLSID\\{TSF_CLSID}");
     reg_delete_tree(HKEY_LOCAL_MACHINE, &wow_cls)?;
-    let (x64_name, x86_name) = system_tsf_names();
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
     // A loaded image can remain locked until its host exits; unregistration
-    // itself must still succeed. The next upgrade uses a new versioned name.
-    let _ = std::fs::remove_file(PathBuf::from(&root).join("System32").join(x64_name));
-    let _ = std::fs::remove_file(PathBuf::from(&root).join("SysWOW64").join(x86_name));
+    // itself must still succeed. The next upgrade always uses a new
+    // content-addressed name, so leaving locked stale files is harmless.
+    cleanup_deployed_tsf(&root, "System32", false);
+    cleanup_deployed_tsf(&root, "SysWOW64", true);
     let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, INSTALL_DIR_KEY);
     let _ = reg_delete_tree(HKEY_LOCAL_MACHINE, INSTALL_DIR_WOW_KEY);
     Ok(SystemRemoval {
@@ -756,5 +831,20 @@ mod tests {
             "the TIP publishes a real ITfCandidateListUIElement through ITfUIElementMgr"
         );
         assert!(!categories.contains(&GUID_TFCAT_TIPCAP_COMLESS));
+    }
+
+    #[test]
+    fn deployed_tsf_names_are_content_addressed_for_same_version_rebuilds() {
+        let first = deployed_tsf_filename(b"first-build", false);
+        let second = deployed_tsf_filename(b"second-build", false);
+        assert_ne!(first, second);
+        assert!(first.starts_with(&format!("imee_tsf_{}_", tsf_version_tag())));
+        assert!(first.ends_with(".dll") && !first.ends_with("_x86.dll"));
+        assert_eq!(first, deployed_tsf_filename(b"first-build", false));
+
+        let x86 = deployed_tsf_filename(b"first-build", true);
+        assert!(x86.ends_with("_x86.dll"));
+        assert_ne!(x86, first);
+        assert_eq!(staged_x86_tsf_name(), format!("imee_tsf_{}_x86.dll", tsf_version_tag()));
     }
 }
