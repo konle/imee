@@ -3137,7 +3137,11 @@ pub fn show_candidate_window(inner: &mut UiState) -> bool {
         .candidate_backdrop
         .as_ref()
         .is_some_and(|cache| cache.rendered.is_some());
-    let (x, y) = clamp_to_work(anchor, 6, layout.width, layout.height);
+    let (x, y) = if let Some(dock) = inner.preview_dock {
+        place_preview_in_dock(dock, layout.width, layout.height, work)
+    } else {
+        clamp_to_work(anchor, 6, layout.width, layout.height)
+    };
     // Native DWM acrylic is opt-in: on the current Win11 build the undocumented
     // accent path hid the GDI client content. The default path never touches
     // SetWindowCompositionAttribute; it paints the opaque blurred-wallpaper
@@ -3155,6 +3159,34 @@ pub fn show_candidate_window(inner: &mut UiState) -> bool {
     }
     update_window_geometry(hwnd, x, y, layout.width, layout.height, radius);
     true
+}
+
+/// Centre a finished candidate layout in the settings-owned preview stage.
+/// If the real popup is wider than the reserved stage, keep its right edge on
+/// the stage so it grows left into the content margin rather than covering the
+/// preview rail heading or extending past the settings window. The result is
+/// clamped to the same monitor work area as a real candidate. This function
+/// only chooses coordinates; the pixels still come from the shared draw path.
+fn place_preview_in_dock(dock: RECT, w: i32, h: i32, work: RECT) -> (i32, i32) {
+    let dw = (dock.right - dock.left).max(1);
+    let dh = (dock.bottom - dock.top).max(1);
+    let mut x = if w <= dw {
+        dock.left + (dw - w) / 2
+    } else {
+        dock.right - w
+    };
+    let mut y = if h <= dh {
+        dock.top + (dh - h) / 2
+    } else {
+        dock.top
+    };
+    let min_x = work.left + 8;
+    let max_x = (work.right - w - 8).max(min_x);
+    x = x.clamp(min_x, max_x);
+    let min_y = work.top + 8;
+    let max_y = (work.bottom - h - 8).max(min_y);
+    y = y.clamp(min_y, max_y);
+    (x, y)
 }
 
 pub fn show_menu_window(inner: &mut UiState) -> bool {
@@ -4048,5 +4080,42 @@ mod tests {
         ]) {
             assert_eq!(colorref(*expected), observed);
         }
+    }
+
+    #[test]
+    fn native_preview_is_centred_in_its_dock_and_clamped_to_the_monitor() {
+        let dock = RECT {
+            left: 1100,
+            top: 180,
+            right: 1528,
+            bottom: 430,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Normal case: centre both axes inside the reserved right-hand stage.
+        assert_eq!(
+            place_preview_in_dock(dock, 300, 120, work),
+            (1164, 245)
+        );
+        // Wide real candidate: keep the right edge docked and grow left.
+        assert_eq!(
+            place_preview_in_dock(dock, 500, 120, work),
+            (1028, 245)
+        );
+        // A monitor edge wins over the dock; the popup is never off-screen.
+        let edge_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1300,
+            bottom: 360,
+        };
+        assert_eq!(
+            place_preview_in_dock(dock, 500, 260, edge_work),
+            (792, 92)
+        );
     }
 }

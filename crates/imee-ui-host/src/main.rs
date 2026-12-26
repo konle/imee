@@ -230,6 +230,9 @@ pub struct UiState {
     pub show_comments: bool,
     pub candidate_font: Option<String>,
     pub candidate_font_path: Option<String>,
+    /// Physical-pixel stage reserved by the settings preview rail. Only the
+    /// preview adapter sets this; it affects placement, never painting.
+    pub preview_dock: Option<RECT>,
     /// Effective anchor chosen out-of-process for the current frame.
     pub caret: Option<RECT>,
     pub caret_source: AnchorSource,
@@ -359,9 +362,32 @@ fn appearance_from_disk(inner: &UiState) -> Option<RuntimeAppearance> {
     load_render_appearance(&inner.paths).ok().flatten()
 }
 
-fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
+fn apply_with(
+    state: &Rc<RefCell<UiState>>,
+    render: RenderState,
+    preview: Option<(RuntimeAppearance, RECT)>,
+) {
     let mut inner = state.borrow_mut();
-    let anchor = resolved_anchor(&render, &mut inner.anchor_policy);
+    let (anchor, anchor_source) = if let Some((_, dock)) = &preview {
+        // The GUI already chose the physical-pixel dock. Keep the candidate
+        // path below purely renderer-owned; the preview adapter supplies its
+        // anchor explicitly and does not consult pointer/foreground heuristics.
+        let caret = render.caret.unwrap_or(UiRect {
+            left: dock.left,
+            top: dock.top,
+            right: dock.left,
+            bottom: dock.top,
+        });
+        (caret, AnchorSource::Legacy)
+    } else {
+        let anchor = resolved_anchor(&render, &mut inner.anchor_policy);
+        (anchor.rect, anchor.source)
+    };
+    if preview.is_some() {
+        inner.preview_dock = preview.as_ref().map(|(_, dock)| *dock);
+    } else {
+        inner.preview_dock = None;
+    }
     inner.snapshot = render.snapshot;
     inner.menu = render.menu;
     inner.menu_selected = render.menu_selected;
@@ -369,32 +395,31 @@ fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
     // shim launched this helper: that shim knows only frozen typed fields.
     // Typed RenderState values are solely a rolling-upgrade fallback when the
     // settings file does not exist yet.
-    let appearance = appearance_from_disk(&inner).unwrap_or_else(|| {
-        let legacy_theme =
-            imee_core::appearance::ThemeSettings::from_legacy_palette(&render.palette);
-        RuntimeAppearance {
-            palette: render.palette,
-            candidate_scale: render.scale,
-            show_comments: render.show_comments,
-            candidate_font: render.candidate_font,
-            candidate_font_path: render.candidate_font_path,
-            theme: legacy_theme,
-        }
-        .normalized()
-    });
+    let appearance = preview
+        .map(|(appearance, _)| appearance)
+        .or_else(|| appearance_from_disk(&inner))
+        .unwrap_or_else(|| {
+            let legacy_theme =
+                imee_core::appearance::ThemeSettings::from_legacy_palette(&render.palette);
+            RuntimeAppearance {
+                palette: render.palette,
+                candidate_scale: render.scale,
+                show_comments: render.show_comments,
+                candidate_font: render.candidate_font,
+                candidate_font_path: render.candidate_font_path,
+                theme: legacy_theme,
+            }
+            .normalized()
+        });
     set_appearance(&mut inner, appearance);
-    inner.caret = Some(to_rect(anchor.rect));
-    inner.caret_source = anchor.source;
+    inner.caret = Some(to_rect(anchor));
+    inner.caret_source = anchor_source;
     if std::env::var_os("IMEE_ANCHOR_TRACE").is_some() {
         broker_log(
             &inner.paths,
             &format!(
                 "anchor source={:?} rect=({}, {})-({}, {})",
-                anchor.source,
-                anchor.rect.left,
-                anchor.rect.top,
-                anchor.rect.right,
-                anchor.rect.bottom
+                anchor_source, anchor.left, anchor.top, anchor.right, anchor.bottom
             ),
         );
     }
@@ -432,6 +457,20 @@ fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
             let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
         }
     }
+}
+
+fn apply(state: &Rc<RefCell<UiState>>, render: RenderState) {
+    apply_with(state, render, None);
+}
+
+fn apply_preview(
+    state: &Rc<RefCell<UiState>>,
+    render: RenderState,
+    appearance: RuntimeAppearance,
+    dock: UiRect,
+) {
+    let dock = to_rect(dock);
+    apply_with(state, render, Some((appearance, dock)));
 }
 
 /// Reload renderer-owned appearance after the GUI broadcasts a settings
@@ -608,6 +647,7 @@ fn main() {
             show_comments: initial.show_comments,
             candidate_font: initial.candidate_font.clone(),
             candidate_font_path: initial.candidate_font_path.clone(),
+            preview_dock: None,
             private_font_loaded,
             appearance: initial.clone(),
             weak_self: weak.clone(),
@@ -652,6 +692,24 @@ fn main() {
                     continue;
                 }
                 apply(&state, render);
+            }
+            Ok(HostCommand::Preview {
+                render,
+                appearance,
+                dock,
+            }) => {
+                if !(imee_core::render_protocol::RENDER_PROTOCOL_MIN..=RENDER_PROTOCOL)
+                    .contains(&render.protocol)
+                {
+                    state.borrow().emit(HostEvent::HostUnavailable {
+                        reason: format!(
+                            "preview protocol {} != {}",
+                            render.protocol, RENDER_PROTOCOL
+                        ),
+                    });
+                    continue;
+                }
+                apply_preview(&state, *render, *appearance, dock);
             }
             Ok(HostCommand::HideCandidate) => {
                 let inner = state.borrow();

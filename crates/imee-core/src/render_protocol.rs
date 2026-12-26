@@ -2,6 +2,7 @@
 //! out-of-process candidate-window host. Both sides ignore unknown fields so
 //! the host can be upgraded without unloading the DLL from any application.
 
+use crate::appearance::RuntimeAppearance;
 use crate::protocol::{EngineSnapshot, MenuModel};
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +65,17 @@ pub struct RenderState {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HostCommand {
     Render(RenderState),
+    /// Settings-owned candidate preview. It is never sent by the TSF shim:
+    /// the GUI supplies an ephemeral draft appearance, neutral sample snapshot
+    /// and a physical-pixel dock rectangle. The renderer feeds it through the
+    /// same appearance/apply/layout/paint path as `Render`; only placement is
+    /// dock-relative instead of caret-relative. Dropping a draft causes no
+    /// settings write or broadcast.
+    Preview {
+        render: Box<RenderState>,
+        appearance: Box<RuntimeAppearance>,
+        dock: UiRect,
+    },
     HideCandidate,
     HideMenu,
     ContextMenu { model: MenuModel },

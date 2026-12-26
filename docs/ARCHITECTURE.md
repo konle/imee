@@ -129,6 +129,7 @@ Windows 与 macOS 共享 `imee-core` / `imee-engine` / `imee-cli` 的 Rust 引�
 - 背景与质感（`crates/imee-core/src/background.rs` 及 `appearance` 背景 Token）：`solid`/`image`/`wallpaper`/`acrylic`；本地图片经校验、规范化并托管复制到 `<home>/themes/backgrounds/bg-<hash>.png`；`cover`/`contain`/`tile`；图片贡献、预渲染模糊、主题蒙层与逐像素最差对比度自动可读性保护（正文 ≥4.5:1、次要 ≥3:1、高对比 7:1）。
 - 玻璃安全策略：当前 Win11 26300 上 GDI 窗口启用 native accent 会内容不可见，默认不启用；壁纸可读时以模糊/着色壁纸样本作不透明柔光背景，无壁纸时才用受控 layered alpha + 主题纯色；高对比、RDP 或 `IMEE_REDUCE_EFFECTS=1` 回退实色，`IMEE_NATIVE_ACRYLIC=1` 仅诊断 opt-in。GDI 宿主按资源路径/大小/修改时间、背景 Token、主题色、窗口尺寸与缩放缓存已合成位图，避免逐键重复解码/模糊；菜单不绘背景图。
 - 主题包 `.imeetheme.json` 自包含 base64 背景资源；导入校验格式/版本/资源名/MIME/大小与解码，重新规范化/哈希后写入托管目录；旧纯 `ThemeSpec` 兼容，引用图片但本机缺资源时明确报错。设计说明见 [CANDIDATE-THEMES.md](CANDIDATE-THEMES.md)。
+- 颜色调色与原生预览：设置页的高级角色色块打开 HSV 调色盘，拖动只改变内存中的单 token 草稿；「确定」才把 `#rrggbb` 写入自定义主题、保存并广播，「取消」/Esc 丢弃，「恢复继承」清空可选覆盖。外观页右侧固定停靠区由设置页启动独立 `imee-ui-host.exe` 子进程；设置页发送仅 GUI 使用的 `HostCommand::Preview { render, appearance, dock }`，宿主把草稿与中性示例快照送入真实 `Render` 共用的 appearance 解析、`apply_with`、`show_candidate_window`、布局与 GDI 绘制，唯一不同是放置坐标以物理像素停靠矩形为准而非 TSF 光标。TSF 不发送也不处理该命令；草稿不写盘、不广播，不影响正在进行的输入。设置窗失去前台/最小化/切页时隐藏或关闭预览子进程。
 
 ### 事务式安装器与版本化 TSF
 

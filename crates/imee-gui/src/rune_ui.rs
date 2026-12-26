@@ -440,6 +440,7 @@ fn sync_preview_font(s: &mut App, tx: &mut Tx) -> bool {
 fn rune_poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     let mut dirty = sync_preview_font(s, tx);
     dirty |= theme_ui::sync_preview_backdrop(s);
+    dirty |= theme_ui::sync_native_preview(s);
     let was_busy = s.task_rx.is_some();
     s.poll_task();
     s.sync_shadows_after_tasks();
@@ -454,6 +455,11 @@ fn rune_poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     }
     if busy {
         tx.wake_after(Duration::from_millis(120));
+    }
+    if !cfg!(test) && s.page == Page::Appearance {
+        // Reconcile native preview visibility with foreground/minimise state
+        // even when no pointer event is arriving.
+        tx.wake_after(Duration::from_millis(160));
     }
     dirty
 }
@@ -526,6 +532,11 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.save_and_broadcast();
             tx.request_poll();
         }
+        return true;
+    }
+    if s.theme_picker.is_some() && ev.key == rune::Key::Escape {
+        s.theme_picker = None;
+        tx.instant();
         return true;
     }
     false
@@ -3882,13 +3893,20 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
             .child(content)
             .child(el().h(22.0)),
     );
-    row()
+    let mut root = row()
         .key("settings-root")
         .w_full()
         .h_full()
         .fill(bg())
         .child(sidebar(s))
-        .child(main_col)
+        .child(main_col);
+    if s.page == Page::Appearance && !cfg!(test) {
+        root = root.child(theme_ui::native_preview_rail(s));
+    }
+    if let Some(picker) = theme_ui::color_picker_overlay(s) {
+        root = root.child(picker);
+    }
+    root
 }
 
 pub(super) fn run() {
@@ -5252,5 +5270,121 @@ mod rune_headless_tests {
                 == imee_core::appearance::BackgroundKind::Solid,
             "built-in catalogue must stay unchanged"
         );
+    }
+
+    #[test]
+    fn native_theme_picker_previews_draft_then_commits_cancels_or_inherits() {
+        const DT: f64 = 1.0 / 60.0;
+        let (_dir, mut app) = isolated_app();
+        app.page = Page::Appearance;
+        let mut rt = runtime(app);
+        rt.click("theme-copy-edit");
+        rt.frame(DT);
+        let committed_before = persisted(&rt).theme.expect("custom theme saved");
+        let role_field = 10 + 2; // preedit_highlight_background is optional.
+
+        rt.click("theme-role-swatch-2");
+        rt.frame(DT);
+        let opened = rt.state.theme_picker.as_ref().expect("palette opened");
+        assert_eq!(opened.field, role_field);
+        assert!(rt.find("theme-color-picker").is_some());
+        let original = opened.color;
+        let (track, _) = rt
+            .presented("theme-picker-brightness")
+            .expect("brightness track painted");
+        let y = track[1] + track[3] * 0.5;
+        let x = track[0] + track[2] * 0.72;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(DT);
+        rt.pointer_move(track[0] + track[2] * 0.58, y);
+        rt.frame(DT);
+        rt.pointer_up(track[0] + track[2] * 0.58, y);
+        rt.frame(DT);
+        let draft = rt.state.theme_picker.as_ref().unwrap().color;
+        assert_ne!(draft, original, "dragging brightness changes the draft");
+
+        // The native preview receives exactly one overridden resolved role.
+        let preview = theme_ui::preview_appearance(&rt.state);
+        let preview_spec = preview
+            .theme
+            .custom_themes
+            .iter()
+            .find(|t| t.id == preview.theme.id)
+            .unwrap();
+        assert_eq!(
+            preview_spec.roles.preedit_highlight_background,
+            Some(draft)
+        );
+        assert_eq!(
+            rt.state.theme_editor_hex[role_field].text,
+            "",
+            "draft must not fill the code field before confirmation"
+        );
+        assert_eq!(
+            persisted(&rt).theme.unwrap(),
+            committed_before,
+            "draft must never write the committed theme"
+        );
+
+        // Escape discards the draft and restores the committed preview.
+        rt.key(KeyEvent::from(rune::Key::Escape));
+        rt.frame(DT);
+        assert!(rt.state.theme_picker.is_none());
+        let restored = theme_ui::preview_appearance(&rt.state);
+        assert!(
+            restored.theme.custom_themes[0]
+                .roles
+                .preedit_highlight_background
+                .is_none()
+        );
+
+        // Confirm writes the final hex and persists it atomically.
+        rt.click("theme-role-swatch-2");
+        rt.frame(DT);
+        let (track, _) = rt.presented("theme-picker-brightness").unwrap();
+        let x = track[0] + track[2] * 0.72;
+        let y = track[1] + track[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(DT);
+        rt.pointer_up(x, y);
+        rt.frame(DT);
+        let chosen = rt.state.theme_picker.as_ref().unwrap().color;
+        rt.click("theme-picker-confirm");
+        rt.frame(DT);
+        assert!(rt.state.theme_picker.is_none());
+        assert_eq!(rt.state.theme_editor_hex[role_field].text, chosen.hex());
+        let saved = persisted(&rt).theme.unwrap();
+        let saved_spec = saved.custom_themes.iter().find(|t| t.id == saved.id).unwrap();
+        assert_eq!(saved_spec.roles.preedit_highlight_background, Some(chosen));
+        assert!(saved_spec.roles.preedit_text.is_none());
+
+        // "恢复继承" clears the override instead of freezing another color.
+        rt.click("theme-role-swatch-2");
+        rt.frame(DT);
+        rt.click("theme-picker-inherit");
+        rt.frame(DT);
+        assert!(rt.state.theme_picker.is_none());
+        assert!(rt.state.theme_editor_hex[role_field].text.is_empty());
+        let inherited = persisted(&rt).theme.unwrap();
+        let inherited_spec = inherited
+            .custom_themes
+            .iter()
+            .find(|t| t.id == inherited.id)
+            .unwrap();
+        assert!(inherited_spec.roles.preedit_highlight_background.is_none());
+
+        // Cancelling a base-token palette leaves both field and disk untouched.
+        let before_cancel = persisted(&rt).theme.unwrap();
+        let before_hex = rt.state.theme_editor_hex[3].text.clone();
+        rt.click("theme-color-swatch-3");
+        rt.frame(DT);
+        assert_eq!(rt.state.theme_picker.as_ref().unwrap().field, 3);
+        rt.click("theme-picker-cancel");
+        rt.frame(DT);
+        assert!(rt.state.theme_picker.is_none());
+        assert_eq!(rt.state.theme_editor_hex[3].text, before_hex);
+        assert_eq!(persisted(&rt).theme.unwrap(), before_cancel);
     }
 }

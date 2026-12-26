@@ -219,14 +219,14 @@ fn create_custom(s: &mut App) {
     ));
 }
 
-fn commit_editor(s: &mut App, colors: bool) {
+fn commit_editor(s: &mut App, colors: bool) -> bool {
     let mut theme = state(s);
     if !theme.id.starts_with("custom-") {
         s.theme_editor_notice = Some(("当前不是自定义主题，请先创建或导入。".into(), false));
-        return;
+        return false;
     }
     let Some(idx) = theme.custom_themes.iter().position(|t| t.id == theme.id) else {
-        return;
+        return false;
     };
     let mut spec = theme.custom_themes[idx].clone();
     spec.name = s.theme_editor_name.text.trim().chars().take(40).collect();
@@ -237,7 +237,7 @@ fn commit_editor(s: &mut App, colors: bool) {
     let mut invalid = Vec::new();
     if colors {
         if s.theme_editor_hex.len() < COLOR_LABELS.len() + ROLE_LABELS.len() {
-            return;
+            return false;
         }
         for i in 0..COLOR_LABELS.len() {
             match Rgb::from_hex(&s.theme_editor_hex[i].text) {
@@ -266,7 +266,7 @@ fn commit_editor(s: &mut App, colors: bool) {
             ),
             false,
         ));
-        return;
+        return false;
     }
     let warnings = spec.contrast_warnings();
     spec = spec.normalized();
@@ -282,6 +282,7 @@ fn commit_editor(s: &mut App, colors: bool) {
             false,
         ))
     };
+    true
 }
 
 fn name_changed(s: &mut App, _tx: &mut Tx) {
@@ -1359,6 +1360,393 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     out
 }
 
+/// Runtime appearance for the native preview. A picker draft replaces exactly
+/// one resolved token in a cloned settings value; committed settings, disk and
+/// real IME sessions are untouched until the user presses 确定.
+pub(super) fn preview_appearance(s: &App) -> imee_core::appearance::RuntimeAppearance {
+    let mut settings = s.settings.clone();
+    if let Some(picker) = &s.theme_picker {
+        let mut theme = settings.effective_theme_settings().normalized();
+        if theme.id.starts_with("custom-")
+            && let Some(spec) = theme.custom_themes.iter_mut().find(|t| t.id == theme.id)
+        {
+            if picker.field < COLOR_LABELS.len() {
+                set_palette_color(&mut spec.palette, picker.field, picker.color);
+            } else if picker.field < COLOR_LABELS.len() + ROLE_LABELS.len() {
+                set_role_override(
+                    &mut spec.roles,
+                    picker.field - COLOR_LABELS.len(),
+                    Some(picker.color),
+                );
+            }
+            settings.theme = Some(theme);
+        }
+    }
+    imee_core::appearance::RuntimeAppearance::from_settings(&settings)
+}
+
+pub(super) fn sync_native_preview(s: &mut App) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let appearance = preview_appearance(s);
+    let snapshot = crate::theme_preview::sample_snapshot();
+    let active = s.page == Page::Appearance;
+    s.theme_preview
+        .sync(active, &s.paths, &appearance, &snapshot)
+}
+
+fn rgb_to_hsv(rgb: Rgb) -> (f32, f32, f32) {
+    let r = rgb.r as f32 / 255.0;
+    let g = rgb.g as f32 / 255.0;
+    let b = rgb.b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let mut hue = if delta <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    if hue < 0.0 {
+        hue += 360.0;
+    }
+    let saturation = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    (hue, saturation.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> Rgb {
+    let hue = hue.rem_euclid(360.0);
+    let saturation = saturation.clamp(0.0, 1.0);
+    let value = value.clamp(0.0, 1.0);
+    let chroma = value * saturation;
+    let sector = hue / 60.0;
+    let x = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
+    let (r, g, b) = match sector.floor() as i32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = value - chroma;
+    let byte = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Rgb::new(byte(r), byte(g), byte(b))
+}
+
+fn picker_color_name(field: usize) -> &'static str {
+    if field < COLOR_LABELS.len() {
+        COLOR_LABELS[field]
+    } else {
+        ROLE_LABELS[field - COLOR_LABELS.len()]
+    }
+}
+
+fn open_picker(s: &mut App, field: usize) {
+    if field >= COLOR_LABELS.len() + ROLE_LABELS.len()
+        || s.theme_editor_hex.len() < COLOR_LABELS.len() + ROLE_LABELS.len()
+    {
+        return;
+    }
+    let effective = resolved(s);
+    let raw = &s.theme_editor_hex[field].text;
+    let color = Rgb::from_hex(raw).unwrap_or_else(|| {
+        if field < COLOR_LABELS.len() {
+            palette_color(&effective.spec.palette, field)
+        } else {
+            role_color(&effective.role_colors(), field - COLOR_LABELS.len())
+        }
+    });
+    let (hue, saturation, value) = rgb_to_hsv(color);
+    s.theme_picker = Some(ThemeColorPicker {
+        field,
+        color,
+        hue,
+        saturation,
+        value,
+    });
+}
+
+fn cancel_picker(s: &mut App) {
+    s.theme_picker = None;
+}
+
+fn confirm_picker(s: &mut App) {
+    let Some(picker) = s.theme_picker.clone() else {
+        return;
+    };
+    let Some(field) = s.theme_editor_hex.get_mut(picker.field) else {
+        s.theme_picker = None;
+        return;
+    };
+    let previous = field.text.clone();
+    field.text = picker.color.hex();
+    if commit_editor(s, true) {
+        s.theme_picker = None;
+    } else {
+        // A different invalid manual field can reject the whole transaction.
+        // Restore this field so the picker dialog still represents the truth.
+        s.theme_editor_hex[picker.field].text = previous;
+    }
+}
+
+fn inherit_picker_role(s: &mut App) {
+    let Some(picker) = s.theme_picker.clone() else {
+        return;
+    };
+    if picker.field < COLOR_LABELS.len() {
+        return;
+    }
+    let Some(field) = s.theme_editor_hex.get_mut(picker.field) else {
+        s.theme_picker = None;
+        return;
+    };
+    let previous = field.text.clone();
+    field.text.clear();
+    if commit_editor(s, true) {
+        s.theme_picker = None;
+    } else {
+        s.theme_editor_hex[picker.field].text = previous;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PickerChannel {
+    Hue,
+    Saturation,
+    Brightness,
+}
+
+fn picker_track(
+    key: &'static str,
+    stops: Vec<(f32, Color)>,
+    ratio: f32,
+    channel: PickerChannel,
+) -> El {
+    const WIDTH: f32 = 280.0;
+    let thumb = (ratio.clamp(0.0, 1.0) * (WIDTH - 14.0)).clamp(0.0, WIDTH - 14.0);
+    row()
+        .key(key)
+        .w(WIDTH)
+        .h(22.0)
+        .radius(11.0)
+        .linear_gradient(std::f32::consts::FRAC_PI_2, stops)
+        .border(1.0, line())
+        .on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| {
+            let ratio = if drag.w > 0.0 {
+                (drag.x / drag.w).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if let Some(picker) = s.theme_picker.as_mut() {
+                match channel {
+                    PickerChannel::Hue => picker.hue = ratio * 359.999,
+                    PickerChannel::Saturation => picker.saturation = ratio,
+                    PickerChannel::Brightness => picker.value = ratio,
+                }
+                picker.color = hsv_to_rgb(picker.hue, picker.saturation, picker.value);
+            }
+            tx.instant();
+        })
+        .child(
+            el().absolute(thumb, 4.0)
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .fill(c("#fffdf9"))
+                .border(2.0, c("#2a2521")),
+        )
+}
+
+/// Floating HSV palette for one base or optional role token. It is drawn above
+/// the scrollable editor without dimming the native preview on the right.
+pub(super) fn color_picker_overlay(s: &App) -> Option<El> {
+    let picker = s.theme_picker.as_ref()?;
+    let theme = state(s);
+    if !theme.id.starts_with("custom-") || !s.theme_editor_open {
+        return None;
+    }
+    let field = picker.field;
+    let name = picker_color_name(field);
+    let optional = field >= COLOR_LABELS.len();
+    let inherited = optional && s.theme_editor_hex.get(field).is_some_and(|e| e.text.trim().is_empty());
+    let original = s
+        .theme_editor_hex
+        .get(field)
+        .and_then(|e| Rgb::from_hex(&e.text))
+        .unwrap_or(picker.color);
+    let rgb = picker.color;
+    let hue_stops = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0]
+        .into_iter()
+        .map(|h| (h / 360.0, rgb_color(hsv_to_rgb(h, 1.0, 1.0))))
+        .collect();
+    let sat_stops = vec![
+        (0.0, rgb_color(hsv_to_rgb(picker.hue, 0.0, picker.value))),
+        (1.0, rgb_color(hsv_to_rgb(picker.hue, 1.0, picker.value))),
+    ];
+    let val_stops = vec![
+        (0.0, rgb_color(hsv_to_rgb(picker.hue, picker.saturation, 0.0))),
+        (1.0, rgb_color(hsv_to_rgb(picker.hue, picker.saturation, 1.0))),
+    ];
+    let mut actions = row().w_full().gap(8.0).items_center();
+    if optional {
+        actions = actions.child(
+            button("theme-picker-inherit", "恢复继承")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    inherit_picker_role(s);
+                    tx.instant();
+                }),
+        );
+    }
+    actions = actions
+        .child(
+            primary("theme-picker-confirm", "确定")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    confirm_picker(s);
+                    tx.instant();
+                }),
+        )
+        .child(
+            button("theme-picker-cancel", "取消")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    cancel_picker(s);
+                    tx.instant();
+                }),
+        );
+    Some(
+        col()
+            .key("theme-color-picker")
+            .absolute(272.0, 96.0)
+            .w(350.0)
+            .padding(16.0)
+            .gap(9.0)
+            .radius(14.0)
+            .fill(card())
+            .border(2.0, accent())
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        text(format!("调色盘 · {name}"))
+                            .font(label_style(15.0, 650.0))
+                            .color(ink()),
+                    )
+                    .child(
+                        el().grow(1.0).h(1.0),
+                    )
+                    .child(
+                        text(format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b))
+                            .font(label_style(12.0, 550.0).mono())
+                            .color(muted()),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(
+                        row().gap(6.0).items_center()
+                            .child(el().size(30.0, 30.0).radius(7.0).fill(rgb_color(original)).border(1.0, line()))
+                            .child(text(if inherited { "继承值" } else { "当前值" }).font(label_style(11.5, 500.0)).color(muted())),
+                    )
+                    .child(text("→").font(label_style(15.0, 500.0)).color(muted()))
+                    .child(
+                        row().gap(6.0).items_center()
+                            .child(el().size(30.0, 30.0).radius(7.0).fill(rgb_color(rgb)).border(1.0, ink()))
+                            .child(text("草稿 · 尚未保存").font(label_style(11.5, 600.0)).color(ink())),
+                    ),
+            )
+            .child(
+                row().w_full().gap(10.0).items_center()
+                    .child(text("色相").font(label_style(11.5, 500.0)).color(muted()).w(32.0))
+                    .child(picker_track("theme-picker-hue", hue_stops, picker.hue / 360.0, PickerChannel::Hue)),
+            )
+            .child(
+                row().w_full().gap(10.0).items_center()
+                    .child(text("饱和").font(label_style(11.5, 500.0)).color(muted()).w(32.0))
+                    .child(picker_track("theme-picker-saturation", sat_stops, picker.saturation, PickerChannel::Saturation)),
+            )
+            .child(
+                row().w_full().gap(10.0).items_center()
+                    .child(text("明度").font(label_style(11.5, 500.0)).color(muted()).w(32.0))
+                    .child(picker_track("theme-picker-brightness", val_stops, picker.value, PickerChannel::Brightness)),
+            )
+            .child(hint("拖动滑条只更新右侧真实草稿预览；按「确定」才把最终 #rrggbb 写入代码区并保存广播，按「取消」或 Esc 丢弃草稿。"))
+            .child(actions),
+    )
+}
+
+/// Fixed right-hand stage for the production settings window. The actual
+/// pixels above the placeholder are painted by the native ui-host child.
+pub(super) fn native_preview_rail(s: &App) -> El {
+    use crate::theme_preview::{
+        PREVIEW_DOCK_HEIGHT, PREVIEW_DOCK_WIDTH, PREVIEW_RAIL_WIDTH, ThemePreviewState,
+    };
+    let (tone, status) = match s.theme_preview.state {
+        ThemePreviewState::Idle => (muted(), "原生预览尚未启动".to_string()),
+        ThemePreviewState::Running => (green(), s.theme_preview.message.clone()),
+        ThemePreviewState::Unavailable => (red(), s.theme_preview.message.clone()),
+    };
+    col()
+        .key("theme-preview-rail")
+        .w(PREVIEW_RAIL_WIDTH)
+        .h_full()
+        .padding(16.0)
+        .gap(8.0)
+        .fill(bg())
+        .border(1.0, line())
+        .child(
+            row()
+                .w_full()
+                .h(22.0)
+                .gap(7.0)
+                .items_center()
+                .child(el().size(8.0, 8.0).radius(4.0).fill(tone))
+                .child(
+                    text("原生候选窗 · 实时预览")
+                        .font(label_style(14.0, 650.0))
+                        .color(ink()),
+                ),
+        )
+        .child(
+            col()
+                .key("theme-native-preview-stage")
+                .w(PREVIEW_DOCK_WIDTH)
+                .h(PREVIEW_DOCK_HEIGHT)
+                .center()
+                .radius(12.0)
+                .fill(c("#efe8de"))
+                .border(1.0, line())
+                .child(
+                    text(if s.theme_preview.state == ThemePreviewState::Running {
+                        "真实候选窗由 imee-ui-host.exe 覆盖在此区域"
+                    } else {
+                        "真实候选窗将停靠在这里"
+                    })
+                    .font(label_style(11.0, 450.0))
+                    .color(muted()),
+                ),
+        )
+        .child(
+            text(status)
+                .key("theme-native-preview-status")
+                .font(label_style(11.5, 550.0))
+                .color(tone)
+                .w_full()
+                .wrap(),
+        )
+        .child(hint("不是截图，也不是 Rune 重画：由与正常输入同一个 imee-ui-host.exe 绘制。"))
+        .child(hint("位置固定在右侧停靠区；切换页面、设置最小化或失去前台时自动隐藏。"))
+        .child(hint("调色盘拖动只改变此处的草稿。确定后写入字段、主题文件并广播；取消或恢复继承不写盘。"))
+}
+
 pub(super) fn editor_panel(s: &App) -> El {
     let theme = state(s);
     let res = resolved(s);
@@ -1448,7 +1836,7 @@ pub(super) fn editor_panel(s: &App) -> El {
                         text_input(&s.theme_editor_desc, label_style(13.0, 500.0))
                             .key("theme-editor-desc")
                             .label("主题说明")
-                            .w(390.0)
+                            .w(330.0)
                             .h(36.0)
                             .single_line()
                             .padding(8.0)
@@ -1476,10 +1864,20 @@ pub(super) fn editor_panel(s: &App) -> El {
                                 .gap(5.0)
                                 .items_center()
                                 .child(
-                                    el().size(17.0, 17.0)
-                                        .radius(4.0)
+                                    el().key(format!("theme-color-swatch-{i}"))
+                                        .role("button")
+                                        .label(format!("{label} · 点击打开调色盘"))
+                                        .focusable(true)
+                                        .press_on_return()
+                                        .size(22.0, 22.0)
+                                        .radius(5.0)
                                         .fill(rgb_color(swatch_rgb))
-                                        .border(1.0, line()),
+                                        .border(1.0, ink())
+                                        .hover(accent())
+                                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                                            open_picker(s, i);
+                                            tx.instant();
+                                        }),
                                 )
                                 .child(text(label).font(label_style(11.0, 550.0)).color(muted())),
                         )
@@ -1505,7 +1903,7 @@ pub(super) fn editor_panel(s: &App) -> El {
         let effective_roles = res.role_colors();
         editor = editor
             .child(section("高级角色颜色（可选覆盖）"))
-            .child(hint("按绘制位置细分选中态、预编辑、序号、注释、边框、标记与翻页箭头。留空即继承基础 Token，填入 #rrggbb 才覆盖；未覆盖的角色会继续跟随选中态风格、系统强调色和高对比策略。"));
+        .child(hint("按绘制位置细分选中态、预编辑、序号、注释、边框、标记与翻页箭头。点击色块用调色盘选色，确定后填入 #rrggbb；留空保持继承，未覆盖的角色会继续跟随选中态风格、系统强调色和高对比策略。"));
         for row_chunk in (0..ROLE_LABELS.len()).collect::<Vec<_>>().chunks(2) {
             let mut row_el = row().w_full().gap(10.0).flex_wrap().items_end();
             for &i in row_chunk {
@@ -1528,10 +1926,20 @@ pub(super) fn editor_panel(s: &App) -> El {
                                 .gap(5.0)
                                 .items_center()
                                 .child(
-                                    el().size(17.0, 17.0)
-                                        .radius(4.0)
+                                    el().key(format!("theme-role-swatch-{i}"))
+                                        .role("button")
+                                        .label(format!("{label} · 点击打开调色盘"))
+                                        .focusable(true)
+                                        .press_on_return()
+                                        .size(22.0, 22.0)
+                                        .radius(5.0)
                                         .fill(rgb_color(swatch_rgb))
-                                        .border(1.0, line()),
+                                        .border(1.0, ink())
+                                        .hover(accent())
+                                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                                            open_picker(s, COLOR_LABELS.len() + i);
+                                            tx.instant();
+                                        }),
                                 )
                                 .child(text(label).font(label_style(11.0, 550.0)).color(muted())),
                         )
@@ -1688,4 +2096,30 @@ fn custom_type(
             change(&mut spec.typography);
         }
     });
+}
+
+#[cfg(test)]
+mod picker_color_tests {
+    use super::*;
+
+    #[test]
+    fn hsv_roundtrip_preserves_srgb_tokens_used_by_the_editor() {
+        for color in [
+            Rgb::new(0, 0, 0),
+            Rgb::new(255, 255, 255),
+            Rgb::new(241, 236, 228),
+            Rgb::new(164, 82, 45),
+            Rgb::new(18, 52, 86),
+            Rgb::new(5, 128, 250),
+        ] {
+            let (h, s, v) = rgb_to_hsv(color);
+            assert_eq!(hsv_to_rgb(h, s, v), color);
+        }
+        // Hue is canonical even when saturation is zero; dragging brightness
+        // back up from accent-black must produce an opaque neutral, not NaN.
+        assert_eq!(rgb_to_hsv(Rgb::new(0, 0, 0)), (0.0, 0.0, 0.0));
+        assert_eq!(hsv_to_rgb(-30.0, 1.0, 1.0), Rgb::new(255, 0, 128));
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), Rgb::new(255, 0, 0));
+        assert_eq!(hsv_to_rgb(720.0, 0.0, 1.0), Rgb::new(255, 255, 255));
+    }
 }

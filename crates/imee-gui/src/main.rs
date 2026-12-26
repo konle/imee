@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod rune_ui;
+mod theme_preview;
 
 use imee_core::appearance::broadcast_settings_changed;
 use imee_core::catalog::Catalog;
@@ -102,6 +103,17 @@ fn format_quota_reset(seconds: u64) -> String {
     }
 }
 
+/// Ephemeral HSV palette for one theme color. Nothing here is persisted until
+/// the user confirms; the native preview reads `color` as an overlay only.
+#[derive(Clone, Debug)]
+pub(crate) struct ThemeColorPicker {
+    pub field: usize,
+    pub color: imee_core::appearance::Rgb,
+    pub hue: f32,
+    pub saturation: f32,
+    pub value: f32,
+}
+
 struct App {
     paths: AppPaths,
     settings: Settings,
@@ -146,6 +158,8 @@ struct App {
     theme_editor_desc: TextEdit,
     theme_editor_hex: Vec<TextEdit>,
     theme_editor_notice: Option<(String, bool)>,
+    pub(crate) theme_picker: Option<ThemeColorPicker>,
+    theme_preview: theme_preview::ThemePreview,
     preview_backdrop_pixels: Option<Pixels>,
     preview_backdrop_key: String,
     preview_backdrop_note: Option<String>,
@@ -269,6 +283,8 @@ impl App {
             theme_editor_desc: TextEdit::new(""),
             theme_editor_hex: Vec::new(),
             theme_editor_notice: None,
+            theme_picker: None,
+            theme_preview: theme_preview::ThemePreview::default(),
             preview_backdrop_pixels: None,
             preview_backdrop_key: String::new(),
             preview_backdrop_note: None,
