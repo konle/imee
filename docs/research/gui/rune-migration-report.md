@@ -13,11 +13,7 @@
 
 这不是“两个实现逐像素相同”的声明。功能对齐范围、验证证据与仍需真人/发布环境验收的边界在 §6、§7 单独列明。
 
-![Rune 实际绘制的语音设置：快捷键录制入口、引擎、模型目录、完整调音滑块](assets/rune-voice-controls.png)
-
-![Rune 实际绘制的 AI 设置：两条快捷键、供应商/模型自动保存、凭据与滑块](assets/rune-ai-controls.png)
-
-以上是最终 debug 二进制在隔离 `IMEE_HOME` 下用 Rune `--script` 点击导航、渲染后导出的真实 PNG（1100×900），不是对照 egui 拼接截图。
+迁移期间的真实界面截图只用于本地核对，不随仓库分发。本文保留功能范围、实现边界和可复现的自动化验证方法。
 
 ## 2. 版本与构建
 
@@ -28,7 +24,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7
 
 - `imee-gui`、`imee-ai-host` 及锁定文件已无 eframe/egui/egui-winit/egui_glow/winit 依赖；Rune 代码直接使用 pinned `rune` facade 的 core 组件，没有引入 `rune-kit` 或额外 UI 依赖。
 - `rfd` 继续只负责原生文件/文件夹选择。候选窗、托盘、语音胶囊保持原生 Win32/GDI，不在本次 UI 框架替换范围。
-- 最终本地验证：`cargo fmt --all`、`cargo build --offline -p imee-ai-host -p imee-gui` 成功；两个测试目标共 **32 项通过**（设置 11、AI host 21）。随后已构建可安装的 `0.14.3-rune.1` release 预览并做原生窗口冒烟，产物大小、校验值和体验说明见 [Rune Preview](../../RUNE-PREVIEW.md)；性能数字仍只作本机观测，不是跨机基准。
+- 最终本地验证：`cargo fmt --all`、`cargo build --offline -p imee-ai-host -p imee-gui` 成功；两个测试目标共 **32 项通过**（设置 11、AI host 21）。随后已构建可安装的 `0.14.3-rune.1` release 预览并做原生窗口冒烟；性能数字只作当时本机观测，不是跨机基准，也不随仓库保留本机验收记录。
 
 ## 3. 已推送的小步提交
 
@@ -127,7 +123,7 @@ $env:IMEE_HOME = "$PWD\target\tmp\my-isolated-qa"
 {"events":[{"t":0.10,"type":"tap","key":"nav-05","hold":0.03}]}
 ```
 
-Rune tooling 还支持 `click`、`move/down/up`、`drag {"key":"scale-slider","dx":...}`、`type {"text":"..."}`、`key {"name":"Enter","cmd":true}` 与 `focus_key`；`type` 写到当前焦点，须先 tap 输入框或 `focus_key`。本轮用它导出了本报告的语音、AI、诊断真实 PNG；所有脚本均退出 0。旧的 `ai-temp-up` 临时脚本已被真实滑块上的新键取代，不应继续引用。
+Rune tooling 还支持 `click`、`move/down/up`、`drag {"key":"scale-slider","dx":...}`、`type {"text":"..."}`、`key {"name":"Enter","cmd":true}` 与 `focus_key`；`type` 写到当前焦点，须先 tap 输入框或 `focus_key`。迁移期间用它导出本地验证图，所有脚本均退出 0；导出的图片不提交。旧的 `ai-temp-up` 临时脚本已被真实滑块上的新键取代，不应继续引用。
 
 ### 5.3 原生 Windows 冒烟（不能由 headless 替代）
 
@@ -140,7 +136,7 @@ Rune tooling 还支持 `click`、`move/down/up`、`drag {"key":"scale-slider","d
 
 ## 6. 对齐边界（诚实声明）
 
-1. **功能行为对齐，不是像素级复刻。** Rune 的字体回退、圆角、间距、自绘控件和滚动容器与 egui 不同；长下拉用可折叠/过滤的 Rune 列表、枚举用分段按钮，保留选项/行为但不追求逐控件相同绘制。截图是 Rune 真实渲染，不是 egui 对照图。
+1. **功能行为对齐，不是像素级复刻。** Rune 的字体回退、圆角、间距、自绘控件和滚动容器与 egui 不同；长下拉用可折叠/过滤的 Rune 列表、枚举用分段按钮，保留选项/行为但不追求逐控件相同绘制。当时的截图仅用于核对 Rune 真实渲染，不随仓库分发。
 2. **真实服务未在 Rune UI 上全链路人工验收。** 自动化真实执行了：本地构建/无窗口渲染/状态持久化/DPAPI/字体/按键/原生窗口生命周期；没有替用户实际下载 100+ MiB 模型、调用真实远程或 LM Studio 模型生成、用麦克风说话上屏、在真实 TSF 文档里插入 AI 结果或实战粘贴系统剪贴板图片。这些底层协议/逻辑已有原仓库单测，但替换 UI 后的最终端到端仍需在有人、有模型、有目标应用的环境做一次验收。
 3. **Rune 上游仍年轻且钉住 git rev。** 本次按源码实现并回归锁定 rev；未来更新 Rune 可能改变 API/字体/焦点/无障碍行为。已完成 thin-LTO 的 release 预览构建（设置 43.93 MiB、AI host 44.76 MiB、包 56.7 MiB）和原生窗口冒烟，但未做冷缓存 CI 时间、RDP/WARP、多显示器混合 DPI、高对比度/Narrator 的完整发布验证。
 4. **保留 `main` 的 egui 稳定线。** `feat/rune-ui` 已具备完整功能对齐的替换候选；是否合并/发布应另行决定，不能把测试通过等同于可以删除回滚路径。
@@ -151,4 +147,4 @@ Rune tooling 还支持 `click`、`move/down/up`、`drag {"key":"scale-slider","d
 - 设置业务/配置/平台调用与可注入构造：`crates/imee-gui/src/main.rs`
 - Rune AI host、路由与测试：`crates/imee-ai-host/src/main.rs`、`src/hotkeys.rs`
 - 版本锁：根 `Cargo.toml`、`Cargo.lock`
-- 最新截图：`assets/rune-voice-controls.png`、`assets/rune-ai-controls.png`、`assets/rune-library-parity.png`、`assets/rune-diagnostics-parity.png`；`rune-settings-general.png` 与 `rune-ai-panel.png` 是早期 PoC 证据，保留作历史对照。
+- 仓库不附带界面截图或本机验收数据；临时截图与日志不得提交。

@@ -22,7 +22,7 @@ Windows 应用（Win32/WinForms/UWP/Chromium 等 TSF 宿主）
 - `imee-tray` 不持有 Rime 状态，仅查询菜单、发送动作，由引擎统一广播；同时监督 `imee-ai-host.exe` 生命周期。托盘退出不影响正在输入的 TSF 会话和引擎。
 - **0.15.0 界面栈**：设置中心 `imee.exe` 与 AI 面板 `imee-ai-host.exe` 使用 **Rune**（`anomalyco/rune`，工作区以 git rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084` 固定，`Cargo.lock` 同步锁定）；候选窗、菜单、托盘、语音胶囊为原生 Win32/GDI。二者都不是 GPUI；当前依赖树不含 eframe/egui，最后一代 egui 实现（0.14.2）归档在标签 `v0.14.2-egui-final`。
 - **候选窗主题与背景**：`imee-core::appearance` 定义四层共享 Token 并解析 `ResolvedTheme`/`ResolvedBackdrop`；Rune 设置预览与 `imee-ui-host` 原生 GDI 宿主消费同一解析结果。背景支持纯色、托管本地图片、Windows 桌面壁纸与安全柔光玻璃回退，并以逐像素最差对比度自动蒙层保证可读性；详见 [CANDIDATE-THEMES.md](CANDIDATE-THEMES.md)。
-- **安装/升级**：`packaging/ImeeSetup.cs` 执行事务式升级：旧版确认 → 同级隔离 staging 解压与校验 → 停止旧代（先托盘后子进程）→ 旧目录改名备份 → 同卷原子切换 → 注册/部署/启动；失败回滚旧目录并恢复旧 TSF 注册与旧托盘。用户数据始终位于 `%LOCALAPPDATA%\Imee`，不随程序目录切换。正式包版本标记为 `BUILD-INFO.txt`，兼容历史预览的 `RUNE-PREVIEW.txt`；详见 [RUNE-PREVIEW.md](RUNE-PREVIEW.md) 的历史验证记录与 [TESTING.md](TESTING.md) 第 33 节。
+- **安装/升级**：`packaging/ImeeSetup.cs` 执行事务式升级：旧版确认 → 同级隔离 staging 解压与校验 → 停止旧代（先托盘后子进程）→ 旧目录改名备份 → 同卷原子切换 → 注册/部署/启动；失败回滚旧目录并恢复旧 TSF 注册与旧托盘。用户数据始终位于 `%LOCALAPPDATA%\Imee`，不随程序目录切换。正式包版本标记为 `BUILD-INFO.txt`，兼容历史预览的 `RUNE-PREVIEW.txt`；实际安装验收记录不随公开仓库分发。
 
 > 以下 0.1.4–0.14.0 各节保留架构演进记录；其中 TSF 进程内 GDI 回退（0.9.1 已移除）、`eframe/egui` 设置界面与 AI 面板（0.14.2 后由 Rune 取代）以及旧安装器流程均已被后续版本取代，当前状态以本节与文末 0.15.0 节为准。
 
@@ -120,7 +120,7 @@ Windows 与 macOS 共享 `imee-core` / `imee-engine` / `imee-cli` 的 Rust 引�
 - `imee-gui`（`imee.exe`，7 个设置页面）与 `imee-ai-host`（`imee-ai-host.exe`）从 eframe/egui 迁到 **Rune**（`anomalyco/rune`）。工作区在根 `Cargo.toml` 以 git rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084` 固定 `rune`，`Cargo.lock` 锁定同一 rev 及其 `rune-*` 依赖；两个 crate 直接依赖 `rune` facade，`imee-gui` 保留 `rfd` 负责原生文件对话框。当前锁文件不含 `eframe`/`egui`/`egui-winit`/`egui_glow`/`winit`/`glow`。
 - Rune 只替换 UI 层：设置业务、DPAPI 凭据、供应商/SSE、选区捕获、剪贴板图片与 `NativeTextSinkHost` 等模块保留。`imee-gui`/`imee-ai-host` 的 `cargo test` 直接运行生产 Rune 视图与事件处理器的 headless runtime（合成指针/键盘，断言内存状态、磁盘设置、安全模型与无障碍树），分别覆盖 15 项与 22 项。
 - 原生窗口冒烟（0.14.3 预览构建）：`imee.exe --page general` 为 `RuneWindow` 类、标题 `Imee · 万象输入法`；`imee-ai-host.exe` 为 `RuneWindow` 类、标题 `Imee AI`，`WM_CLOSE` 隐藏后同一 HWND 可被热键消息重新显示并持续写心跳。
-- 最后一代 egui 实现发布于 0.14.2，归档标签 `v0.14.2-egui-final`（回滚包 `dist/archive-v0.14.2-egui/` 为构建产物，不入 Git）；0.14.3–0.14.5-rune.1 的预览迭代记录见 [RUNE-PREVIEW.md](RUNE-PREVIEW.md)，迁移对齐范围与人工验收边界见 [research/gui/rune-migration-report.md](research/gui/rune-migration-report.md)。
+- 最后一代 egui 实现发布于 0.14.2，归档标签 `v0.14.2-egui-final`（回滚包 `dist/archive-v0.14.2-egui/` 为构建产物，不入 Git）；Rune 迁移对齐范围与人工验收边界见 [research/gui/rune-migration-report.md](research/gui/rune-migration-report.md)。本机验收流水账与截图不随公开仓库分发。
 
 ### 候选窗主题与背景
 
@@ -128,11 +128,11 @@ Windows 与 macOS 共享 `imee-core` / `imee-engine` / `imee-cli` 的 Rust 引�
 - `imee-ui-host` 原生 GDI 宿主与 Rune 设置预览消费同一份 `ResolvedTheme`/`ResolvedBackdrop`：设置页解析当前主题、系统深浅/强调色、高对比、RDP/`IMEE_REDUCE_EFFECTS` 降级与背景；宿主读取 `settings.json`，收到 `Imee.SettingsChanged.v1` 后即时重绘。
 - 背景与质感（`crates/imee-core/src/background.rs` 及 `appearance` 背景 Token）：`solid`/`image`/`wallpaper`/`acrylic`；本地图片经校验、规范化并托管复制到 `<home>/themes/backgrounds/bg-<hash>.png`；`cover`/`contain`/`tile`；图片贡献、预渲染模糊、主题蒙层与逐像素最差对比度自动可读性保护（正文 ≥4.5:1、次要 ≥3:1、高对比 7:1）。
 - 玻璃安全策略：当前 Win11 26300 上 GDI 窗口启用 native accent 会内容不可见，默认不启用；壁纸可读时以模糊/着色壁纸样本作不透明柔光背景，无壁纸时才用受控 layered alpha + 主题纯色；高对比、RDP 或 `IMEE_REDUCE_EFFECTS=1` 回退实色，`IMEE_NATIVE_ACRYLIC=1` 仅诊断 opt-in。GDI 宿主按资源路径/大小/修改时间、背景 Token、主题色、窗口尺寸与缩放缓存已合成位图，避免逐键重复解码/模糊；菜单不绘背景图。
-- 主题包 `.imeetheme.json` 自包含 base64 背景资源；导入校验格式/版本/资源名/MIME/大小与解码，重新规范化/哈希后写入托管目录；旧纯 `ThemeSpec` 兼容，引用图片但本机缺资源时明确报错。证据与实拍见 [CANDIDATE-THEMES.md](CANDIDATE-THEMES.md)。
+- 主题包 `.imeetheme.json` 自包含 base64 背景资源；导入校验格式/版本/资源名/MIME/大小与解码，重新规范化/哈希后写入托管目录；旧纯 `ThemeSpec` 兼容，引用图片但本机缺资源时明确报错。设计说明见 [CANDIDATE-THEMES.md](CANDIDATE-THEMES.md)。
 
 ### 事务式安装器与版本化 TSF
 
 - `packaging/ImeeSetup.cs` 将升级做成事务：先在同一父目录的隐藏 `.Imee.imee-staging-<guid>` 完整解压新载荷并校验（主程序/引擎/托盘/UI 宿主/语音/AI/CLI/TSF/`rime.dll`/`data`、唯一 x86 TSF、版本标记、总大小），再停止旧代（先 tray 监督进程，再旧 CLI `stop`，随后 AI/语音/ui-host/设置窗/引擎；按可执行文件路径匹配），调用旧版 `unregister-tsf` 后把旧目录改名为 `.imee-backup-<时间>`，并把 staging `Directory.Move` 到安装位置。
 - 旧目录被加载锁住时只受控重启确实映射旧目录 DLL 的 Explorer；QQ/微信等第三方不杀，仍锁住则明确失败且旧目录未动。激活阶段（注册 TSF、自启、部署、启动服务）任一步失败：停止该目录新进程，将不完整目录移为 `.failed-*`，备份改回原目录，调用旧 CLI 重新注册旧 TSF 并启动旧托盘；个人数据在 `%LOCALAPPDATA%\Imee`，不随目录切换。成功后才清理备份（旧组件被第三方加载时可保留，重启后手动清理）。
 - 正式构建 `scripts/build-release.ps1` 写入 `BUILD-INFO.txt`（`Imee 0.15.0` / `Channel: official main (Rune)` / `Commit` / `Built-UTC`）作为版本标记，安装器同时接受 `BUILD-INFO.txt` 或历史预览的 `RUNE-PREVIEW.txt`；`scripts/build-rune-preview.ps1` 只服务历史预览通道。TSF 部署到 `System32`/`SysWOW64` 时使用版本号 + SHA-256 内容摘要命名（`imee_tsf_<version>_<digest>.dll`，x86 加 `_x86`），先写同目录临时文件再原子改名；即使同版本重构建，也不会在 `os error 32` 下覆盖仍被 Explorer/QQ/SearchHost 映射的旧 DLL。
-- 验证边界：0.15.0 正式包已完成构建、载荷哈希与标记核对；完整人工就地升级/回滚验收状态见 [TESTING.md](TESTING.md) 第 33 节，不要用打包成功代替真实升级验收。
+- 验证边界：打包成功不等于真实升级验收；就地升级、失败回滚和回退后的实际输入仍须在对应发布环境单独验证，本机测试记录不随公开仓库分发。

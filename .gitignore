@@ -1,2 +1,8 @@
 /target
 /dist
+
+# Private agent/session transcripts and local-only exports: never commit or push.
+/ses_*.json
+/ses_*.md
+/ses_*.jsonl
+*.dpapi

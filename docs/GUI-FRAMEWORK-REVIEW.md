@@ -41,7 +41,7 @@
 - `Cargo.lock` 当前为 `eframe/egui/egui-winit/egui_glow/epaint 0.31.1`、`glow 0.16.0`、`glutin 0.32.3`、`winit 0.30.13`、`rfd 0.15.4`、`ab_glyph 0.2.33`；**没有 `wgpu`，也没有 `accesskit`**。`cargo tree -p imee-gui` 正常依赖树约 158 行，`-p imee-ai-host` 约 174 行。
 - 0.31.1 锁定于 **2025-03-05**；最新 egui/eframe 是 **0.38.1（2026-12-15）**，相隔约 21 个月、跨 7 个 minor（0.32–0.38）。
 - `imee-gui` **没有任何 `#[test]`**；`imee-ai-host` 有 7 个（主要在 `main.rs` 尾部，测纯函数/文本编辑/消息构造，不是真实 UI 驱动测试）。目前 GUI 回归依赖手工/截图流程。
-- 现有 UI 已是**高度定制的品牌视觉**（暖白纸感 + 深色侧栏、自绘 logo/配色卡、候选框实字体预览、菜单实况预览、深色 AI 面板），不是「默认 egui 观感」。文档截图见 `docs/assets/settings-*.png`；其中 `imee-gui` 含 5,226 个中文字符、200 处 `RichText::new`、84 处 `Color32::from_rgb`，且 AI host 直接依赖 egui 的 `TextEditState` / `CCursorRange` / `TextureHandle` / `ViewportCommand` 内部文本状态实现语音与原生提交。
+- 现有 UI 已是**高度定制的品牌视觉**（暖白纸感 + 深色侧栏、自绘 logo/配色卡、候选框实字体预览、菜单实况预览、深色 AI 面板），不是「默认 egui 观感」。其中 `imee-gui` 含 5,226 个中文字符、200 处 `RichText::new`、84 处 `Color32::from_rgb`，且 AI host 直接依赖 egui 的 `TextEditState` / `CCursorRange` / `TextureHandle` / `ViewportCommand` 内部文本状态实现语音与原生提交。
 
 **推论**：换库要重写的是已经被打磨过的 5,500 行定制 UI 及其 Win32/剪贴板/IME/热键胶水；候选窗、引擎、TSF 完全不受益。这是「不换库」判断的基石。
 
@@ -49,7 +49,7 @@
 
 ## 2. 需求画像与评价维度
 
-Imee 是 **Windows 10/11 x64、中文优先、离线自包含、单文件安装包约 24.75 MB** 的输入法，团队小、发布节奏快、大量依赖 agent 做实现与 QA（见 `docs/TESTING.md`）。GUI 需求分三层：
+Imee 是 **Windows 10/11 x64、中文优先、离线自包含、单文件安装包约 24.75 MB** 的输入法，团队小、发布节奏快、大量依赖 agent 做实现与 QA。GUI 需求分三层：
 
 | 层面 | 硬需求 | 对 GUI 库的含义 |
 |---|---|---|
@@ -301,7 +301,7 @@ eframe = { version = "0.38", default-features = false, features = [
 
 ## 10. 关键来源（访问日期均为 2026-12-22）
 
-- 本仓库：`crates/imee-gui/Cargo.toml`、`crates/imee-ai-host/Cargo.toml`、`Cargo.lock`、`crates/imee-gui/src/main.rs`、`crates/imee-ai-host/src/main.rs`、`docs/ARCHITECTURE.md`、`docs/TESTING.md`、`README.md`、`scripts/build-release.ps1`、`dist/Imee-Setup-0.14.1-win-x64.exe`。
+- 本仓库：`crates/imee-gui/Cargo.toml`、`crates/imee-ai-host/Cargo.toml`、`Cargo.lock`、`crates/imee-gui/src/main.rs`、`crates/imee-ai-host/src/main.rs`、`docs/ARCHITECTURE.md`、`README.md`、`scripts/build-release.ps1`。
 - egui：<https://crates.io/crates/egui>、<https://crates.io/crates/eframe>、<https://github.com/emilk/egui>、<https://raw.githubusercontent.com/emilk/egui/master/CHANGELOG.md>、<https://github.com/emilk/egui/issues/9308>、<https://github.com/emilk/egui/issues/8763>、<https://github.com/emilk/egui/issues/2573>、<https://github.com/emilk/egui/issues/9302>、<https://github.com/emilk/egui/issues/9339>、<https://github.com/emilk/egui/issues/9342>、<https://github.com/emilk/egui/issues/9054>、<https://github.com/emilk/egui/issues/3165>。
 - GPUI：<https://github.com/zed-industries/gpui>、<https://crates.io/crates/gpui>、<https://gpui.rs/docs/platforms/windows/>、<https://gpui.rs/docs/app/accessibility/>、<https://gpui.rs/docs/reference/versioning/>、<https://github.com/zed-industries/gpui/issues/218>、<https://github.com/zed-industries/gpui/issues/165>、<https://github.com/zed-industries/gpui/issues/135>、<https://github.com/zed-industries/gpui/issues/118>、<https://github.com/zed-industries/gpui/issues/826>、<https://github.com/zed-industries/gpui/issues/85>、<https://github.com/zed-industries/gpui/issues/260>、<https://github.com/zed-industries/gpui/issues/515>、<https://github.com/longbridge/gpui-kit>。
 - Rune：<https://github.com/anomalyco/rune>、<https://github.com/anomalyco/rune/blob/dev/README.md>、<https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md>、<https://github.com/anomalyco/rune/blob/dev/crates/rune-kit/README.md>、<https://github.com/anomalyco/rune/blob/dev/ARCHITECTURE.md>、<https://github.com/anomalyco/rune/blob/dev/CHANGELOG.md>、<https://github.com/anomalyco/rune/issues/5049>、<https://github.com/anomalyco/rune/issues/5050>、<https://github.com/anomalyco/rune/issues/9281>、<https://github.com/anomalyco/rune/issues/11623>、<https://github.com/anomalyco/rune/issues/6275>、<https://crates.io/api/v1/crates/rune-ui>（404）及 rune-rs 的 <https://crates.io/crates/rune>。
