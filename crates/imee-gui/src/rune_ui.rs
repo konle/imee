@@ -3895,7 +3895,7 @@ pub(super) fn run() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
     let mut spec = AppSpec::<App>::new(
-        imee_core::PRODUCT_LABEL,
+        imee_core::IME_NAME,
         (1100.0, 720.0),
         || unreachable!(),
         view,

@@ -119,7 +119,7 @@ Windows 与 macOS 共享 `imee-core` / `imee-engine` / `imee-cli` 的 Rust 引�
 
 - `imee-gui`（`imee.exe`，7 个设置页面）与 `imee-ai-host`（`imee-ai-host.exe`）从 eframe/egui 迁到 **Rune**（`anomalyco/rune`）。工作区在根 `Cargo.toml` 以 git rev `080b6271e3f0d3e15b2d7c0a718265217a6a8084` 固定 `rune`，`Cargo.lock` 锁定同一 rev 及其 `rune-*` 依赖；两个 crate 直接依赖 `rune` facade，`imee-gui` 保留 `rfd` 负责原生文件对话框。当前锁文件不含 `eframe`/`egui`/`egui-winit`/`egui_glow`/`winit`/`glow`。
 - Rune 只替换 UI 层：设置业务、DPAPI 凭据、供应商/SSE、选区捕获、剪贴板图片与 `NativeTextSinkHost` 等模块保留。`imee-gui`/`imee-ai-host` 的 `cargo test` 直接运行生产 Rune 视图与事件处理器的 headless runtime（合成指针/键盘，断言内存状态、磁盘设置、安全模型与无障碍树），分别覆盖 15 项与 22 项。
-- 原生窗口冒烟（0.14.3 预览构建）：`imee.exe --page general` 为 `RuneWindow` 类、标题 `Imee · 个人自用输入法`；`imee-ai-host.exe` 为 `RuneWindow` 类、标题 `Imee AI`，`WM_CLOSE` 隐藏后同一 HWND 可被热键消息重新显示并持续写心跳。
+- 原生窗口冒烟（0.14.3 预览构建）：`imee.exe --page general` 为 `RuneWindow` 类、标题 `Imee 输入法`；`imee-ai-host.exe` 为 `RuneWindow` 类、标题 `Imee AI`，`WM_CLOSE` 隐藏后同一 HWND 可被热键消息重新显示并持续写心跳。
 - 最后一代 egui 实现发布于 0.14.2，归档标签 `v0.14.2-egui-final`（回滚包 `dist/archive-v0.14.2-egui/` 为构建产物，不入 Git）；Rune 迁移对齐范围与人工验收边界见 [research/gui/rune-migration-report.md](research/gui/rune-migration-report.md)。本机验收流水账与截图不随公开仓库分发。
 
 ### 候选窗主题与背景

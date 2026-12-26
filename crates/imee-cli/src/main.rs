@@ -1,4 +1,4 @@
-use imee_core::PRODUCT_LABEL;
+use imee_core::IME_NAME;
 use imee_core::catalog::{Catalog, build_catalog};
 use imee_core::client::{ensure_daemon, restart_daemon, stop_daemon, try_ping};
 use imee_core::config::{AppPaths, Settings};
@@ -80,7 +80,7 @@ fn print_json<T: serde::Serialize>(value: &T) {
 
 fn print_help() {
     println!(
-        "{PRODUCT_LABEL}  v{}\n\n用法：imee-cli <命令> [选项]\n\n命令：\n  deploy        停用旧引擎 → 镜像词库 → 由 Rime 部署 → 生成菜单 → 试打验证\n  inspect       只读检查指定的万象词库目录\n  doctor        检查配置、运行时、编译产物、菜单与引擎状态\n  start / stop  启动或停止引擎服务\n  restart       优雅重启引擎（保留学习数据与固化开关，前端自动重连）\n  status        查看引擎服务、词库与菜单摘要\n  menu          从运行中的引擎获取根据 YAML 生成的实时菜单\n  probe         通过真实引擎试打（默认 nihao），可加 --schema、--text、--json\n  saved-options 查看已固定保存的 Rime/万象开关状态（可加 --json）\n  reset-options 清除已固定状态并恢复 YAML 默认值（可加 --schema，自动重启引擎）\n  path          打印配置与工作目录\n  wanxiang-check    查询官方仓库最新稳定版与 LTS 语法模型（不修改文件）\n  wanxiang-install  校验并安装/更新官方万象到 --dir；--edition 选版本；--scheme 选基础方案\n  wanxiang-scheme   不联网，为已托管目录应用基础方案（如 小鹤双拼、自然码、全拼）并更新清单\n\n常用选项：\n  --wanxiang <目录>   手动指定万象词库根目录\n  --engine <文件>     手动指定 rime.dll\n  --shared <目录>     手动指定 Rime 共享 data 目录\n  --schemas a,b       启用方案及菜单顺序（默认沿用 default.yaml）\n  --no-probe          部署后不加载引擎试打（仅调试）\n  --dir <目录>        官方托管词库的目标目录（不会覆盖非托管目录）
+        "{IME_NAME}  v{}\n\n用法：imee-cli <命令> [选项]\n\n命令：\n  deploy        停用旧引擎 → 镜像词库 → 由 Rime 部署 → 生成菜单 → 试打验证\n  inspect       只读检查指定的万象词库目录\n  doctor        检查配置、运行时、编译产物、菜单与引擎状态\n  start / stop  启动或停止引擎服务\n  restart       优雅重启引擎（保留学习数据与固化开关，前端自动重连）\n  status        查看引擎服务、词库与菜单摘要\n  menu          从运行中的引擎获取根据 YAML 生成的实时菜单\n  probe         通过真实引擎试打（默认 nihao），可加 --schema、--text、--json\n  saved-options 查看已固定保存的 Rime/万象开关状态（可加 --json）\n  reset-options 清除已固定状态并恢复 YAML 默认值（可加 --schema，自动重启引擎）\n  path          打印配置与工作目录\n  wanxiang-check    查询官方仓库最新稳定版与 LTS 语法模型（不修改文件）\n  wanxiang-install  校验并安装/更新官方万象到 --dir；--edition 选版本；--scheme 选基础方案\n  wanxiang-scheme   不联网，为已托管目录应用基础方案（如 小鹤双拼、自然码、全拼）并更新清单\n\n常用选项：\n  --wanxiang <目录>   手动指定万象词库根目录\n  --engine <文件>     手动指定 rime.dll\n  --shared <目录>     手动指定 Rime 共享 data 目录\n  --schemas a,b       启用方案及菜单顺序（默认沿用 default.yaml）\n  --no-probe          部署后不加载引擎试打（仅调试）\n  --dir <目录>        官方托管词库的目标目录（不会覆盖非托管目录）
   --edition <id>      官方发行版本：zrm-fuzhu（默认）、flypy-fuzhu、wx-fuzhu、base、lite、pure 等
   --scheme <name>     基础映射：小鹤双拼、自然码、全拼、微软双拼等（flypy-fuzhu 默认小鹤双拼）
   --json              机器可读输出",
@@ -564,7 +564,7 @@ fn cmd_status(args: &Args) -> bool {
         }));
         return true;
     }
-    println!("{} v{}", imee_core::PRODUCT_LABEL, imee_core::VERSION);
+    println!("{} v{}", imee_core::IME_NAME, imee_core::VERSION);
     println!("配置目录：{}", paths.home.display());
     match ping {
         Some((pid, _, _)) => println!("引擎服务：运行中（pid {pid}）"),
@@ -626,7 +626,7 @@ fn main() {
             true
         }
         "version" => {
-            println!("{} {}", imee_core::PRODUCT_LABEL, imee_core::VERSION);
+            println!("{} {}", imee_core::IME_NAME, imee_core::VERSION);
             true
         }
         "inspect" => cmd_inspect(&args),

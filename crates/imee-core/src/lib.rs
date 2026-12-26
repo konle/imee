@@ -43,10 +43,8 @@ pub use error::{ImeeError, Result};
 
 /// Product identity shared by the engine, TSF text service and settings app.
 pub const PRODUCT: &str = "Imee";
-/// Product label for user-facing headings. It names Imee and its intended use,
-/// never a third-party lexicon or its author.
-pub const PRODUCT_LABEL: &str = "Imee · 个人自用输入法";
-/// Neutral display name registered with Windows and shown in tray/status UI.
+/// The single product name for headings, CLI, Windows registration and status
+/// UI. "Personal" and "built on librime" are descriptions, not part of the name.
 pub const IME_NAME: &str = "Imee 输入法";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -62,11 +60,10 @@ mod identity_tests {
     #[test]
     fn product_names_do_not_borrow_a_third_party_lexicon_brand() {
         assert_eq!(PRODUCT, "Imee");
-        assert_eq!(PRODUCT_LABEL, "Imee · 个人自用输入法");
         assert_eq!(IME_NAME, "Imee 输入法");
         for third_party in ["万象", "Wanxiang", "Weasel", "Rime"] {
-            assert!(!PRODUCT_LABEL.contains(third_party));
             assert!(!IME_NAME.contains(third_party));
         }
+        assert_eq!(IME_NAME, format!("{PRODUCT} 输入法"));
     }
 }
