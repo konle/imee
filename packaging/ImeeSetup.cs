@@ -1189,7 +1189,27 @@ namespace ImeeSetup
             }
             try
             {
-            Report("注册到 Windows 输入法列表", 28);
+            // Deploy before registering TSF or starting the engine. Once TSF is
+            // registered, input hosts can wake imee-engine through spawn_daemon
+            // while deploy is still writing build artifacts to the same workspace.
+            if (cfg.WanxiangNeedsInstall)
+            {
+                Report("保存推荐词库位置 · 安装后下载官方最新版", 28);
+                CliResult savePath = RunCli(cli, "configure-wanxiang --dir " + Quote(cfg.WanxiangDir), delegate(string s) { LogBoth(s, ""); }, 30000);
+                if (savePath.ExitCode != 0) throw new InvalidOperationException("保存词库安装位置失败。" + Tail(savePath.All, 700));
+                LogLine("✓ 已保存词库安装位置：" + cfg.WanxiangDir);
+                LogLine("程序安装已完成；词库尚未下载。打开 Imee 设置 → 万象词库，点击下载官方最新万象即可完成初始化。");
+            }
+            else
+            {
+                Report("部署万象词库 · 首次编译由 librime 完成", 28);
+                LogLine("开始部署万象。首次编译可能需要约 30–60 秒，请不要关闭窗口…");
+                CliResult dep = RunCli(cli, "deploy --wanxiang " + Quote(cfg.WanxiangDir) + " --no-start", delegate(string s) { LogBoth(s, ""); }, 600000);
+                if (dep.ExitCode != 0) throw new InvalidOperationException("万象词库部署失败。" + Tail(dep.All, 1200));
+                LogLine("✓ 万象词库已由 librime 部署，源目录保持不变。");
+            }
+
+            Report("注册到 Windows 输入法列表", 68);
             LogLine("正在登记 TSF 语言配置与键盘分类…");
             CliResult reg = RunCli(cli, "register-tsf --dll " + Quote(dll), delegate(string s) { LogLine(s); }, 45000);
             if (reg.ExitCode != 0) throw new InvalidOperationException("系统输入法注册失败。" + Tail(reg.All, 700));
@@ -1198,7 +1218,7 @@ namespace ImeeSetup
             if (outcome.AddedToList) LogLine("✓ 已加入当前用户的输入法列表，可用 Win+Space 切换。");
             else LogLine("提示：语言配置已登记，但 Windows 未确认自动加入当前用户列表；请按 Win+Space 检查或打开 Imee 设置。");
 
-            Report("配置后台引擎", 38);
+            Report("配置后台引擎", 78);
             using (RegistryKey run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
             {
                 if (cfg.Autostart)
@@ -1228,23 +1248,6 @@ namespace ImeeSetup
                     LogLine("✓ 已创建桌面快捷方式“Imee 设置”。");
                 }
                 catch (Exception ex) { LogLine("提示：桌面快捷方式未创建（" + ex.Message + "），不影响输入法。"); }
-            }
-
-            if (cfg.WanxiangNeedsInstall)
-            {
-                Report("保存推荐词库位置 · 安装后下载官方最新版", 43);
-                CliResult savePath = RunCli(cli, "configure-wanxiang --dir " + Quote(cfg.WanxiangDir), delegate(string s) { LogBoth(s, ""); }, 30000);
-                if (savePath.ExitCode != 0) throw new InvalidOperationException("保存词库安装位置失败。" + Tail(savePath.All, 700));
-                LogLine("✓ 已保存词库安装位置：" + cfg.WanxiangDir);
-                LogLine("程序安装已完成；词库尚未下载。打开 Imee 设置 → 万象词库，点击下载官方最新万象即可完成初始化。");
-            }
-            else
-            {
-                Report("部署万象词库 · 首次编译由 librime 完成", 43);
-                LogLine("开始部署万象。首次编译可能需要约 30–60 秒，请不要关闭窗口…");
-                CliResult dep = RunCli(cli, "deploy --wanxiang " + Quote(cfg.WanxiangDir) + " --no-start", delegate(string s) { LogBoth(s, ""); }, 600000);
-                if (dep.ExitCode != 0) throw new InvalidOperationException("万象词库部署失败。" + Tail(dep.All, 1200));
-                LogLine("✓ 万象词库已由 librime 部署，源目录保持不变。");
             }
 
             Report("启动后台引擎", 92);

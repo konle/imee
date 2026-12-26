@@ -577,6 +577,12 @@ fn run() -> Result<()> {
         None => return Ok(()),
     };
     paths.ensure_dirs()?;
+    if imee_core::instance::deployment_in_progress(&paths.home)
+        .map_err(|e| ImeeError::Other(format!("无法检查部署锁：{e}")))?
+    {
+        log(&paths, "deployment in progress; deferring engine startup");
+        return Ok(());
+    }
     let pid = std::process::id();
     std::fs::write(&paths.pid_file, pid.to_string())
         .map_err(|e| ImeeError::Other(e.to_string()))?;

@@ -44,9 +44,21 @@ pub fn daemon_engine_path() -> Result<std::path::PathBuf> {
     })
 }
 
+fn ensure_not_deploying(paths: &AppPaths) -> Result<()> {
+    if crate::instance::deployment_in_progress(&paths.home)
+        .map_err(|e| ImeeError::Other(format!("无法检查部署锁：{e}")))?
+    {
+        return Err(ImeeError::Other(
+            "正在部署 Rime 词库，暂不启动引擎。".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    ensure_not_deploying(paths)?;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
@@ -109,6 +121,7 @@ pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
 #[cfg(unix)]
 pub fn spawn_daemon(paths: &AppPaths, engine_exe: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
+    ensure_not_deploying(paths)?;
     let mut command = Command::new(engine_exe);
     command
         .arg("--home")
@@ -213,4 +226,24 @@ pub fn restart_daemon_with(
         .map(|(pid, _, _)| pid)
         .ok_or_else(|| ImeeError::Ipc("引擎重启后未能确认新进程就绪。".into()))?;
     Ok((old_pid, new_pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instance::DeploymentGuard;
+
+    #[test]
+    fn spawn_daemon_refuses_while_deployment_lock_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(home.path());
+        let guard = DeploymentGuard::acquire(home.path())
+            .unwrap()
+            .expect("deploy guard");
+        let error = spawn_daemon(&paths, Path::new("imee-engine.exe"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("正在部署"), "{error}");
+        drop(guard);
+    }
 }

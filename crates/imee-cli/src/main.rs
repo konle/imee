@@ -3,6 +3,7 @@ use imee_core::catalog::{Catalog, build_catalog};
 use imee_core::client::{ensure_daemon, restart_daemon, stop_daemon, try_ping};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::deploy::{DeployOptions, deploy, load_catalog_cached, load_report};
+use imee_core::instance::DeploymentGuard;
 use imee_core::ipc::connect_pipe;
 use imee_core::options::OptionStore;
 use imee_core::protocol::{Request, Response};
@@ -211,6 +212,20 @@ fn cmd_deploy(args: &Args) -> bool {
             .filter(|x| !x.is_empty())
             .collect()
     });
+    // Hold the per-home deployment lock before stopping the engine so TSF,
+    // tray or another frontend cannot spawn a new engine against the same
+    // workspace while librime is writing build artifacts and probing.
+    let deploy_guard = match DeploymentGuard::acquire(&paths.home) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            eprintln!("另一个部署任务正在进行，请稍后再试。");
+            return false;
+        }
+        Err(e) => {
+            eprintln!("无法创建部署锁：{e}");
+            return false;
+        }
+    };
     // Never write build artifacts while another librime process owns them.
     match stop_daemon(&paths, Duration::from_secs(15)) {
         Ok(true) => println!("已停止旧引擎服务。"),
@@ -279,6 +294,7 @@ fn cmd_deploy(args: &Args) -> bool {
                     eprintln!("{e}");
                 }
             }
+            drop(deploy_guard);
             if !args.has("no-start") {
                 match ensure_daemon(&paths, Duration::from_secs(45)) {
                     Ok(()) => {

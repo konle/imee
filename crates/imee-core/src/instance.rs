@@ -104,6 +104,55 @@ pub fn acquire_instance(kind: &str, home: &Path) -> std::io::Result<Option<Insta
     Ok(Some(InstanceGuard { _file: file }))
 }
 
+/// Owns the per-home deployment lock for the lifetime of a deployment.
+///
+/// Held from stopping the old engine through the end of deploy/probe so TSF,
+/// tray and UI cannot spawn a second librime process against the same workspace.
+pub struct DeploymentGuard {
+    _file: std::fs::File,
+}
+
+impl DeploymentGuard {
+    pub fn acquire(home: &Path) -> std::io::Result<Option<Self>> {
+        let state = home.join("state");
+        std::fs::create_dir_all(&state)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(state.join("deploy.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(err),
+        }
+    }
+}
+
+/// True while another live process owns the deployment lock for `home`.
+pub fn deployment_in_progress(home: &Path) -> std::io::Result<bool> {
+    Ok(DeploymentGuard::acquire(home)?.is_none())
+}
+
+#[cfg(test)]
+mod deployment_tests {
+    use super::*;
+
+    #[test]
+    fn deployment_guard_is_exclusive_and_releases_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!deployment_in_progress(temp.path()).unwrap());
+        let guard = DeploymentGuard::acquire(temp.path())
+            .unwrap()
+            .expect("first owner");
+        assert!(deployment_in_progress(temp.path()).unwrap());
+        assert!(DeploymentGuard::acquire(temp.path()).unwrap().is_none());
+        drop(guard);
+        assert!(!deployment_in_progress(temp.path()).unwrap());
+        assert!(DeploymentGuard::acquire(temp.path()).unwrap().is_some());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

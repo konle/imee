@@ -936,6 +936,9 @@ impl App {
         self.start_task("正在由 Rime 部署词库并验证候选…", rx);
         std::thread::spawn(move || {
             let outcome = (|| -> std::result::Result<(DeployReport, Option<String>), String> {
+                let deploy_guard = imee_core::instance::DeploymentGuard::acquire(&paths.home)
+                    .map_err(|e| format!("无法创建部署锁：{e}"))?
+                    .ok_or_else(|| "另一个部署任务正在进行，请稍后再试。".to_string())?;
                 stop_daemon(&paths, Duration::from_secs(12)).map_err(|e| e.to_string())?;
                 let opts = DeployOptions {
                     enabled_schemas: enabled,
@@ -944,6 +947,7 @@ impl App {
                     ..Default::default()
                 };
                 let report = deploy(&paths, &mut settings, &opts).map_err(|e| e.to_string())?;
+                drop(deploy_guard);
                 let note = match ensure_daemon(&paths, Duration::from_secs(60)) {
                     Ok(()) => None,
                     Err(e) => Some(format!("引擎未启动：{e}")),
