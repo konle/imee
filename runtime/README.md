@@ -48,8 +48,9 @@ builds; it must contain `rime.dll` (Windows) and the shared `data/` directory
    on Windows and macOS before publishing.
 4. Update `THIRD_PARTY_NOTICES.md` if plugin versions or licenses changed.
 
-Version 1.17.0 is the baseline matching the previously vendored `rime.dll`
-(SHA-256 `86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`).
+Version 1.19.0 is the selected runtime. The manifest also retains 1.17.0 for
+rollback (matching the previously vendored `rime.dll` SHA-256
+`86b4c7357d4c6d293ce5589b234d8859ca2ac30923a03bedfa3926eeaf97fb0b`).
 The official release archive includes librime-lua, librime-octagram and
 librime-predict; on macOS the plugins are loaded from `lib/rime-plugins/`
 relative to `librime.dylib`.

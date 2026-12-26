@@ -6,7 +6,7 @@ Imee 自己的源代码采用 MIT License（见 [LICENSE](LICENSE)）。
 
 ## Rime 输入法引擎（librime）
 
-- 文件：`rime.dll`（Windows）或 `librime*.dylib` 与 `rime-plugins/*.dylib`（macOS）。构建期间由 `scripts/prepare-rime.ps1` / `scripts/prepare-rime.sh` 从官方 `rime/librime` GitHub Release 1.17.0 下载，并按 `runtime/rime-runtime.json` 校验字节数与 SHA-256；仓库本身不保存这些二进制文件。
+- 文件：`rime.dll`（Windows）或 `librime*.dylib` 与 `rime-plugins/*.dylib`（macOS）。构建期间由 `scripts/prepare-rime.ps1` / `scripts/prepare-rime.sh` 从官方 `rime/librime` GitHub Release 1.19.0 下载，并按 `runtime/rime-runtime.json` 校验字节数与 SHA-256；仓库本身不保存这些二进制文件。
 - 项目：<https://github.com/rime/librime>
 - 许可：BSD 3-Clause；该官方构建包含 Rime 生态插件 `hchunhui/librime-lua`、`lotem/librime-octagram`、`rime/librime-predict`（版本记录于 `runtime/rime-runtime.json`），OpenCC 等第三方组件各自许可与版权归原作者所有。
 - 随包 `WEASEL-LICENSE.txt` 与 `THIRD_PARTY_NOTICES.md` 作为上游说明与许可提示；请以各上游项目的许可文本为准。

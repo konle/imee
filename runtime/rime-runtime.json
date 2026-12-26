@@ -1,7 +1,39 @@
 {
   "schema": 1,
-  "selected_version": "1.17.0",
+  "selected_version": "1.19.0",
   "versions": [
+    {
+      "version": "1.19.0",
+      "release_url": "https://github.com/rime/librime/releases/tag/1.19.0",
+      "license": "BSD-3-Clause",
+      "plugins": [
+        "hchunhui/librime-lua@e4f42df",
+        "lotem/librime-octagram@57d18b9",
+        "rime/librime-predict@920bd41"
+      ],
+      "platforms": [
+        {
+          "id": "windows-x64",
+          "asset": "rime-1.19.0-Windows-msvc-x64.7z",
+          "url": "https://github.com/rime/librime/releases/download/1.19.0/rime-1.19.0-Windows-msvc-x64.7z",
+          "size": 6873119,
+          "sha256": "bbe49f598d85f6877637ddc912eb2915cc9e0d3901cf0853d64296ae6606e124",
+          "archive": "7z",
+          "library_from": "dist/lib/rime.dll",
+          "library_to": "rime.dll"
+        },
+        {
+          "id": "macos-universal",
+          "asset": "rime-1.19.0-macOS-universal.tar.bz2",
+          "url": "https://github.com/rime/librime/releases/download/1.19.0/rime-1.19.0-macOS-universal.tar.bz2",
+          "size": 3708214,
+          "sha256": "cf6ab85ebf5b4ac63db1ca227520e4d7c3a149601691f42d8cfa2872da956154",
+          "archive": "tar.bz2",
+          "library_from": "dist/lib",
+          "library_to": "lib"
+        }
+      ]
+    },
     {
       "version": "1.17.0",
       "release_url": "https://github.com/rime/librime/releases/tag/1.17.0",
