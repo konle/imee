@@ -3,7 +3,7 @@ name = "imee-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Configuration, Wanxiang workspace, Rime FFI and IPC shared by Imee"
+description = "Configuration, Rime workspace, FFI and IPC shared by Imee"
 
 [dependencies]
 serde.workspace = true

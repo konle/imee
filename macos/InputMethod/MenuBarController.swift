@@ -12,7 +12,7 @@ final class MenuBarController: NSObject {
         super.init()
         if let button = statusItem.button {
             button.title = "万"
-            button.toolTip = "Imee 万象输入法"
+            button.toolTip = "Imee 输入法"
         }
         rebuildMenu()
     }
@@ -20,7 +20,7 @@ final class MenuBarController: NSObject {
     private func rebuildMenu() {
         let menu = NSMenu()
         let status = NSMenuItem(
-            title: "显示万象状态面板",
+            title: "显示状态面板",
             action: #selector(showStatusPanel),
             keyEquivalent: ""
         )

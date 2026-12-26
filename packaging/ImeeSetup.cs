@@ -1,4 +1,4 @@
-// Imee · 万象输入法 graphical installer.
+// Imee personal input method graphical installer.
 // Compiled by scripts/build-release.ps1 with the compressed payload embedded as
 // the managed resource "ImeePayload.zip". The production manifest requests
 // administrator approval so COM/TSF registration and Program Files writes work.
@@ -227,7 +227,7 @@ namespace ImeeSetup
             {
                 TextRenderer.DrawText(g, "Imee", title, new Rectangle(112, 36, 330, 54), Color.FromArgb(255, 249, 240),
                     TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, "万象输入法  ·  安装向导", sub, new Rectangle(114, 91, 430, 28), Color.FromArgb(235, 218, 192),
+                TextRenderer.DrawText(g, "基于 librime 的个人自用输入法", sub, new Rectangle(114, 91, 560, 28), Color.FromArgb(235, 218, 192),
                     TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
                 Rectangle pill = new Rectangle(Width - 264, 35, 220, 30);
                 using (GraphicsPath p = Drawing.RoundRect(pill, 15))
@@ -352,7 +352,7 @@ namespace ImeeSetup
             // The production executable embeds a requireAdministrator manifest.
             // Keep the explicit check for unusual host/token configurations.
 #endif
-            Text = "Imee 万象输入法 · 安装程序";
+            Text = "Imee 输入法 · 安装程序";
             ClientSize = new Size(820, 700);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -660,7 +660,7 @@ namespace ImeeSetup
             tip.BorderColor = Color.FromArgb(240, 220, 199);
             pageSelect.Controls.Add(tip);
             MakeLabel(tip, "安装后加入 Windows 输入法列表，不改默认输入法。", 9.5f, FontStyle.Bold, Theme.Ink, 18, 10, 690, 23);
-            MakeLabel(tip, "按 Win + Space 切换到 Imee；在 Imee 内按 Ctrl + ` 打开万象状态菜单。原小狼毫与词库不受影响。", 8.8f, FontStyle.Regular, Theme.Muted, 18, 34, 698, 22);
+            MakeLabel(tip, "按 Win + Space 切换到 Imee；在 Imee 内按 Ctrl + ` 打开状态菜单。原小狼毫与词库不受影响。", 8.8f, FontStyle.Regular, Theme.Muted, 18, 34, 698, 22);
 
             lblSelectError = MakeLabel(pageSelect, "", 9.1f, FontStyle.Regular, Theme.Danger, 44, 475, 442, 50);
             lblSelectError.BackColor = Theme.Paper;
@@ -680,7 +680,7 @@ namespace ImeeSetup
             pageProgress.Bounds = new Rectangle(0, 152, 820, 548);
             Controls.Add(pageProgress);
             MakeLabel(pageProgress, "02  /  正在安装", 9.4f, FontStyle.Bold, Theme.Accent, 44, 18, 500, 23);
-            lblProgressTitle = MakeLabel(pageProgress, "正在把万象接入 Windows。", 22f, FontStyle.Bold, Theme.Ink, 42, 40, 730, 46);
+            lblProgressTitle = MakeLabel(pageProgress, "正在配置 Imee 输入法。", 22f, FontStyle.Bold, Theme.Ink, 42, 40, 730, 46);
             lblProgressSub = MakeLabel(pageProgress, "请保持窗口打开。首次部署由 librime 编译词库，通常需要约 30–60 秒。", 10f, FontStyle.Regular, Theme.Muted, 44, 91, 732, 28);
 
             RoundedPanel card = new RoundedPanel();
@@ -721,7 +721,7 @@ namespace ImeeSetup
             pageDone.Bounds = new Rectangle(0, 152, 820, 548);
             Controls.Add(pageDone);
             MakeLabel(pageDone, "03  /  安装完成", 9.4f, FontStyle.Bold, Theme.Accent, 44, 16, 500, 23);
-            MakeLabel(pageDone, "安装完成，开始用万象。", 22f, FontStyle.Bold, Theme.Ink, 42, 38, 730, 46);
+            MakeLabel(pageDone, "安装完成，开始使用 Imee。", 22f, FontStyle.Bold, Theme.Ink, 42, 38, 730, 46);
             lblDoneSummary = MakeLabel(pageDone, "Imee 已加入 Windows 输入法列表。按下面两个快捷键即可开始。", 10.2f, FontStyle.Regular, Theme.Muted, 44, 89, 732, 28);
 
             RoundedPanel badge = new BadgePanel();
@@ -731,7 +731,7 @@ namespace ImeeSetup
             badge.BorderColor = Color.FromArgb(242, 217, 195);
             pageDone.Controls.Add(badge);
             MakeLabel(pageDone, "已经注册为系统输入法", 15f, FontStyle.Bold, Theme.Ink, 140, 133, 620, 34);
-            MakeLabel(pageDone, "Imee 万象输入法  ·  中文（简体，中国）键盘", 9.4f, FontStyle.Regular, Theme.Muted, 140, 169, 620, 25);
+            MakeLabel(pageDone, "Imee 输入法  ·  中文（简体，中国）键盘", 9.4f, FontStyle.Regular, Theme.Muted, 140, 169, 620, 25);
 
             RoundedPanel hot1 = new RoundedPanel();
             hot1.Bounds = new Rectangle(44, 232, 354, 132);
@@ -746,7 +746,7 @@ namespace ImeeSetup
             hot2.Radius = 16;
             pageDone.Controls.Add(hot2);
             MakeLabel(hot2, "Ctrl + `", 23f, FontStyle.Bold, Theme.Accent, 22, 15, 310, 45);
-            MakeLabel(hot2, "打开万象状态菜单", 11.5f, FontStyle.Bold, Theme.Ink, 23, 67, 310, 25);
+            MakeLabel(hot2, "打开状态菜单", 11.5f, FontStyle.Bold, Theme.Ink, 23, 67, 310, 25);
             MakeLabel(hot2, "在 Imee 中切换英文、繁简、注释等 YAML 开关。", 8.8f, FontStyle.Regular, Theme.Muted, 23, 96, 310, 23);
 
             lblStatus1 = MakeLabel(pageDone, "", 9.3f, FontStyle.Regular, Theme.Ink, 48, 378, 732, 25);
@@ -987,7 +987,7 @@ namespace ImeeSetup
             progress.Value = 0;
             lblPercent.Text = "0%";
             lblStage.ForeColor = Theme.Ink;
-            lblProgressTitle.Text = "正在把万象接入 Windows。";
+            lblProgressTitle.Text = "正在配置 Imee 输入法。";
             lblProgressSub.Text = "请保持窗口打开。首次部署由 librime 编译词库，通常需要约 30–60 秒。";
             btnBack.Visible = false;
             btnRetry.Visible = false;
@@ -1224,8 +1224,8 @@ namespace ImeeSetup
                 try
                 {
                     string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                    CreateShortcut(Path.Combine(desktop, "Imee 万象设置.lnk"), gui, "", cfg.InstallDir, "Imee 万象输入法设置", gui, 0);
-                    LogLine("✓ 已创建桌面快捷方式“Imee 万象设置”。");
+                    CreateShortcut(Path.Combine(desktop, "Imee 设置.lnk"), gui, "", cfg.InstallDir, "Imee 输入法设置", gui, 0);
+                    LogLine("✓ 已创建桌面快捷方式“Imee 设置”。");
                 }
                 catch (Exception ex) { LogLine("提示：桌面快捷方式未创建（" + ex.Message + "），不影响输入法。"); }
             }
@@ -1265,7 +1265,7 @@ namespace ImeeSetup
             Report("安装完成", 100);
                 LogLine(cfg.WanxiangNeedsInstall
                     ? "安装完成。请打开 Imee 设置 → 万象词库下载官方最新词库；完成前可继续使用原输入法。"
-                    : "安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开万象状态菜单。");
+                    : "安装完成。按 Win + Space 切换到 Imee；Ctrl + ` 打开状态菜单。");
             outcome.Success = true;
             if (backup != null)
             {

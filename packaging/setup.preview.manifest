@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="Imee.Setup.Preview" type="win32"/>
-  <description>Imee Wanxiang Input Method Installer - UI preview only</description>
+  <description>Imee Personal Input Method Installer - UI preview only</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

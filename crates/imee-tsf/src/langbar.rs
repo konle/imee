@@ -11,6 +11,7 @@ use crate::service::Inner;
 use imee_core::brand_icon::{BrandIconSet, BrandMode};
 use imee_core::config::AppPaths;
 use imee_core::protocol::EngineSnapshot;
+use imee_core::IME_NAME;
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
@@ -51,7 +52,7 @@ impl LangBarShared {
         Self {
             icons: BrandIconSet::new(),
             mode: Cell::new(BrandMode::Inactive),
-            tooltip: RefCell::new("Imee 万象输入法".into()),
+            tooltip: RefCell::new(IME_NAME.into()),
             visible: Cell::new(true),
             sink: RefCell::new(None),
             diagnostics: paths.logs.join("indicator.log"),
@@ -114,7 +115,7 @@ impl LangBarShared {
 
 pub(crate) fn tooltip(snapshot: &EngineSnapshot) -> String {
     if !snapshot.engine_ready {
-        return "Imee 万象输入法 · 引擎未就绪".into();
+        return format!("{IME_NAME} · 引擎未就绪");
     }
     let schema = snapshot.status.schema_name.trim();
     let mode = if snapshot.status.ascii_mode {
@@ -123,9 +124,9 @@ pub(crate) fn tooltip(snapshot: &EngineSnapshot) -> String {
         "中文"
     };
     if schema.is_empty() {
-        format!("Imee 万象输入法 · {mode}")
+        format!("{IME_NAME} · {mode}")
     } else {
-        format!("Imee 万象输入法 · {schema} · {mode}")
+        format!("{IME_NAME} · {schema} · {mode}")
     }
 }
 
@@ -150,7 +151,7 @@ impl ITfLangBarItem_Impl for LangBarItem_Impl {
         for (dst, unit) in info
             .szDescription
             .iter_mut()
-            .zip("Imee 万象输入法".encode_utf16())
+            .zip(IME_NAME.encode_utf16())
         {
             *dst = unit;
         }
@@ -323,4 +324,27 @@ pub(crate) fn register(
 
 pub(crate) fn is_available(binding: &LangBarBinding) -> bool {
     binding.shared.icons.is_complete()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_brand_is_imee_while_active_schema_remains_descriptive() {
+        let mut snapshot = EngineSnapshot::default();
+        assert_eq!(tooltip(&snapshot), "Imee 输入法 · 引擎未就绪");
+        snapshot.engine_ready = true;
+        assert_eq!(tooltip(&snapshot), "Imee 输入法 · 中文");
+        snapshot.status.ascii_mode = true;
+        assert_eq!(tooltip(&snapshot), "Imee 输入法 · 英文");
+        // A third-party lexicon may truthfully identify the active schema in
+        // status details, but it never becomes part of Imee's product name.
+        snapshot.status.schema_name = "万象拼音PRO".into();
+        snapshot.status.ascii_mode = false;
+        let named = tooltip(&snapshot);
+        assert!(named.starts_with("Imee 输入法 · "));
+        assert!(named.ends_with(" · 万象拼音PRO · 中文"));
+        assert!(!named.contains("Imee 万象"));
+    }
 }

@@ -255,7 +255,7 @@ final class ImeeInputController: IMKInputController {
         refreshMenuModel()
         guard let model = menuModel else { return }
         let entries = buildStatusEntries(model)
-        let title = model["title"] as? String ?? "「万象状态面板」"
+                let title = model["title"] as? String ?? "「Imee 状态面板」"
         statusPanel.show(title: title, entries: entries, anchor: anchor)
         statusVisible = true
         candidatePanel.hide()

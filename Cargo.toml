@@ -16,7 +16,7 @@ members = [
 version = "0.15.0"
 edition = "2024"
 license = "MIT"
-description = "Imee 鈥?a Rime-powered Windows input method built for Wanxiang"
+description = "Imee - a personal Windows input method built on librime"
 
 [workspace.dependencies]
 # anomalyco/rune (native GPU UI framework), NOT the unrelated `rune` scripting

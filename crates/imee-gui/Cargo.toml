@@ -3,7 +3,7 @@ name = "imee-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Imee settings and Wanxiang activation studio"
+description = "Imee personal input method settings and deployment UI"
 
 [[bin]]
 name = "imee"

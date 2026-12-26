@@ -369,7 +369,7 @@ pub fn register_tsf(dll: &Path) -> Result<()> {
         HKEY_CURRENT_USER,
         &profile,
         "Description",
-        "Imee 万象输入法",
+        crate::IME_NAME,
     )?;
     reg_set_sz(HKEY_CURRENT_USER, &profile, "IconFile", &dll_s)?;
     reg_set_dword(HKEY_CURRENT_USER, &profile, "IconIndex", 0)?;
@@ -545,7 +545,7 @@ fn publish_profile(dll: &Path) -> std::result::Result<usize, String> {
         ITfInputProcessorProfileMgr,
     };
     let (clsid, profile) = imee_guids();
-    let desc: Vec<u16> = "Imee 万象输入法".encode_utf16().collect();
+    let desc: Vec<u16> = crate::IME_NAME.encode_utf16().collect();
     let icon: Vec<u16> = dll.to_string_lossy().encode_utf16().collect();
     unsafe {
         let mgr: ITfInputProcessorProfileMgr =

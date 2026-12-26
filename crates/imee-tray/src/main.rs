@@ -154,7 +154,7 @@ fn load_menu(paths: &AppPaths) -> MenuModel {
             log(paths, &format!("load menu failed: {e}"));
             MenuModel {
                 title: "Imee".into(),
-                schema_name: "Imee 输入法".into(),
+                schema_name: String::new(),
                 engine_ready: false,
                 notice: e.to_string(),
                 ..MenuModel::default()
@@ -172,7 +172,7 @@ fn tooltip(model: &MenuModel) -> String {
         .map(String::as_str)
         .unwrap_or("");
     if model.schema_name.is_empty() {
-        "Imee 输入法".into()
+        imee_core::IME_NAME.into()
     } else if mode.is_empty() {
         format!("Imee · {}", model.schema_name)
     } else {
@@ -193,7 +193,7 @@ fn mode_from_model(model: &MenuModel) -> BrandMode {
 fn initial_model() -> MenuModel {
     MenuModel {
         title: "Imee".into(),
-        schema_name: "Imee 万象输入法".into(),
+        schema_name: String::new(),
         notice: "正在连接引擎…".into(),
         ..MenuModel::default()
     }

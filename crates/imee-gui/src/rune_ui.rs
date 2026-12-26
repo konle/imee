@@ -833,7 +833,7 @@ fn sidebar(s: &App) -> El {
             .gap(2.0)
             .child(text("imee").font(label_style(27.0, 550.0)).color(white()))
             .child(
-                text("万象输入法 · RIME POWERED")
+                text("基于 librime 的个人自用输入法")
                     .font(label_style(11.5, 450.0))
                     .color(c("#aeb5bd")),
             ),
@@ -2035,8 +2035,8 @@ fn preview_menu(s: &App, catalog: &Catalog) -> MenuModel {
         })
         .collect();
     MenuModel {
-        title: "「万象状态面板」".into(),
-        caption: "「万象状态面板」".into(),
+        title: "「Imee 状态面板」".into(),
+        caption: "「Imee 状态面板」".into(),
         engine_ready: true,
         schema_id,
         schema_name,
@@ -2448,12 +2448,12 @@ fn menus_page(s: &App) -> El {
     for (keys, explanation) in [
         (
             menu_hotkey_display.as_str(),
-            "呼出 / 收起万象状态面板（可在上方修改，立即生效）",
+            "呼出 / 收起 Imee 状态面板（可在上方修改，立即生效）",
         ),
         ("右键候选窗", "在任意应用里打开同一份动态菜单"),
         (
             "Ctrl+T 等",
-            "菜单右侧标出的快捷键来自万象 YAML（如 Ctrl+T 提示、Ctrl+A 辅助、Ctrl+Shift+4 简繁），输入出现候选时由真实 Rime 切换并自动记住",
+            "菜单右侧标出的快捷键来自当前方案的 YAML（如提示、辅助、简繁），输入出现候选时由真实 Rime 切换并自动记住",
         ),
         ("↑ ↓  /  Enter", "选择方案或循环切换开关；左右键切换选项组"),
         ("鼠标点击", "直接点选开关的具体状态，候选文字支持点击上屏"),
@@ -2504,7 +2504,7 @@ fn palette_card(
         .radius(5.0)
         .fill(preview_bg)
         .child(
-            text("1. 万象")
+            text("1. 你好")
                 .font(label_style(14.0, 650.0))
                 .color(preview_text),
         );
@@ -3895,7 +3895,7 @@ pub(super) fn run() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
     let mut spec = AppSpec::<App>::new(
-        "Imee · 万象输入法",
+        imee_core::PRODUCT_LABEL,
         (1100.0, 720.0),
         || unreachable!(),
         view,
@@ -4731,7 +4731,7 @@ mod rune_headless_tests {
             );
         }
         let tree = rt.accessibility_json().to_string();
-        assert!(tree.contains("「万象状态面板」"));
+        assert!(tree.contains("「Imee 状态面板」"));
         assert!(
             tree.contains("万象组件方案"),
             "component schemes must be listed"

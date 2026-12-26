@@ -86,7 +86,7 @@ class HostForm : Form
         {
             profiles = (ITfInputProcessorProfileMgr)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("33c53a50-f456-4884-b049-85fd643ecfed")));
             // TF_RP_LOCALPROCESS | TF_RP_LOCALTHREAD: this process/thread only.
-            hrRegister = profiles.RegisterProfile(ref ourClsid, 0x0804, ref ourProfile, "Imee 万象输入法", 9, @"C:\Windows\System32\shell32.dll", 34, 43, IntPtr.Zero, 0, true, 4 | 8);
+            hrRegister = profiles.RegisterProfile(ref ourClsid, 0x0804, ref ourProfile, "Imee 输入法", 9, @"C:\Windows\System32\shell32.dll", 34, 43, IntPtr.Zero, 0, true, 4 | 8);
             if (hrRegister == 0)
                 hrActivate = profiles.ActivateProfile(1, 0x0804, ref ourClsid, ref ourProfile, IntPtr.Zero, 0);
         }

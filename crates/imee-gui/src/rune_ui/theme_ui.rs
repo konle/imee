@@ -409,7 +409,7 @@ fn theme_card(theme: &ThemeSpec, selected: bool, resolved_accent: Rgb) -> El {
                 .fill(rgb_color(p.bg))
                 .border(1.0, rgb_color(p.border))
                 .child(
-                    text("1. 万象")
+                    text("1. 你好")
                         .font(label_style(12.0, 600.0))
                         .color(rgb_color(p.text)),
                 ),
@@ -1131,8 +1131,8 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     let cell_px = (if compact { 7.0 } else { 10.0 } * scale).round();
     let cell_py = (if compact { 3.0 } else { 5.0 } * scale).round();
     let words = [
-        ("万象", "wan xiang"),
-        ("万象更新", "更新"),
+        ("你好", "ni hao"),
+        ("你好吗", "ma"),
         ("输入法", "ru fu fa"),
         ("词库", "ci ku"),
     ];
@@ -1268,7 +1268,7 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
         .gap(1.0)
         .items_center()
         .child(
-            text("wan ")
+            text("ni ")
                 .font(preedit_style)
                 .color(rgb_color(roles.preedit_text)),
         )
@@ -1283,7 +1283,7 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                 })
                 .fill(rgb_color(roles.preedit_highlight_background))
                 .child(
-                    text("xiang")
+                    text("hao")
                         .font(highlight_style)
                         .color(rgb_color(roles.preedit_highlight_text)),
                 ),
@@ -1306,7 +1306,7 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                 })
                 .fill(rgb_color(p.surface))
                 .child(
-                    text("万象拼音PRO · 中文")
+                    text("Imee 输入法 · 中文")
                         .font(style_fn(ty.badge_size * scale, 650.0))
                         .color(rgb_color(p.accent)),
                 ),

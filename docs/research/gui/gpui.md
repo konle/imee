@@ -264,7 +264,7 @@
 
 ## 5. 架构与 Imee 三表面的适配性
 
-Imee 现状（本地实测）：`imee-gui` 是设置/万象激活工作室（`src/main.rs` 3,923 行、182 KB；eframe 0.31 `glow` + `default_fonts` + `rfd 0.15`；`egui::` 引用 109 处：Button 30、Ui 16、TextEdit 10、Slider 9、Context 6、ComboBox 6、Key 6、Label 5、FontFamily 5、Checkbox 1、ScrollArea 1 等；`ui.*` 调用 404 处：`ui.label` 160、`ui.add_space` 103、`ui.horizontal` 37、`ui.horizontal_wrapped` 15、`ui.spinner` 7、`ui.button` 6、`ui.painter` 5 等；3 处 `rfd::FileDialog::new`；`ctx.set_fonts` 2 处，含预览字体与 CJK 字体安装）。`imee-ai-host` 是 AI 助手窗口（`main.rs` 1,486 行、64.8 KB；整个 crate 7 个 `.rs` 共 3,150 行；eframe 同配置 + `ureq 2.12` + `image 0.25(png,jpeg)` + `base64`；`egui::` 引用 72 处，`ViewportCommand` 7 处，`TextEdit::multiline` 1 处（第 1146 行），`TextureHandle/ColorImage/Image` 用于图片附件预览，`ScrollArea` 2 处；Win32 `RegisterHotKey/UnregisterHotKey` 全局热键，Win32 剪贴板读取（`CF_DIB`/自定义 PNG 等），`WM_COPYDATA` 原生文本提交/编辑同步）。候选窗/菜单/托盘/语音浮窗为原生 Win32+GDI（本报告未逐一读其代码，按任务给定事实）。
+Imee 现状（本地实测）：`imee-gui` 是设置与 Rime 词库部署界面（`src/main.rs` 3,923 行、182 KB；eframe 0.31 `glow` + `default_fonts` + `rfd 0.15`；`egui::` 引用 109 处：Button 30、Ui 16、TextEdit 10、Slider 9、Context 6、ComboBox 6、Key 6、Label 5、FontFamily 5、Checkbox 1、ScrollArea 1 等；`ui.*` 调用 404 处：`ui.label` 160、`ui.add_space` 103、`ui.horizontal` 37、`ui.horizontal_wrapped` 15、`ui.spinner` 7、`ui.button` 6、`ui.painter` 5 等；3 处 `rfd::FileDialog::new`；`ctx.set_fonts` 2 处，含预览字体与 CJK 字体安装）。`imee-ai-host` 是 AI 助手窗口（`main.rs` 1,486 行、64.8 KB；整个 crate 7 个 `.rs` 共 3,150 行；eframe 同配置 + `ureq 2.12` + `image 0.25(png,jpeg)` + `base64`；`egui::` 引用 72 处，`ViewportCommand` 7 处，`TextEdit::multiline` 1 处（第 1146 行），`TextureHandle/ColorImage/Image` 用于图片附件预览，`ScrollArea` 2 处；Win32 `RegisterHotKey/UnregisterHotKey` 全局热键，Win32 剪贴板读取（`CF_DIB`/自定义 PNG 等），`WM_COPYDATA` 原生文本提交/编辑同步）。候选窗/菜单/托盘/语音浮窗为原生 Win32+GDI（本报告未逐一读其代码，按任务给定事实）。
 
 ### 5.1 三个表面逐一判断
 
@@ -288,7 +288,7 @@ Imee 现状（本地实测）：`imee-gui` 是设置/万象激活工作室（`sr
 
 **收益（推断）**
 - 观感与交互：GPU 绘制、动画/滚动更顺、组件默认更"桌面化"（gpui-component 主题/控件）；对 AI 面板，Textarea 的选区/撤销/快捷键与无障碍语义比 egui `TextEdit` 更完整。
-- 工程能力：AccessKit 语义、`#[gpui::test]`/headless 测试、Entity 状态模型、后台 executor；组件库覆盖数据表/停靠/代码编辑器等，为未来 Imee 的"万象激活工作室/更复杂设置"留扩展空间。
+- 工程能力：AccessKit 语义、`#[gpui::test]`/headless 测试、Entity 状态模型、后台 executor；组件库覆盖数据表/停靠/代码编辑器等，为未来 Imee 的"Rime 词库部署/更复杂设置"留扩展空间。
 - 生态活跃：gpui-component 周更、23.7k stars、Zed/Delta 生产使用（官方声明）；长期看比 egui 更有"原生桌面质感"的潜力。
 - **但**：Imee 目前没有任何"egui 做不到/做得差"的已证实痛点（本报告未做 egui 性能/IME 基准）；以上收益多为潜力与观感，难以量化。
 

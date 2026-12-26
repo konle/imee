@@ -110,7 +110,7 @@ if (-not $SkipEngineStart) {
 
 Write-Host ""
 Write-Host "Imee is installed. Press Win+Space to select 'Imee' in the input method list."
-Write-Host "Inside Imee, press Ctrl+grave to open the Wanxiang status menu."
+Write-Host "Inside Imee, press Ctrl+grave to open the status menu."
 Write-Host "The Wanxiang source folder was not modified. Imee data lives in $homeDir."
 if (-not $NoGui) {
     Start-Process -FilePath (Join-Path $InstallDir "imee.exe")

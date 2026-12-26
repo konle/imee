@@ -2547,7 +2547,7 @@ unsafe fn paint_menu(full: &Rc<RefCell<UiState>>, dc: HDC, uiw: i32, _h: i32) {
         };
         let width = uiw.max(layout.width);
         let pad = (20.0 * s).round() as i32;
-        // Brand motif: three rising accent bars, a quiet nod to the "@" in Imee's Wanxiang roots.
+    // Brand motif: three rising accent bars, a quiet nod to the "@" in Imee's Rime roots.
         for k in 0..3 {
             let bh = (8 + k * 4) as f32 * s;
             let br = RECT {
@@ -2797,7 +2797,7 @@ unsafe fn paint_menu(full: &Rc<RefCell<UiState>>, dc: HDC, uiw: i32, _h: i32) {
             fonts.tiny,
             pal.accent,
             brand,
-            "IMEE · 万象菜单",
+            "IMEE · 状态菜单",
             F_SINGLE | F_VCENTER | F_RIGHT | F_NOPREFIX,
         );
         fonts.delete();

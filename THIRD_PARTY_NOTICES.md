@@ -21,6 +21,7 @@ Imee 自己的源代码采用 MIT License（见 [LICENSE](LICENSE)）。
 ## 万象拼音（Wanxiang）
 
 - 项目：<https://github.com/amzxyz/rime-wanxiang>（词库与语法模型数据：<https://github.com/amzxyz/rime-wanxiang-data>）。
+- Imee 是独立的个人自用输入法，与万象作者无隶属、合作或官方背书关系。“万象”仅用于说明所使用或兼容的第三方词库来源，不是 Imee 的产品名称、商标主张或宣传名义。
 - **本包不包含万象词库文件、Lua 脚本或 `.gram` 语法模型。** 它们始终由用户手动指定路径并保留在用户自己的万象目录中；Imee 只在自己的数据目录生成只读工作镜像。
 
 ## 本地离线语音（sherpa-onnx）
