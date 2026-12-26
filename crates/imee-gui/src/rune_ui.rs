@@ -5032,6 +5032,72 @@ mod rune_headless_tests {
         assert_eq!(spec.palette.bg.hex(), "#123456");
         assert!(rt.state.settings.theme.is_some());
 
+        // Optional role colours are explicit overrides only: editing one must
+        // not freeze the others, and clearing it must restore inheritance.
+        rt.click("theme-role-6");
+        rt.key(KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods::CTRL,
+        });
+        rt.paste("#abcdef");
+        rt.frame(1.0 / 60.0);
+        let with_role = persisted(&rt).theme.unwrap();
+        let role_spec = with_role
+            .custom_themes
+            .iter()
+            .find(|t| t.id == with_role.id)
+            .unwrap();
+        assert_eq!(
+            role_spec
+                .roles
+                .selected_candidate_text
+                .map(|color| color.hex()),
+            Some("#abcdef".into())
+        );
+        assert!(role_spec.roles.candidate_text.is_none());
+        assert!(role_spec.roles.selected_label.is_none());
+
+        // An invalid optional override is rejected without touching valid ones.
+        rt.click("theme-role-7");
+        rt.paste("not-a-color");
+        rt.frame(1.0 / 60.0);
+        let invalid_role = persisted(&rt).theme.unwrap();
+        let invalid_spec = invalid_role
+            .custom_themes
+            .iter()
+            .find(|t| t.id == invalid_role.id)
+            .unwrap();
+        assert!(invalid_spec.roles.selected_label.is_none());
+        assert_eq!(
+            invalid_spec
+                .roles
+                .selected_candidate_text
+                .map(|color| color.hex()),
+            Some("#abcdef".into())
+        );
+        assert!(rt.find("theme-editor-notice").is_some());
+
+        // Clearing both optional fields restores pure inheritance (empty roles).
+        for key in ["theme-role-7", "theme-role-6"] {
+            rt.click(key);
+            rt.key(KeyEvent {
+                key: rune::Key::Command('a'),
+                mods: rune::Mods::CTRL,
+            });
+            rt.key(KeyEvent {
+                key: rune::Key::Backspace,
+                mods: rune::Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let inherited = persisted(&rt).theme.unwrap();
+        let inherited_spec = inherited
+            .custom_themes
+            .iter()
+            .find(|t| t.id == inherited.id)
+            .unwrap();
+        assert!(inherited_spec.roles.is_empty());
+
         // Invalid hex must never write a broken colour into the shared theme.
         rt.click("theme-color-0");
         rt.key(KeyEvent {

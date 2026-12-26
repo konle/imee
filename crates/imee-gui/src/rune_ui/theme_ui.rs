@@ -4,8 +4,9 @@
 use super::*;
 use imee_core::appearance::{
     BackgroundFit, BackgroundKind, BrandMode, CandidateDensity, CandidateLayoutMode, CommentLayout,
-    ResolvedTheme, Rgb, SelectionStyle, ThemeBackground, ThemePalette, ThemeSettings, ThemeSpec,
-    ThemeStyle, builtin_themes, detect_system_appearance, resolve_backdrop, resolve_theme,
+    ResolvedRoleColors, ResolvedTheme, Rgb, SelectionStyle, ThemeBackground, ThemePalette,
+    ThemeRoleColors, ThemeSettings, ThemeSpec, ThemeStyle, builtin_themes,
+    detect_system_appearance, resolve_backdrop, resolve_theme,
 };
 use imee_core::background::{
     current_wallpaper_path, export_theme_package, import_background, import_theme_package,
@@ -25,6 +26,78 @@ const COLOR_LABELS: [&str; 10] = [
     "边框 border",
     "阴影 shadow",
 ];
+
+/// Optional fine-grained roles shown after the ten base palette tokens, in
+/// the same order as [`ThemeRoleColors`] and [`ResolvedRoleColors`].
+const ROLE_LABELS: [&str; 13] = [
+    "预编辑正文",
+    "预编辑高亮文字",
+    "预编辑高亮底",
+    "候选正文",
+    "未选中序号",
+    "未选中注释",
+    "选中候选文字",
+    "选中序号",
+    "选中注释",
+    "选中边框",
+    "选中标记",
+    "上一页箭头",
+    "下一页箭头",
+];
+
+fn role_color(roles: &ResolvedRoleColors, index: usize) -> Rgb {
+    match index {
+        0 => roles.preedit_text,
+        1 => roles.preedit_highlight_text,
+        2 => roles.preedit_highlight_background,
+        3 => roles.candidate_text,
+        4 => roles.label,
+        5 => roles.comment,
+        6 => roles.selected_candidate_text,
+        7 => roles.selected_label,
+        8 => roles.selected_comment,
+        9 => roles.selection_border,
+        10 => roles.selection_mark,
+        11 => roles.previous_page,
+        _ => roles.next_page,
+    }
+}
+
+fn role_override(roles: &ThemeRoleColors, index: usize) -> Option<Rgb> {
+    match index {
+        0 => roles.preedit_text,
+        1 => roles.preedit_highlight_text,
+        2 => roles.preedit_highlight_background,
+        3 => roles.candidate_text,
+        4 => roles.label,
+        5 => roles.comment,
+        6 => roles.selected_candidate_text,
+        7 => roles.selected_label,
+        8 => roles.selected_comment,
+        9 => roles.selection_border,
+        10 => roles.selection_mark,
+        11 => roles.previous_page,
+        _ => roles.next_page,
+    }
+}
+
+fn set_role_override(roles: &mut ThemeRoleColors, index: usize, value: Option<Rgb>) {
+    match index {
+        0 => roles.preedit_text = value,
+        1 => roles.preedit_highlight_text = value,
+        2 => roles.preedit_highlight_background = value,
+        3 => roles.candidate_text = value,
+        4 => roles.label = value,
+        5 => roles.comment = value,
+        6 => roles.selected_candidate_text = value,
+        7 => roles.selected_label = value,
+        8 => roles.selected_comment = value,
+        9 => roles.selection_border = value,
+        10 => roles.selection_mark = value,
+        11 => roles.previous_page = value,
+        _ => roles.next_page = value,
+    }
+}
 
 pub(super) fn state(s: &App) -> ThemeSettings {
     s.settings.effective_theme_settings().normalized()
@@ -80,9 +153,17 @@ fn mutate(s: &mut App, f: impl FnOnce(&mut ThemeSettings)) {
 fn sync_editor(s: &mut App, spec: &ThemeSpec) {
     s.theme_editor_name = TextEdit::new(spec.name.clone());
     s.theme_editor_desc = TextEdit::new(spec.description.clone());
-    s.theme_editor_hex = (0..10)
+    let mut fields: Vec<TextEdit> = (0..COLOR_LABELS.len())
         .map(|i| TextEdit::new(palette_color(&spec.palette, i).hex()))
         .collect();
+    fields.extend((0..ROLE_LABELS.len()).map(|i| {
+        TextEdit::new(
+            role_override(&spec.roles, i)
+                .map(Rgb::hex)
+                .unwrap_or_default(),
+        )
+    }));
+    s.theme_editor_hex = fields;
 }
 
 /// Restore the advanced editor when the app reopens on a persisted custom
@@ -155,13 +236,25 @@ fn commit_editor(s: &mut App, colors: bool) {
     spec.description = s.theme_editor_desc.text.trim().chars().take(160).collect();
     let mut invalid = Vec::new();
     if colors {
-        if s.theme_editor_hex.len() < 10 {
+        if s.theme_editor_hex.len() < COLOR_LABELS.len() + ROLE_LABELS.len() {
             return;
         }
-        for i in 0..10 {
+        for i in 0..COLOR_LABELS.len() {
             match Rgb::from_hex(&s.theme_editor_hex[i].text) {
                 Some(rgb) => set_palette_color(&mut spec.palette, i, rgb),
                 None => invalid.push(COLOR_LABELS[i].split(' ').next().unwrap_or("颜色")),
+            }
+        }
+        for i in 0..ROLE_LABELS.len() {
+            let raw = s.theme_editor_hex[COLOR_LABELS.len() + i].text.trim();
+            if raw.is_empty() {
+                // Empty means inherit the semantic fallback, not black.
+                set_role_override(&mut spec.roles, i, None);
+            } else {
+                match Rgb::from_hex(raw) {
+                    Some(rgb) => set_role_override(&mut spec.roles, i, Some(rgb)),
+                    None => invalid.push(ROLE_LABELS[i]),
+                }
             }
         }
     }
@@ -1021,6 +1114,7 @@ pub(super) fn backdrop_panel(s: &App) -> El {
 
 pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     let p = &res.spec.palette;
+    let roles = res.role_colors();
     let shape = &res.spec.shape;
     let ty = &res.spec.typography;
     let scale = s.settings.candidate_scale.clamp(0.8, 1.4);
@@ -1045,16 +1139,20 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     let mut items: Vec<El> = Vec::new();
     for (index, (word, comment)) in words.iter().enumerate() {
         let selected = index == 0;
-        let minimal_selected = selected && res.selection == SelectionStyle::Minimal;
-        let text_color = if minimal_selected {
-            rgb_color(p.accent)
+        let text_color = if selected {
+            rgb_color(roles.selected_candidate_text)
         } else {
-            rgb_color(p.text)
+            rgb_color(roles.candidate_text)
         };
         let label_color = if selected {
-            rgb_color(p.accent)
+            rgb_color(roles.selected_label)
         } else {
-            rgb_color(p.secondary)
+            rgb_color(roles.label)
+        };
+        let comment_color = if selected {
+            rgb_color(roles.selected_comment)
+        } else {
+            rgb_color(roles.comment)
         };
         let mut line = row().gap(4.0).items_center();
         if res.show_labels {
@@ -1076,11 +1174,7 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
             line = line.child(
                 text(*comment)
                     .font(style_fn(ty.comment_size * scale, ty.comment_weight as f32))
-                    .color(if selected {
-                        rgb_color(p.accent)
-                    } else {
-                        rgb_color(p.secondary)
-                    }),
+                    .color(comment_color),
             );
         }
         let mut body = col().gap(1.0).child(line);
@@ -1088,11 +1182,7 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
             body = body.child(
                 text(*comment)
                     .font(style_fn(ty.comment_size * scale, ty.comment_weight as f32))
-                    .color(if selected {
-                        rgb_color(p.accent)
-                    } else {
-                        rgb_color(p.secondary)
-                    }),
+                    .color(comment_color),
             );
         }
         let mut cell = col()
@@ -1107,15 +1197,17 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                     cell = cell.fill(rgb_color(p.highlight));
                 }
                 SelectionStyle::Outline => {
-                    cell = cell.fill(card()).border(1.5, rgb_color(p.accent));
+                    cell = cell
+                        .fill(card())
+                        .border(1.5, rgb_color(roles.selection_border));
                 }
                 SelectionStyle::LeftBar => {
                     cell = cell
                         .fill(rgb_color(p.highlight))
-                        .border(2.0, rgb_color(p.accent));
+                        .border(2.0, rgb_color(roles.selection_mark));
                 }
                 SelectionStyle::Underline => {
-                    body = body.child(el().h(2.0).w(56.0).fill(rgb_color(p.accent)));
+                    body = body.child(el().h(2.0).w(56.0).fill(rgb_color(roles.selection_mark)));
                 }
                 SelectionStyle::Minimal => {}
             }
@@ -1168,12 +1260,39 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
     if let Some(pixels) = &s.preview_backdrop_pixels {
         out = out.pixels_fit(pixels, rune::SurfaceFit::Fill);
     }
-    let mut header = row().w_full().justify_between().items_center().child(
-        text("wan xiang")
-            .key("preview-composition")
-            .font(style_fn(ty.preedit_size * scale, ty.preedit_weight as f32))
-            .color(rgb_color(p.text)),
-    );
+    let preedit_style = style_fn(ty.preedit_size * scale, ty.preedit_weight as f32);
+    let highlight_style = style_fn(ty.preedit_size * scale, ty.preedit_weight as f32);
+    let composition = row()
+        .key("preview-composition")
+        .w_fit()
+        .gap(1.0)
+        .items_center()
+        .child(
+            text("wan ")
+                .font(preedit_style)
+                .color(rgb_color(roles.preedit_text)),
+        )
+        .child(
+            row()
+                .px(4.0)
+                .py(1.0)
+                .radius(if res.spec.style == ThemeStyle::Pixel {
+                    0.0
+                } else {
+                    shape.cell_radius.clamp(0.0, 8.0)
+                })
+                .fill(rgb_color(roles.preedit_highlight_background))
+                .child(
+                    text("xiang")
+                        .font(highlight_style)
+                        .color(rgb_color(roles.preedit_highlight_text)),
+                ),
+        );
+    let mut header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .child(composition);
     if res.brand != BrandMode::Hidden {
         header = header.child(
             row()
@@ -1223,7 +1342,7 @@ pub(super) fn preview(s: &App, res: &ResolvedTheme) -> El {
                     .child(
                         text("›")
                             .font(style_fn(ty.label_size * scale, 700.0))
-                            .color(rgb_color(p.accent)),
+                            .color(rgb_color(roles.next_page)),
                     ),
             );
         }
@@ -1378,6 +1497,61 @@ pub(super) fn editor_panel(s: &App) -> El {
                                 .placeholder("#rrggbb", muted())
                                 .on_edit(move |s: &mut App| &mut s.theme_editor_hex[i])
                                 .on_input_change(color_changed),
+                        ),
+                );
+            }
+            editor = editor.child(row_el);
+        }
+        let effective_roles = res.role_colors();
+        editor = editor
+            .child(section("高级角色颜色（可选覆盖）"))
+            .child(hint("按绘制位置细分选中态、预编辑、序号、注释、边框、标记与翻页箭头。留空即继承基础 Token，填入 #rrggbb 才覆盖；未覆盖的角色会继续跟随选中态风格、系统强调色和高对比策略。"));
+        for row_chunk in (0..ROLE_LABELS.len()).collect::<Vec<_>>().chunks(2) {
+            let mut row_el = row().w_full().gap(10.0).flex_wrap().items_end();
+            for &i in row_chunk {
+                let label = ROLE_LABELS[i];
+                let field_index = COLOR_LABELS.len() + i;
+                let inherited = role_color(&effective_roles, i);
+                let raw = &s.theme_editor_hex[field_index].text;
+                let swatch_rgb = if raw.trim().is_empty() {
+                    inherited
+                } else {
+                    Rgb::from_hex(raw).unwrap_or(inherited)
+                };
+                let placeholder = format!("继承 {}", inherited.hex());
+                row_el = row_el.child(
+                    col()
+                        .gap(3.0)
+                        .child(
+                            row()
+                                .w_fit()
+                                .gap(5.0)
+                                .items_center()
+                                .child(
+                                    el().size(17.0, 17.0)
+                                        .radius(4.0)
+                                        .fill(rgb_color(swatch_rgb))
+                                        .border(1.0, line()),
+                                )
+                                .child(text(label).font(label_style(11.0, 550.0)).color(muted())),
+                        )
+                        .child(
+                            text_input(
+                                &s.theme_editor_hex[field_index],
+                                label_style(12.5, 500.0).mono(),
+                            )
+                            .key(format!("theme-role-{i}"))
+                            .label(label)
+                            .w(155.0)
+                            .h(32.0)
+                            .single_line()
+                            .padding(7.0)
+                            .radius(7.0)
+                            .fill(card())
+                            .color(ink())
+                            .placeholder(&placeholder, muted())
+                            .on_edit(move |s: &mut App| &mut s.theme_editor_hex[field_index])
+                            .on_input_change(color_changed),
                         ),
                 );
             }

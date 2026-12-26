@@ -72,6 +72,46 @@ impl Palette {
     }
 }
 
+/// Paint-ready optional role colours. Resolved by imee-core so the GDI host
+/// and Rune preview share the same fallback rules for every selection style.
+#[derive(Clone, Copy, Debug)]
+struct CandidatePalette {
+    preedit_text: COLORREF,
+    preedit_highlight_text: COLORREF,
+    preedit_highlight_background: COLORREF,
+    candidate_text: COLORREF,
+    label: COLORREF,
+    comment: COLORREF,
+    selected_candidate_text: COLORREF,
+    selected_label: COLORREF,
+    selected_comment: COLORREF,
+    selection_border: COLORREF,
+    selection_mark: COLORREF,
+    previous_page: COLORREF,
+    next_page: COLORREF,
+}
+
+impl CandidatePalette {
+    fn from_theme(theme: &ResolvedTheme) -> Self {
+        let roles = theme.role_colors();
+        Self {
+            preedit_text: colorref(roles.preedit_text),
+            preedit_highlight_text: colorref(roles.preedit_highlight_text),
+            preedit_highlight_background: colorref(roles.preedit_highlight_background),
+            candidate_text: colorref(roles.candidate_text),
+            label: colorref(roles.label),
+            comment: colorref(roles.comment),
+            selected_candidate_text: colorref(roles.selected_candidate_text),
+            selected_label: colorref(roles.selected_label),
+            selected_comment: colorref(roles.selected_comment),
+            selection_border: colorref(roles.selection_border),
+            selection_mark: colorref(roles.selection_mark),
+            previous_page: colorref(roles.previous_page),
+            next_page: colorref(roles.next_page),
+        }
+    }
+}
+
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
@@ -832,13 +872,6 @@ fn selection_uses_strong(style: SelectionStyle) -> bool {
     !matches!(style, SelectionStyle::Fill)
 }
 
-/// Outline and Minimal turn the selected word itself into the accent colour.
-/// LeftBar/Underline keep the readable body colour and rely on their accent
-/// bar/line plus the heavier weight; Fill relies on the selection plate.
-fn selection_uses_accent_text(style: SelectionStyle) -> bool {
-    matches!(style, SelectionStyle::Outline | SelectionStyle::Minimal)
-}
-
 #[derive(Clone)]
 pub struct ChipHit {
     pub rect: RECT,
@@ -1078,6 +1111,107 @@ unsafe fn draw_text(
         let flags = windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(format);
         DrawTextW(dc, &mut wide, &mut rect, flags);
         SelectObject(dc, old);
+    }
+}
+
+/// librime reports composition selection offsets as UTF-8 byte positions.
+/// Only a non-empty, in-bounds range on character boundaries is highlighted;
+/// malformed or absent ranges fall back to the plain preedit unchanged.
+fn preedit_highlight_range(text: &str, sel_start: usize, sel_end: usize) -> Option<(usize, usize)> {
+    (sel_start < sel_end
+        && sel_end <= text.len()
+        && text.is_char_boundary(sel_start)
+        && text.is_char_boundary(sel_end))
+    .then_some((sel_start, sel_end))
+}
+
+/// Draw the header preedit with an optional highlighted selection span. GDI
+/// has no rich-text layout, so the measured prefix/selection/suffix are drawn
+/// left-to-right on the same baseline with a themed rounded plate behind the
+/// selected bytes. Text after the right edge is clipped by its draw rect.
+unsafe fn draw_preedit(
+    dc: HDC,
+    font: HFONT,
+    mut rect: RECT,
+    header_h: i32,
+    metrics: &CandidateMetrics,
+    text: &str,
+    highlight: Option<(usize, usize)>,
+    colors: &CandidatePalette,
+) {
+    unsafe {
+        let (start, end) = highlight.unwrap_or((0, 0));
+        let Some(selected) = (start < end).then(|| text.get(start..end)).flatten() else {
+            draw_text(
+                dc,
+                font,
+                colors.preedit_text,
+                rect,
+                text,
+                F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
+            );
+            return;
+        };
+        let available = rect.right - rect.left;
+        let (before, after) = (&text[..start], &text[end..]);
+        let before_w = measure(dc, font, before);
+        let selected_w = measure(dc, font, selected);
+        // Preserve the familiar ellipsis when the highlighted range is entirely
+        // past the visible header width.
+        if available <= 0 || selected_w <= 0 || before_w >= available {
+            draw_text(
+                dc,
+                font,
+                colors.preedit_text,
+                rect,
+                text,
+                F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
+            );
+            return;
+        }
+        let pad_x = ((4.0 * metrics.scale).round() as i32).max(1);
+        let plate_h = (metrics.accent_bar_h + (8.0 * metrics.scale).round() as i32)
+            .min((header_h - 2).max(1))
+            .max(1);
+        let plate_top = ((header_h - plate_h) / 2).max(0);
+        let selected_left = rect.left + before_w;
+        let plate_left = (selected_left - pad_x).max(rect.left);
+        let plate_right = (selected_left + selected_w + pad_x).min(rect.right);
+        if plate_right > plate_left {
+            fill_round(
+                dc,
+                RECT {
+                    left: plate_left,
+                    top: plate_top,
+                    right: plate_right,
+                    bottom: plate_top + plate_h,
+                },
+                metrics.badge_radius.clamp(0, plate_h / 2),
+                colors.preedit_highlight_background,
+            );
+        }
+        rect.right = rect.right.max(rect.left);
+        let draw_segment = |x: i32, color: COLORREF, segment: &str| {
+            if segment.is_empty() || x >= rect.right {
+                return;
+            }
+            let segment_rect = RECT {
+                left: x,
+                right: rect.right,
+                ..rect
+            };
+            draw_text(
+                dc,
+                font,
+                color,
+                segment_rect,
+                segment,
+                F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX,
+            );
+        };
+        draw_segment(rect.left, colors.preedit_text, before);
+        draw_segment(selected_left, colors.preedit_highlight_text, selected);
+        draw_segment(selected_left + selected_w, colors.preedit_text, after);
     }
 }
 
@@ -1905,6 +2039,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                 fonts,
             )
         };
+        let roles = CandidatePalette::from_theme(&theme);
         let metrics = candidate_metrics(&theme, s);
         let divider = theme.spec.shape.divider;
         let schema_name = if snap.status.schema_name.is_empty() {
@@ -1968,6 +2103,10 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
             .as_ref()
             .map(|c| c.preedit.clone())
             .unwrap_or_else(|| snap.input.clone());
+        let preedit_highlight = snap
+            .composition
+            .as_ref()
+            .and_then(|c| preedit_highlight_range(&c.preedit, c.sel_start, c.sel_end));
         let preedit_rect = RECT {
             left: metrics.preedit_left,
             top: 0,
@@ -1978,13 +2117,15 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
             },
             bottom: layout.header_h,
         };
-        draw_text(
+        draw_preedit(
             dc,
             fonts.preedit,
-            pal.text,
             preedit_rect,
+            layout.header_h,
+            &metrics,
             &preedit,
-            F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
+            preedit_highlight,
+            &roles,
         );
         if divider && !layout.rows.is_empty() {
             fill_solid(
@@ -2039,10 +2180,10 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                     let text_right = rect.right - metrics.cell_pad_right;
                     let text_strong = hi && strong_selected;
                     let text_font = styled_candidate_font(&fonts, &c.text, text_strong);
-                    let text_color = if hi && selection_uses_accent_text(theme.selection) {
-                        pal.accent
+                    let text_color = if hi {
+                        roles.selected_candidate_text
                     } else {
-                        pal.text
+                        roles.candidate_text
                     };
                     let comment = clean_comment(&c.comment);
                     let has_comment = show_comments && !comment.is_empty();
@@ -2074,7 +2215,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                                     border_rect,
                                     (metrics.cell_radius - inset).max(0),
                                     outline_w,
-                                    pal.accent,
+                                    roles.selection_border,
                                 );
                             }
                             SelectionStyle::LeftBar => {
@@ -2093,7 +2234,12 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                                     right: bar_left + left_bar_w,
                                     bottom: rect.bottom - bar_inset_y,
                                 };
-                                fill_round(dc, bar_rect, (left_bar_w / 2).max(1), pal.accent);
+                                fill_round(
+                                    dc,
+                                    bar_rect,
+                                    (left_bar_w / 2).max(1),
+                                    roles.selection_mark,
+                                );
                             }
                             SelectionStyle::Underline => {
                                 fill_round(
@@ -2116,7 +2262,11 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                         draw_text(
                             dc,
                             fonts.label,
-                            if hi { pal.accent } else { pal.secondary },
+                            if hi {
+                                roles.selected_label
+                            } else {
+                                roles.label
+                            },
                             lr,
                             &label,
                             F_SINGLE | F_LEFT | F_NOPREFIX,
@@ -2160,7 +2310,11 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                                 draw_text(
                                     dc,
                                     fonts.comment,
-                                    if hi { pal.accent } else { pal.secondary },
+                                    if hi {
+                                        roles.selected_comment
+                                    } else {
+                                        roles.comment
+                                    },
                                     cr,
                                     &comment,
                                     F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
@@ -2177,7 +2331,11 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                         draw_text(
                             dc,
                             fonts.comment,
-                            if hi { pal.accent } else { pal.secondary },
+                            if hi {
+                                roles.selected_comment
+                            } else {
+                                roles.comment
+                            },
                             cr,
                             &comment,
                             F_SINGLE | F_VCENTER | F_LEFT | F_NOPREFIX | F_END_ELLIPSIS,
@@ -2202,7 +2360,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                                 right: ux2,
                                 bottom: uy + underline_h,
                             },
-                            pal.accent,
+                            roles.selection_mark,
                         );
                     }
                     idx += 1;
@@ -2227,7 +2385,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                     dc,
                     fonts.label,
                     if footer.prev_enabled {
-                        pal.accent
+                        roles.previous_page
                     } else {
                         pal.muted
                     },
@@ -2251,7 +2409,7 @@ unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32)
                     dc,
                     fonts.label,
                     if footer.next_enabled {
-                        pal.accent
+                        roles.next_page
                     } else {
                         pal.muted
                     },
@@ -3788,13 +3946,6 @@ mod tests {
         ] {
             assert!(selection_uses_strong(style));
         }
-        // Only Outline/Minimal recolour the selected word; LeftBar/Underline
-        // add an accent shape over the readable body colour.
-        assert!(selection_uses_accent_text(SelectionStyle::Outline));
-        assert!(selection_uses_accent_text(SelectionStyle::Minimal));
-        assert!(!selection_uses_accent_text(SelectionStyle::Fill));
-        assert!(!selection_uses_accent_text(SelectionStyle::LeftBar));
-        assert!(!selection_uses_accent_text(SelectionStyle::Underline));
     }
 
     #[test]
@@ -3821,5 +3972,81 @@ mod tests {
         assert_eq!(palette.muted, colorref(theme.spec.palette.muted));
         assert_eq!(palette.border, colorref(theme.spec.palette.border));
         assert_ne!(palette.bg, colorref(resolved("ink").spec.palette.bg));
+    }
+
+    #[test]
+    fn preedit_highlight_range_is_bounds_and_utf8_boundary_checked() {
+        assert_eq!(preedit_highlight_range("wan xiang", 0, 3), Some((0, 3)));
+        assert_eq!(preedit_highlight_range("wan xiang", 4, 9), Some((4, 9)));
+        // Chinese preview text is multi-byte; librime offsets are UTF-8 bytes.
+        let mixed = "万xiang";
+        assert_eq!(&mixed[3..6], "xia");
+        assert_eq!(preedit_highlight_range(mixed, 3, 6), Some((3, 6)));
+        assert_eq!(preedit_highlight_range(mixed, 1, 4), None);
+        assert_eq!(preedit_highlight_range("wan", 2, 2), None);
+        assert_eq!(preedit_highlight_range("wan", 3, 2), None);
+        assert_eq!(preedit_highlight_range("wan", 0, 4), None);
+        assert_eq!(preedit_highlight_range("", 0, 0), None);
+    }
+
+    #[test]
+    fn candidate_palette_maps_every_optional_role_override() {
+        let mut theme = resolved("ink");
+        theme.selection = SelectionStyle::Outline;
+        let defaults = CandidatePalette::from_theme(&theme);
+        assert_eq!(defaults.preedit_text, colorref(theme.spec.palette.text));
+        assert_eq!(
+            defaults.selected_candidate_text,
+            colorref(theme.spec.palette.accent)
+        );
+        assert_eq!(defaults.selected_label, colorref(theme.spec.palette.accent));
+        assert_eq!(defaults.comment, colorref(theme.spec.palette.secondary));
+
+        let colors = [
+            Rgb::new(1, 2, 3),
+            Rgb::new(4, 5, 6),
+            Rgb::new(7, 8, 9),
+            Rgb::new(10, 11, 12),
+            Rgb::new(13, 14, 15),
+            Rgb::new(16, 17, 18),
+            Rgb::new(19, 20, 21),
+            Rgb::new(22, 23, 24),
+            Rgb::new(25, 26, 27),
+            Rgb::new(28, 29, 30),
+            Rgb::new(31, 32, 33),
+            Rgb::new(34, 35, 36),
+            Rgb::new(37, 38, 39),
+        ];
+        theme.spec.roles.preedit_text = Some(colors[0]);
+        theme.spec.roles.preedit_highlight_text = Some(colors[1]);
+        theme.spec.roles.preedit_highlight_background = Some(colors[2]);
+        theme.spec.roles.candidate_text = Some(colors[3]);
+        theme.spec.roles.label = Some(colors[4]);
+        theme.spec.roles.comment = Some(colors[5]);
+        theme.spec.roles.selected_candidate_text = Some(colors[6]);
+        theme.spec.roles.selected_label = Some(colors[7]);
+        theme.spec.roles.selected_comment = Some(colors[8]);
+        theme.spec.roles.selection_border = Some(colors[9]);
+        theme.spec.roles.selection_mark = Some(colors[10]);
+        theme.spec.roles.previous_page = Some(colors[11]);
+        theme.spec.roles.next_page = Some(colors[12]);
+        let actual = CandidatePalette::from_theme(&theme);
+        for (expected, observed) in colors.iter().zip([
+            actual.preedit_text,
+            actual.preedit_highlight_text,
+            actual.preedit_highlight_background,
+            actual.candidate_text,
+            actual.label,
+            actual.comment,
+            actual.selected_candidate_text,
+            actual.selected_label,
+            actual.selected_comment,
+            actual.selection_border,
+            actual.selection_mark,
+            actual.previous_page,
+            actual.next_page,
+        ]) {
+            assert_eq!(colorref(*expected), observed);
+        }
     }
 }

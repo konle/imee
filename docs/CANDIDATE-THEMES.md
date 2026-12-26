@@ -6,7 +6,7 @@
 
 | 层 | 结构 | 内容 |
 | --- | --- | --- |
-| 配色 | `ThemePalette` | `bg`、`surface`、`highlight`、`accent`、`on_accent`、`text`、`secondary`、`muted`、`border`、`shadow` |
+| 配色 | `ThemePalette` + 可选 `ThemeRoleColors` | 10 个基础语义色 `bg`、`surface`、`highlight`、`accent`、`on_accent`、`text`、`secondary`、`muted`、`border`、`shadow`；需要时再按角色覆盖文字、选中态、边框、标记与翻页颜色 |
 | 字体 | `ThemeTypography` | 拼音/候选/注释/品牌/序号字号，候选/拼音/注释字重；再叠加全局候选缩放 |
 | 形状 | `ThemeShape` | 面板与单元格圆角、边框宽度、阴影强度、玻璃不透明度、分隔线 |
 | 行为布局 | `ThemeSettings` | 横排/双行/竖排、舒适/紧凑、五种选中态、序号开关、品牌胶囊策略、注释排版、底部提示、分页指示 |
@@ -88,12 +88,34 @@
 ### 高级主题编辑器
 
 - **创建自定义主题**：从当前解析结果复制，生成唯一 `custom-<pair>-N`，自动关闭自动深浅/系统强调色以免覆盖自定义配色。
-- **颜色 Token**：10 个 `#rrggbb` 文本输入及色块；输入无效格式时保留旧值并显示具体颜色名，不写入破损主题。
+- **基础颜色 Token**：10 个 `#rrggbb` 文本输入及色块；输入无效格式时保留旧值并显示具体颜色名，不写入破损主题。
+- **高级角色颜色（可选）**：在基础 10 色下方提供 13 个可选覆盖；留空即继承，不会把动态默认值固化。旧 `.imeetheme.json` 没有 `roles` 字段仍可原样导入，未覆盖时内置主题、选中态与系统强调色的效果不变。
 - **形状与字体 Token**：圆角、边框、玻璃不透明度、候选/拼音/注释字号滑块。
 - **实时可读性检查**：WCAG 对比度提示正文 <4.5:1、次要文字 <3:1、强调色过淡。
 - **导入/导出**：`.imeetheme.json` 使用漂亮打印的 `ThemeSpec`；导入校验 `schema_version=1`、非空 id/name、背景与正文不能同色，自动重命名冲突，加入“我的主题”并应用。
 - **移除/恢复默认**：移除自定义主题回到对应深浅内置主题；恢复默认外观重置为宣纸（自动深浅默认开启）。
 - 所有滑块/编辑即时持久化并广播给候选宿主。
+
+### 高级角色颜色与预编辑高亮
+
+基础 Token 保持精简，特殊主题可按需覆盖 `ThemeSpec.roles`（`ThemeRoleColors`）。缺省解析由 `ThemeRoleColors::resolve` 统一完成，原生 GDI 与 Rune 预览都消费同一份 `ResolvedRoleColors`：
+
+| 角色 | 覆盖字段 | 留空时的默认来源 |
+| --- | --- | --- |
+| 预编辑正文 | `preedit_text` | `text` |
+| 预编辑高亮文字 / 高亮底 | `preedit_highlight_text` / `preedit_highlight_background` | `on_accent` / `accent` |
+| 普通候选正文 | `candidate_text` | `text` |
+| 未选中序号 / 注释 | `label` / `comment` | 均为 `secondary` |
+| 选中候选文字 | `selected_candidate_text` | Outline、Minimal 用 `accent`；Fill、LeftBar、Underline 用 `text` |
+| 选中序号 / 注释 | `selected_label` / `selected_comment` | 均为 `accent` |
+| 选中边框 / 选中标记 | `selection_border` / `selection_mark` | 均为 `accent` |
+| 可用上一页 / 下一页箭头 | `previous_page` / `next_page` | 均为 `accent`；不可用时仍为 `muted` |
+
+- librime 的 `CompositionInfo.sel_start..sel_end` 是 UTF-8 字节范围，对应有效预编辑的最后一段高亮区域。原生宿主在同一行按前缀、高亮段、后缀分别测量并绘制，高亮底使用主题圆角与 `preedit_highlight_background`，文字使用 `preedit_highlight_text`；范围为空、越界或不在字符边界时退回普通绘制。
+- 选中边框用于 Outline；选中标记用于 LeftBar 的色条与 Underline 的下划线。Fill 继续只画选中底，Minimal 继续依靠强调文字与字重。
+- 跟随 Windows 强调色仍更新 `accent` 与 `on_accent`；未显式覆盖的角色会随之变化，显式覆盖则保持作者指定颜色。高对比模式仍整体切换到 `daylight_hc`。
+- 高级编辑器对显式覆盖做主要配对的可读性提示：预编辑高亮文字/高亮底、普通正文/背景、选中文字/选中底或背景、标签、注释、边框、标记与箭头。未显式覆盖的角色不产生额外提示。
+- `ThemeSpec.roles` 为空时不会写入导出 JSON；带覆盖的主题可往返序列化。`shadow` 是保留的基础字段，目前原生窗口阴影仍由 `shape.shadow_strength` 决定，不提供各状态的独立阴影颜色。
 
 ## 背景与质感（图片 / 壁纸 / 毛玻璃）
 
@@ -117,22 +139,9 @@
 - 纯主题 JSON：若引用图片但本机没有对应资源，明确报错而不是静默丢掉背景；不含图片的主题照常导入。
 - 导入冲突自动生成唯一 `custom-*` id；恶意路径如 `../evil.png` 不可能作为资源名（只接受单层安全文件名）。
 
-### 背景实拍
+### 界面验证说明
 
-- [Rune 设置页 · 本地图片背景预览](assets/candidate-themes/settings-background-preview.png)：可见“背景与质感”面板、托管文件名、适配/贡献/模糊/蒙层/可读性控制和实际合成在候选预览下层的渐变背景；分页左下、提示右下与真实候选一致。
-- [原生候选 · 自定义图片 Cover](assets/candidate-themes/smoke-background-image-cover.png)：逐像素最差对比度蒙层后，深蓝条纹区域上的文字和标签仍清晰可读。
-- [原生候选 · 当前桌面壁纸 Cover + 模糊](assets/candidate-themes/smoke-background-wallpaper-cover.png)。
-- [原生候选 · 柔光玻璃（模糊壁纸样本，不透明、无双曝）](assets/candidate-themes/smoke-background-frosted.png)。
-- [原生候选 · 减透明环境自动实色降级](assets/candidate-themes/smoke-background-frosted-reduced.png)。
-
-### 已完成的视觉冒烟
-
-- Rune 无窗口确定性快照（1280 宽）：[主题画廊与实时预览](assets/candidate-themes/settings-theme-center.png)。15 套主题色卡都带主题自身背景上的“1. 万象”样例，深色主题近白文字不再直接画在浅色卡片上而显得空白。
-- Rune 自定义编辑态快照（1280 宽）：[高级主题编辑器](assets/candidate-themes/custom-editor.png)。可见已持久化的自定义主题、10 个颜色字段、实时预览（双行/紧凑/Outline 选中/Inline 注释/底部提示与分页）及圆角/边框/字号滑块。
-- 原生 GDI 宿主实窗截图：
-  - [宣纸 · 双行 · Outline · Inline 注释](assets/candidate-themes/smoke-ink-tworow.png)（384×186）
-  - [像素夜 · 竖排 · LeftBar · 隐藏序号/品牌 · Below 注释 · 第 2 页](assets/candidate-themes/smoke-pixel-vertical.png)（146×416）
-  - [柔光玻璃 · 紧凑 · Minimal · 操作提示](assets/candidate-themes/smoke-frosted-compact.png)（418×116）
+本仓库只保留实现说明和自动化验证，不附带本机界面截图。背景合成、主题预览和原生候选窗的验证应通过自动化测试及隔离数据目录下的临时实窗检查完成，不把临时截图或机器相关路径写入仓库。
 
 ## 验证与人工验收
 

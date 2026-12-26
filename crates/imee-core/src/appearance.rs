@@ -396,6 +396,94 @@ pub struct ThemePalette {
     pub shadow: Rgb,
 }
 
+/// Optional per-role overrides for themes that want finer control than the ten
+/// semantic base tokens. Every field is absent by default, so older exported
+/// themes and all curated built-ins keep their existing appearance and dynamic
+/// fallbacks (selection style, Windows accent, high contrast).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ThemeRoleColors {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preedit_text: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preedit_highlight_text: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preedit_highlight_background: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_text: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_candidate_text: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_label: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_comment: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_border: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_mark: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_page: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<Rgb>,
+}
+
+impl ThemeRoleColors {
+    /// Whether no role is overridden and the whole layer can be omitted from
+    /// exported theme JSON.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Resolve optional overrides against the effective base palette. `None`
+    /// means "follow the semantic token", never "transparent" or "draw black".
+    pub fn resolve(&self, p: &ThemePalette, selection: SelectionStyle) -> ResolvedRoleColors {
+        let selected_candidate_text = match selection {
+            SelectionStyle::Outline | SelectionStyle::Minimal => p.accent,
+            SelectionStyle::Fill | SelectionStyle::LeftBar | SelectionStyle::Underline => p.text,
+        };
+        ResolvedRoleColors {
+            preedit_text: self.preedit_text.unwrap_or(p.text),
+            preedit_highlight_text: self.preedit_highlight_text.unwrap_or(p.on_accent),
+            preedit_highlight_background: self.preedit_highlight_background.unwrap_or(p.accent),
+            candidate_text: self.candidate_text.unwrap_or(p.text),
+            label: self.label.unwrap_or(p.secondary),
+            comment: self.comment.unwrap_or(p.secondary),
+            selected_candidate_text: self
+                .selected_candidate_text
+                .unwrap_or(selected_candidate_text),
+            selected_label: self.selected_label.unwrap_or(p.accent),
+            selected_comment: self.selected_comment.unwrap_or(p.accent),
+            selection_border: self.selection_border.unwrap_or(p.accent),
+            selection_mark: self.selection_mark.unwrap_or(p.accent),
+            previous_page: self.previous_page.unwrap_or(p.accent),
+            next_page: self.next_page.unwrap_or(p.accent),
+        }
+    }
+}
+
+/// Paint-ready role colours after applying optional overrides and fallbacks.
+/// Shared by the native GDI host and the Rune preview so both stay identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedRoleColors {
+    pub preedit_text: Rgb,
+    pub preedit_highlight_text: Rgb,
+    pub preedit_highlight_background: Rgb,
+    pub candidate_text: Rgb,
+    pub label: Rgb,
+    pub comment: Rgb,
+    pub selected_candidate_text: Rgb,
+    pub selected_label: Rgb,
+    pub selected_comment: Rgb,
+    pub selection_border: Rgb,
+    pub selection_mark: Rgb,
+    pub previous_page: Rgb,
+    pub next_page: Rgb,
+}
+
 /// Layer 3: shape and material. Pixel themes set radii/border to hard values;
 /// glass themes use backdrop opacity, which the host disables on RDP or when
 /// the user asks for reduced transparency.
@@ -435,6 +523,9 @@ pub struct ThemeSpec {
     pub dark: bool,
     pub style: ThemeStyle,
     pub palette: ThemePalette,
+    /// Fine-grained optional role colours. Missing/empty = semantic defaults.
+    #[serde(default, skip_serializing_if = "ThemeRoleColors::is_empty")]
+    pub roles: ThemeRoleColors,
     pub shape: ThemeShape,
     pub typography: ThemeTypography,
     /// Optional background material; absent in older exported themes = solid.
@@ -443,6 +534,11 @@ pub struct ThemeSpec {
 }
 
 impl ThemeSpec {
+    /// Effective role colours for the selected highlight style.
+    pub fn role_colors(&self, selection: SelectionStyle) -> ResolvedRoleColors {
+        self.roles.resolve(&self.palette, selection)
+    }
+
     /// Clamp every numeric token to a renderable range. Invalid imported files
     /// fail on enum/JSON structure; out-of-range numbers degrade predictably
     /// instead of making the candidate window invisible.
@@ -486,6 +582,76 @@ impl ThemeSpec {
         }
         if p.accent.contrast(p.bg) < 2.5 && p.accent.contrast(p.highlight) < 2.5 {
             warnings.push("强调色在背景/选中底上都偏淡".into());
+        }
+        warnings.extend(self.role_contrast_warnings());
+        warnings
+    }
+
+    /// Only explicit role overrides are warned about: built-in themes and old
+    /// custom themes inherit already-validated base tokens and stay quiet.
+    fn role_contrast_warnings(&self) -> Vec<String> {
+        let p = &self.palette;
+        let r = &self.roles;
+        let mut warnings = Vec::new();
+        if let Some(color) = r.preedit_text {
+            let ratio = color.contrast(p.bg);
+            if ratio < 3.0 {
+                warnings.push(format!("预编辑文字与背景对比度 {ratio:.1}:1，低于 3:1"));
+            }
+        }
+        if r.preedit_highlight_text.is_some() || r.preedit_highlight_background.is_some() {
+            let fg = r.preedit_highlight_text.unwrap_or(p.on_accent);
+            let bg = r.preedit_highlight_background.unwrap_or(p.accent);
+            let ratio = fg.contrast(bg);
+            if ratio < 4.5 {
+                warnings.push(format!(
+                    "预编辑高亮文字与高亮底对比度 {ratio:.1}:1，低于 4.5:1"
+                ));
+            }
+        }
+        if let Some(color) = r.candidate_text {
+            let ratio = color.contrast(p.bg);
+            if ratio < 4.5 {
+                warnings.push(format!("候选正文与背景对比度 {ratio:.1}:1，低于 4.5:1"));
+            }
+        }
+        if let Some(color) = r.label {
+            let ratio = color.contrast(p.bg);
+            if ratio < 3.0 {
+                warnings.push(format!("未选中序号与背景对比度 {ratio:.1}:1，低于 3:1"));
+            }
+        }
+        if let Some(color) = r.comment {
+            let ratio = color.contrast(p.bg);
+            if ratio < 3.0 {
+                warnings.push(format!("未选中注释与背景对比度 {ratio:.1}:1，低于 3:1"));
+            }
+        }
+        if let Some(color) = r.selected_candidate_text {
+            let ratio = color.contrast(p.highlight).max(color.contrast(p.bg));
+            if ratio < 3.0 {
+                warnings.push("选中候选文字在选中底/背景上对比度均偏淡".into());
+            }
+        }
+        for (label, color) in [
+            ("选中序号", r.selected_label),
+            ("选中注释", r.selected_comment),
+            ("选中边框", r.selection_border),
+            ("选中标记", r.selection_mark),
+        ] {
+            if let Some(color) = color {
+                if color.contrast(p.highlight).max(color.contrast(p.bg)) < 2.5 {
+                    warnings.push(format!("{label}在选中底/背景上均偏淡"));
+                }
+            }
+        }
+        for (label, color) in [("上一页箭头", r.previous_page), ("下一页箭头", r.next_page)]
+        {
+            if let Some(color) = color {
+                if color.contrast(p.bg) < 2.5 {
+                    warnings.push(format!("{label}与背景对比度偏低"));
+                }
+            }
         }
         warnings
     }
@@ -663,6 +829,11 @@ impl ResolvedTheme {
     pub fn glass_active(&self) -> bool {
         self.spec.style == ThemeStyle::Glass && self.transparency_allowed
     }
+
+    /// Final role colours consumed by every paint surface.
+    pub fn role_colors(&self) -> ResolvedRoleColors {
+        self.spec.role_colors(self.selection)
+    }
 }
 
 /// Effective background after system policy and asset availability checks.
@@ -796,6 +967,7 @@ fn theme(
             border: rgb(border),
             shadow: rgb(shadow),
         },
+        roles: ThemeRoleColors::default(),
         shape: ThemeShape {
             radius: if pixel {
                 0.0
@@ -1555,6 +1727,105 @@ mod tests {
         let mut unreadable = candidate.clone();
         unreadable.palette.text = unreadable.palette.bg;
         assert!(unreadable.validate_import().is_err());
+    }
+
+    #[test]
+    fn role_colors_fall_back_to_semantic_tokens_per_selection_style() {
+        let spec = builtin_themes()
+            .into_iter()
+            .find(|t| t.id == "ink")
+            .unwrap();
+        let p = &spec.palette;
+        assert!(spec.roles.is_empty());
+        let fill = spec.role_colors(SelectionStyle::Fill);
+        assert_eq!(fill.preedit_text, p.text);
+        assert_eq!(fill.preedit_highlight_text, p.on_accent);
+        assert_eq!(fill.preedit_highlight_background, p.accent);
+        assert_eq!(fill.candidate_text, p.text);
+        assert_eq!(fill.label, p.secondary);
+        assert_eq!(fill.comment, p.secondary);
+        assert_eq!(fill.selected_candidate_text, p.text);
+        assert_eq!(fill.selected_label, p.accent);
+        assert_eq!(fill.selected_comment, p.accent);
+        assert_eq!(fill.selection_border, p.accent);
+        assert_eq!(fill.selection_mark, p.accent);
+        assert_eq!(fill.previous_page, p.accent);
+        assert_eq!(fill.next_page, p.accent);
+        assert_eq!(
+            spec.role_colors(SelectionStyle::Outline)
+                .selected_candidate_text,
+            p.accent
+        );
+        assert_eq!(
+            spec.role_colors(SelectionStyle::Minimal)
+                .selected_candidate_text,
+            p.accent
+        );
+        assert_eq!(
+            spec.role_colors(SelectionStyle::LeftBar)
+                .selected_candidate_text,
+            p.text
+        );
+
+        let overridden = spec.roles.resolve(p, SelectionStyle::Fill);
+        let mut roles = spec.roles.clone();
+        roles.selected_candidate_text = Some(Rgb::new(1, 2, 3));
+        let outline = roles.resolve(p, SelectionStyle::Outline);
+        assert_eq!(outline.selected_candidate_text, Rgb::new(1, 2, 3));
+        assert_eq!(outline.selected_label, overridden.selected_label);
+        assert_eq!(outline.candidate_text, p.text);
+        assert_eq!(
+            spec.role_colors(SelectionStyle::Outline)
+                .selected_candidate_text,
+            p.accent
+        );
+    }
+
+    #[test]
+    fn role_overrides_round_trip_and_legacy_theme_json_stays_compatible() {
+        let mut custom = builtin_themes()
+            .into_iter()
+            .find(|t| t.id == "porcelain")
+            .unwrap();
+        custom.id = "custom-porcelain-7".into();
+        let plain = serde_json::to_string(&custom).unwrap();
+        assert!(!plain.contains("\"roles\""));
+
+        custom.roles.label = Some(Rgb::new(10, 20, 30));
+        custom.roles.previous_page = Some(Rgb::new(11, 21, 31));
+        let encoded = serde_json::to_string(&custom).unwrap();
+        assert!(encoded.contains("\"roles\""));
+        assert!(encoded.contains("\"label\""));
+        assert!(encoded.contains("\"previous_page\""));
+        assert!(!encoded.contains("\"comment\""));
+        let decoded: ThemeSpec = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+        assert_eq!(decoded.roles.label, Some(Rgb::new(10, 20, 30)));
+
+        // Old exports had no `roles` member at all and must remain importable.
+        let mut legacy = serde_json::to_value(&custom).unwrap();
+        legacy.as_object_mut().unwrap().remove("roles");
+        let old: ThemeSpec = serde_json::from_value(legacy).unwrap();
+        assert!(old.roles.is_empty());
+        assert!(old.validate_import().is_ok());
+    }
+
+    #[test]
+    fn explicit_role_overrides_get_readability_warnings() {
+        let mut custom = builtin_themes()
+            .into_iter()
+            .find(|t| t.id == "midnight")
+            .unwrap();
+        custom.id = "custom-midnight-1".into();
+        assert!(custom.contrast_warnings().is_empty());
+        custom.roles.comment = Some(custom.palette.bg);
+        custom.roles.preedit_highlight_text = Some(custom.palette.bg);
+        custom.roles.preedit_highlight_background = Some(custom.palette.bg);
+        custom.roles.selected_comment = Some(custom.palette.bg);
+        let warnings = custom.contrast_warnings();
+        assert!(warnings.iter().any(|w| w.contains("未选中注释")));
+        assert!(warnings.iter().any(|w| w.contains("预编辑高亮文字")));
+        assert!(warnings.iter().any(|w| w.contains("选中注释")));
     }
 
     #[cfg(windows)]
