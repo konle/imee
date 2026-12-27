@@ -58,13 +58,34 @@ pub struct RenderState {
     /// host-owned peers without requiring the shim to know new fields.
     #[serde(default)]
     pub appearance_owner: u32,
+    /// Additive capability request. When true the renderer paints the
+    /// candidate frame into shared memory and emits `HostEvent::PresenterFrame`
+    /// instead of showing its own desktop window. Older renderers ignore this
+    /// field and stay on the existing external-window path.
+    #[serde(default)]
+    pub presenter: bool,
     pub protocol: u32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenterPointerButton {
+    Left,
+    Right,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HostCommand {
     Render(RenderState),
+    /// Semantic pointer event from the TSF-owned presenter. Coordinates are
+    /// client pixels relative to the presenter frame; the renderer remains
+    /// the only owner of candidate hit testing and menu policy.
+    PresenterPointer {
+        x: i32,
+        y: i32,
+        button: PresenterPointerButton,
+    },
     /// Settings-owned candidate preview. It is never sent by the TSF shim:
     /// the GUI supplies an ephemeral draft appearance, neutral sample snapshot
     /// and a physical-pixel dock rectangle. The renderer feeds it through the
@@ -122,6 +143,19 @@ pub enum HostEvent {
         clipped: bool,
         timed_out: bool,
     },
+    /// Complete candidate frame ready in the named shared section. The TSF
+    /// receiver copies the pixels before handing a displayable frame to its
+    /// minimal presenter window.
+    PresenterFrame {
+        mapping: String,
+        slot: u32,
+        seq: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        radius: i32,
+    },
 }
 
 /// Protocol envelope version is deliberately additive: both sides ignore
@@ -177,6 +211,7 @@ mod tests {
             candidate_font: None,
             candidate_font_path: None,
             appearance_owner: 2,
+            presenter: false,
             protocol: RENDER_PROTOCOL,
         }
     }
@@ -219,6 +254,51 @@ mod tests {
         let decoded: RenderState = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded.caret_evidence, Some(evidence));
         assert_eq!(decoded.caret.unwrap().bottom, 44);
+    }
+
+    #[test]
+    fn presenter_fields_and_events_are_additive_v1_extensions() {
+        let mut value = serde_json::to_value(frame(None)).unwrap();
+        value.as_object_mut().unwrap().remove("presenter");
+        let legacy: RenderState = serde_json::from_str(&value.to_string()).unwrap();
+        assert!(!legacy.presenter);
+
+        let event = HostEvent::PresenterFrame {
+            mapping: "Local\\ImeeHostFrame-test".into(),
+            slot: 1,
+            seq: 9,
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 80,
+            radius: 11,
+        };
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(wire.contains("\"event\":\"presenter_frame\""));
+        let decoded: HostEvent = serde_json::from_str(&wire).unwrap();
+        assert!(matches!(
+            decoded,
+            HostEvent::PresenterFrame {
+                slot: 1,
+                seq: 9,
+                width: 300,
+                height: 80,
+                ..
+            }
+        ));
+
+        let command: HostCommand = serde_json::from_str(
+            r#"{"op":"presenter_pointer","x":44,"y":17,"button":"left"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            HostCommand::PresenterPointer {
+                x: 44,
+                y: 17,
+                button: PresenterPointerButton::Left
+            }
+        ));
     }
 
     #[test]

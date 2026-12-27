@@ -29,6 +29,8 @@ pub mod render_protocol;
 pub mod rime;
 pub mod runtime;
 mod secrets;
+#[cfg(windows)]
+pub mod shared_frame;
 pub mod text_commit;
 #[cfg(windows)]
 pub mod tsf_install;

@@ -12,7 +12,8 @@ use imee_core::ipc::{PipeEndpoint, connect_pipe};
 use imee_core::menu_hotkey::{MenuHotkey, parse_menu_hotkey};
 use imee_core::protocol::{EngineSnapshot, KeyOutcome, MenuAction, MenuModel, Request, Response};
 use imee_core::render_protocol::{
-    CaretEvidence, HostCommand, HostEvent, MenuHitMsg, RENDER_PROTOCOL, RenderState, UiRect,
+    CaretEvidence, HostCommand, HostEvent, MenuHitMsg, PresenterPointerButton, RENDER_PROTOCOL,
+    RenderState, UiRect,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsString, c_void};
@@ -40,7 +41,7 @@ use windows::Win32::UI::TextServices::{
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
     ITfThreadMgrEventSink_Impl, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONVERSIONMODE_ALPHANUMERIC,
     TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE, TF_DEFAULT_SELECTION,
-    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_SELECTION,
+    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_SELECTION, TF_TMF_IMMERSIVEMODE,
 };
 use windows::core::{
     GUID, HRESULT, IUnknown, Interface, PCWSTR, Result as WinResult, VARIANT, implement,
@@ -150,6 +151,10 @@ pub struct Inner {
     /// composition band. Ordinary desktop hosts keep using the external
     /// renderer; see `native_ui` for the TSF contract that decides this.
     native_ui: Option<crate::native_ui::NativeUi>,
+    /// Minimal host-owned popup used only when the TSF host is immersive or
+    /// AppContainer-restricted and still asks the TIP to draw its own UI.
+    presenter: crate::presenter::Presenter,
+    host_owned_ui: bool,
     /// Native Windows input-indicator/language-bar item, owned for this TIP
     /// activation only. Shell callbacks read shared state without re-entering.
     langbar: Option<LangBarBinding>,
@@ -203,6 +208,8 @@ impl Inner {
                 host_retry_at: None,
                 host_failures: 0,
                 native_ui: None,
+                presenter: crate::presenter::Presenter::new(),
+                host_owned_ui: false,
                 langbar: None,
                 context_active: false,
                 pending_down: false,
@@ -405,6 +412,7 @@ impl Inner {
             // pipe and retry with bounded backoff so one failed launch cannot
             // permanently disable rendering for the rest of the host process.
             self.host = None;
+            self.presenter.hide();
             self.schedule_host_retry();
         }
         ok
@@ -436,6 +444,9 @@ impl Inner {
             // renderer reloads its global appearance and fonts on its own;
             // these legacy typed values are kept frozen for rolling upgrades.
             appearance_owner: APPEARANCE_OWNER_RENDERER,
+            // The status menu stays on the external helper for now; only the
+            // candidate surface needs the host-owned immersive presenter.
+            presenter: self.host_owned_ui && self.menu.is_none(),
             protocol: RENDER_PROTOCOL,
         }
     }
@@ -464,12 +475,57 @@ impl Inner {
     }
 
     fn hide_candidates(&mut self) {
+        self.presenter.hide();
         if let Some(native) = self.native_ui.as_mut() {
             native.end();
         }
         if self.host.is_some() {
             let _ = self.send_host(&HostCommand::HideCandidate);
         }
+    }
+
+    fn active_view_wnd(&self) -> Option<HWND> {
+        let context = self.context.clone().or_else(|| {
+            self.thread_mgr
+                .as_ref()
+                .and_then(|tm| unsafe { tm.GetFocus().ok() })
+                .and_then(|dim| unsafe { dim.GetTop().ok() })
+        })?;
+        let view = unsafe { context.GetActiveView().ok()? };
+        let wnd = unsafe { view.GetWnd().ok()? };
+        (!wnd.0.is_null()).then_some(wnd)
+    }
+
+    pub(crate) fn on_presenter_frame(&mut self, frame: crate::presenter::Frame) {
+        if !self.active || !self.host_owned_ui {
+            return;
+        }
+        let Some(owner) = crate::presenter::resolve_host_owner(self.active_view_wnd()) else {
+            log_line(&self.paths, "presenter frame skipped: no same-process host owner");
+            return;
+        };
+        let weak = self.weak_self.clone();
+        let size = (frame.width, frame.height);
+        if !self.presenter.show(owner, frame, &weak) {
+            log_line(
+                &self.paths,
+                &format!(
+                    "presenter show failed owner=0x{:x} size={}x{}",
+                    owner.0 as usize,
+                    size.0,
+                    size.1
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn forward_presenter_pointer(&mut self, x: i32, y: i32, right: bool) {
+        let button = if right {
+            PresenterPointerButton::Right
+        } else {
+            PresenterPointerButton::Left
+        };
+        let _ = self.send_host(&HostCommand::PresenterPointer { x, y, button });
     }
 
     /// Publish the real Rime candidate page through TSF. A host that owns the
@@ -544,6 +600,7 @@ impl Inner {
             HostEvent::HostUnavailable { reason } => {
                 log_line(&self.paths, &format!("ui host unavailable: {reason}"));
                 self.host = None;
+                self.presenter.hide();
                 self.schedule_host_retry();
             }
             HostEvent::VoiceError { message } => {
@@ -551,6 +608,11 @@ impl Inner {
                     &self.paths,
                     &format!("offline voice unavailable: {message}"),
                 );
+            }
+            HostEvent::PresenterFrame { .. } => {
+                // The renderer event reader copies shared frames and posts
+                // them as ReceiverEvent::PresenterFrame; this wire form is
+                // never delivered directly to Inner.
             }
             HostEvent::CaretProbeResult {
                 request,
@@ -675,7 +737,12 @@ impl Inner {
         }
     }
 
-    pub fn activate(&mut self, thread_mgr: Option<&ITfThreadMgr>, tid: u32) -> WinResult<()> {
+    pub fn activate(
+        &mut self,
+        thread_mgr: Option<&ITfThreadMgr>,
+        tid: u32,
+        activation_flags: u32,
+    ) -> WinResult<()> {
         let Some(tm) = thread_mgr else {
             log_line(&self.paths, "activate failed: ThreadMgr is null");
             return Err(windows::core::Error::from(HRESULT(-2147467259)));
@@ -687,8 +754,11 @@ impl Inner {
         self.advance_caret_context();
         self.thread_mgr = Some(tm.clone());
         self.client_id = tid;
+        let active_flags = crate::presenter::active_flags(tm);
+        let app_container = crate::presenter::process_is_app_container();
         self.active = true;
         self.context = unsafe { tm.GetFocus().ok().and_then(|dim| dim.GetTop().ok()) };
+        self.host_owned_ui = active_flags & TF_TMF_IMMERSIVEMODE != 0 || app_container;
         self.commit_sink = crate::commit_sink::CommitSinkWindow::spawn(self.weak_self.clone());
         if self.commit_sink.is_none() {
             log_line(&self.paths, "commit sink window unavailable");
@@ -770,7 +840,12 @@ impl Inner {
         self.refresh_indicator();
         log_line(
             &self.paths,
-            &format!("activated tid={tid} palette={}", self.settings.palette),
+            &format!(
+                "activated tid={tid} pid={} palette={} activationFlags=0x{activation_flags:x} activeFlags=0x{active_flags:x} appContainer={app_container} hostPresenter={}",
+                std::process::id(),
+                self.settings.palette,
+                self.host_owned_ui
+            ),
         );
         Ok(())
     }
@@ -781,6 +856,8 @@ impl Inner {
         }
         self.close_menu_silent();
         self.hide_candidates();
+        self.presenter.destroy();
+        self.host_owned_ui = false;
         self.commit_sink = None;
         self.native_ui = None;
         if let Some(binding) = self.langbar.take() {
@@ -830,6 +907,7 @@ impl Inner {
     pub fn on_thread_focus_changed(&mut self, focus: Option<&ITfContext>) {
         self.context = focus.cloned();
         self.advance_caret_context();
+        self.presenter.hide();
         if focus.is_none() {
             self.close_menu_silent();
             self.cancel_composition();
@@ -997,8 +1075,9 @@ impl Inner {
         if show {
             if self.publish_native_candidates() {
                 // The host drew candidates in its own band. Hide any external
-                // helper frame left from an earlier host mode without ending
-                // the native element we just published.
+                // helper frame or TSF presenter left from an earlier mode
+                // without ending the native element we just published.
+                self.presenter.hide();
                 if self.host.is_some() {
                     let _ = self.send_host(&HostCommand::HideCandidate);
                 }
@@ -1581,7 +1660,7 @@ impl TextService {
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> WinResult<()> {
-        self.inner.borrow_mut().activate(ptim, tid)
+        self.inner.borrow_mut().activate(ptim, tid, 0)
     }
     fn Deactivate(&self) -> WinResult<()> {
         self.inner.borrow_mut().deactivate()
@@ -1589,8 +1668,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 }
 
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
-    fn ActivateEx(&self, ptim: Option<&ITfThreadMgr>, tid: u32, _dwflags: u32) -> WinResult<()> {
-        self.inner.borrow_mut().activate(ptim, tid)
+    fn ActivateEx(&self, ptim: Option<&ITfThreadMgr>, tid: u32, dwflags: u32) -> WinResult<()> {
+        self.inner.borrow_mut().activate(ptim, tid, dwflags)
     }
 }
 

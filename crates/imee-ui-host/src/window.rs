@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
     CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
     GetStockObject, GetTextExtentPoint32W, HALFTONE, HDC, HFONT, HGDIOBJ, HRGN, InvalidateRect,
     NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SRCCOPY, SaveDC,
@@ -1672,6 +1672,65 @@ unsafe extern "system" fn menu_proc(
     }
 }
 
+unsafe fn paint_surface(inner: &UiState, dc: HDC, w: i32, h: i32, is_menu: bool) {
+    unsafe {
+        // Candidate background/border follow the resolved shape tokens
+        // (radius, border width); the status menu keeps its 10px radius and 1px
+        // edge but uses the same resolved palette.
+        let (pal, radius, border_w) = if is_menu {
+            (inner.palette, MENU_RADIUS, 1)
+        } else {
+            let metrics = candidate_metrics(&inner.theme, inner.candidate_scale);
+            (inner.palette, metrics.panel_radius, metrics.border_w)
+        };
+        let inner_radius = if is_menu {
+            MENU_RADIUS
+        } else {
+            (radius - border_w).max(0)
+        };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        if border_w > 0 {
+            fill_solid(dc, rc, pal.border);
+            fill_round(
+                dc,
+                RECT {
+                    left: border_w,
+                    top: border_w,
+                    right: (w - border_w).max(border_w + 1),
+                    bottom: (h - border_w).max(border_w + 1),
+                },
+                inner_radius,
+                pal.bg,
+            );
+        } else {
+            fill_round(dc, rc, radius, pal.bg);
+        }
+        if !is_menu {
+            // The pre-rendered backdrop already includes opacity, tint and
+            // readability scrim from the shared compositor. Draw it above the
+            // flat theme colour and below every header/candidate/footer item,
+            // clipped to the rounded panel interior so the border stays intact.
+            if let Some(rendered) = inner
+                .candidate_backdrop
+                .as_ref()
+                .and_then(|cache| cache.rendered.as_ref())
+            {
+                paint_backdrop_pixels(dc, rendered, w, h, border_w, inner_radius);
+            }
+        }
+        if is_menu {
+            paint_menu(inner, dc, w, h);
+        } else {
+            paint_candidates(inner, dc, w, h);
+        }
+    }
+}
+
 unsafe fn paint(hwnd: HWND, is_menu: bool) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -1684,72 +1743,25 @@ unsafe fn paint(hwnd: HWND, is_menu: bool) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old = SelectObject(mem, HGDIOBJ(bmp.0));
         let Some(full) = take_weak(hwnd) else {
+            SelectObject(mem, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
             return;
         };
         // A synchronous WM_PAINT can arrive while the owning key handler still
         // holds the RefCell borrow. Leave the region invalid; the message loop
         // will deliver WM_PAINT again once the borrow is released.
-        if full.try_borrow().is_err() {
+        let Ok(inner) = full.try_borrow() else {
             SelectObject(mem, old);
             let _ = DeleteObject(HGDIOBJ(bmp.0));
             let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
             return;
-        }
-        // Candidate background/border follow the resolved shape tokens
-        // (radius, border width); the status menu keeps its 10px radius and 1px
-        // edge but uses the same resolved palette.
-        let (pal, radius, border_w) = {
-            let inner = full.borrow();
-            if is_menu {
-                (inner.palette, MENU_RADIUS, 1)
-            } else {
-                let metrics = candidate_metrics(&inner.theme, inner.candidate_scale);
-                (inner.palette, metrics.panel_radius, metrics.border_w)
-            }
         };
-        let inner_radius = if is_menu {
-            MENU_RADIUS
-        } else {
-            (radius - border_w).max(0)
-        };
-        if border_w > 0 {
-            fill_solid(mem, rc, pal.border);
-            fill_round(
-                mem,
-                RECT {
-                    left: border_w,
-                    top: border_w,
-                    right: (w - border_w).max(border_w + 1),
-                    bottom: (h - border_w).max(border_w + 1),
-                },
-                inner_radius,
-                pal.bg,
-            );
-        } else {
-            fill_round(mem, rc, radius, pal.bg);
-        }
-        if !is_menu {
-            // The pre-rendered backdrop already includes opacity, tint and
-            // readability scrim from the shared compositor. Draw it above the
-            // flat theme colour and below every header/candidate/footer item,
-            // clipped to the rounded panel interior so the border stays intact.
-            let inner = full.borrow();
-            if let Some(rendered) = inner
-                .candidate_backdrop
-                .as_ref()
-                .and_then(|cache| cache.rendered.as_ref())
-            {
-                paint_backdrop_pixels(mem, rendered, w, h, border_w, inner_radius);
-            }
-        }
-        if is_menu {
-            paint_menu(&full, mem, w, h);
-        } else {
-            paint_candidates(&full, mem, w, h);
-        }
+        paint_surface(&inner, mem, w, h, is_menu);
         let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        drop(inner);
         SelectObject(mem, old);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
@@ -2022,23 +2034,15 @@ pub fn layout_candidate(inner: &UiState, dc: HDC, available_width: i32) -> Candi
     }
 }
 
-unsafe fn paint_candidates(full: &Rc<RefCell<UiState>>, dc: HDC, w: i32, h: i32) {
+unsafe fn paint_candidates(inner: &UiState, dc: HDC, w: i32, h: i32) {
     unsafe {
-        let (snap, theme, pal, s, show_comments, layout, fonts) = {
-            let inner = full.borrow();
-            let s = inner.candidate_scale.clamp(0.8, 1.6);
-            let theme = inner.theme.clone();
-            let fonts = Fonts::new_themed(dc, s, inner.candidate_font.as_deref(), &theme);
-            (
-                inner.snapshot.clone(),
-                theme,
-                inner.palette,
-                s,
-                inner.show_comments,
-                inner.candidate_layout.clone(),
-                fonts,
-            )
-        };
+        let s = inner.candidate_scale.clamp(0.8, 1.6);
+        let theme = inner.theme.clone();
+        let pal = inner.palette;
+        let show_comments = inner.show_comments;
+        let layout = inner.candidate_layout.clone();
+        let snap = inner.snapshot.clone();
+        let fonts = Fonts::new_themed(dc, s, inner.candidate_font.as_deref(), &theme);
         let roles = CandidatePalette::from_theme(&theme);
         let metrics = candidate_metrics(&theme, s);
         let divider = theme.spec.shape.divider;
@@ -2527,20 +2531,14 @@ pub fn layout_menu(inner: &UiState, dc: HDC) -> MenuLayout {
     }
 }
 
-unsafe fn paint_menu(full: &Rc<RefCell<UiState>>, dc: HDC, uiw: i32, _h: i32) {
+unsafe fn paint_menu(inner: &UiState, dc: HDC, uiw: i32, _h: i32) {
     unsafe {
-        let (model, layout, pal, s, selected, fonts) = {
-            let inner = full.borrow();
-            let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05);
-            (
-                inner.menu.clone(),
-                inner.menu_layout.clone(),
-                inner.palette,
-                s,
-                inner.menu_selected,
-                Fonts::new(dc, s * 1.06, inner.candidate_font.as_deref()),
-            )
-        };
+        let s = inner.candidate_scale.clamp(0.85, 1.25).min(1.05);
+        let model = inner.menu.clone();
+        let layout = inner.menu_layout.clone();
+        let pal = inner.palette;
+        let selected = inner.menu_selected;
+        let fonts = Fonts::new(dc, s * 1.06, inner.candidate_font.as_deref());
         let Some(model) = model else {
             fonts.delete();
             return;
@@ -3187,6 +3185,90 @@ fn place_preview_in_dock(dock: RECT, w: i32, h: i32, work: RECT) -> (i32, i32) {
     let max_y = (work.bottom - h - 8).max(min_y);
     y = y.clamp(min_y, max_y);
     (x, y)
+}
+
+/// Paint the exact same candidate layout into a top-down 32-bpp DIB for the
+/// TSF-owned presenter. Layout, anchor policy, theme and GDI painting remain
+/// in this disposable renderer; TSF receives only geometry and pixels.
+pub struct PresenterFrame {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub radius: i32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn render_candidate_frame(inner: &mut UiState) -> Option<PresenterFrame> {
+    let s = inner.candidate_scale.clamp(0.8, 1.6);
+    let radius = candidate_metrics(&inner.theme, s).panel_radius;
+    let caret = inner.caret_rect();
+    let anchor = (caret.left, caret.bottom);
+    let work = work_area_for(anchor, (0, 0));
+    let available_width = (work.right - work.left - 16).max(240);
+    let null_hwnd = HWND(ptr::null_mut());
+    let screen = unsafe { GetDC(null_hwnd) };
+    let layout = layout_candidate(inner, screen, available_width);
+    unsafe {
+        ReleaseDC(null_hwnd, screen);
+    }
+    if layout.width <= 0 || layout.height <= 0 {
+        return None;
+    }
+    inner.candidate_layout = layout.clone();
+    refresh_candidate_backdrop(inner, layout.width, layout.height, s);
+    let (x, y) = if let Some(dock) = inner.preview_dock {
+        place_preview_in_dock(dock, layout.width, layout.height, work)
+    } else {
+        clamp_to_work(anchor, 6, layout.width, layout.height)
+    };
+    let width = layout.width;
+    let height = layout.height;
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = width;
+    // Negative height keeps the DIB top-down so the TSF presenter can pass
+    // the copied bytes straight to StretchDIBits.
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut c_void = ptr::null_mut();
+    let screen = unsafe { GetDC(null_hwnd) };
+    let mem = unsafe { CreateCompatibleDC(screen) };
+    let bitmap = match unsafe {
+        CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+    } {
+        Ok(bitmap) if !bits.is_null() => bitmap,
+        _ => {
+            unsafe {
+                let _ = DeleteDC(mem);
+                ReleaseDC(null_hwnd, screen);
+            }
+            return None;
+        }
+    };
+    let old = unsafe { SelectObject(mem, HGDIOBJ(bitmap.0)) };
+    unsafe {
+        paint_surface(inner, mem, width, height, false);
+    }
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mut pixels = vec![0u8; len];
+    unsafe {
+        ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), len);
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem);
+        ReleaseDC(null_hwnd, screen);
+    }
+    Some(PresenterFrame {
+        x,
+        y,
+        width,
+        height,
+        radius,
+        pixels,
+    })
 }
 
 pub fn show_menu_window(inner: &mut UiState) -> bool {

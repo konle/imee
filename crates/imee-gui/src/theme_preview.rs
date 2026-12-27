@@ -197,6 +197,7 @@ impl ThemePreview {
             candidate_font: appearance.candidate_font.clone(),
             candidate_font_path: appearance.candidate_font_path.clone(),
             appearance_owner: 1,
+            presenter: false,
             protocol: RENDER_PROTOCOL,
         };
         render.caret = Some(UiRect {

@@ -9,6 +9,7 @@ mod commit_sink;
 mod keys;
 mod langbar;
 mod native_ui;
+mod presenter;
 mod render_client;
 mod service;
 

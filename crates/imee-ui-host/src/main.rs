@@ -14,7 +14,10 @@ use imee_core::appearance::{
 };
 use imee_core::config::AppPaths;
 use imee_core::protocol::{EngineSnapshot, MenuModel};
-use imee_core::render_protocol::{HostCommand, HostEvent, RENDER_PROTOCOL, RenderState, UiRect};
+use imee_core::render_protocol::{
+    HostCommand, HostEvent, PresenterPointerButton, RENDER_PROTOCOL, RenderState, UiRect,
+};
+use imee_core::shared_frame::{FrameWriter, SHARED_FRAME_SLOTS};
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::mem::size_of;
@@ -202,6 +205,96 @@ fn serve_broker_client(
     Ok(())
 }
 
+pub struct PresenterPublisher {
+    paths: AppPaths,
+    writer: Option<FrameWriter>,
+    seq: u64,
+    logged_frame: bool,
+    logged_failure: bool,
+}
+
+impl PresenterPublisher {
+    pub fn new(paths: AppPaths) -> Self {
+        Self {
+            paths,
+            writer: None,
+            seq: 0,
+            logged_frame: false,
+            logged_failure: false,
+        }
+    }
+
+    fn publish(&mut self, frame: window::PresenterFrame) -> Option<HostEvent> {
+        if frame.width <= 0 || frame.height <= 0 {
+            return None;
+        }
+        if self.writer.is_none() {
+            match FrameWriter::create() {
+                Ok(writer) => {
+                    broker_log(
+                        &self.paths,
+                        &format!("presenter frame mapping created name={}", writer.name()),
+                    );
+                    self.writer = Some(writer);
+                }
+                Err(error) => {
+                    if !self.logged_failure {
+                        broker_log(
+                            &self.paths,
+                            &format!("presenter shared mapping unavailable: {error}"),
+                        );
+                        self.logged_failure = true;
+                    }
+                    return None;
+                }
+            }
+        }
+        let seq = self.seq.wrapping_add(1).max(1);
+        let slot = ((seq - 1) % SHARED_FRAME_SLOTS as u64) as u32;
+        let Some(writer) = self.writer.as_mut() else {
+            return None;
+        };
+        match writer.write(slot, seq, frame.width as u32, frame.height as u32, &frame.pixels) {
+            Ok(()) => {
+                self.seq = seq;
+                if !self.logged_frame {
+                    broker_log(
+                        &self.paths,
+                        &format!(
+                            "presenter frame published size={}x{} at=({}, {}) radius={}",
+                            frame.width, frame.height, frame.x, frame.y, frame.radius
+                        ),
+                    );
+                    self.logged_frame = true;
+                }
+                Some(HostEvent::PresenterFrame {
+                    mapping: writer.name().to_string(),
+                    slot,
+                    seq,
+                    x: frame.x,
+                    y: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                    radius: frame.radius,
+                })
+            }
+            Err(error) => {
+                if !self.logged_failure {
+                    broker_log(
+                        &self.paths,
+                        &format!(
+                            "presenter frame publish failed size={}x{}: {error}",
+                            frame.width, frame.height
+                        ),
+                    );
+                    self.logged_failure = true;
+                }
+                None
+            }
+        }
+    }
+}
+
 pub struct UiState {
     /// Global per-user configuration. This disposable process is the owner of
     /// appearance interpretation; the TSF shim only forwards input/UI facts.
@@ -237,6 +330,8 @@ pub struct UiState {
     pub caret: Option<RECT>,
     pub caret_source: AnchorSource,
     pub anchor_policy: AnchorPolicy,
+    pub presenter: PresenterPublisher,
+    pub presenter_requested: bool,
 }
 
 impl UiState {
@@ -368,6 +463,7 @@ fn apply_with(
     preview: Option<(RuntimeAppearance, RECT)>,
 ) {
     let mut inner = state.borrow_mut();
+    let presenter_requested = render.presenter && preview.is_none();
     let (anchor, anchor_source) = if let Some((_, dock)) = &preview {
         // The GUI already chose the physical-pixel dock. Keep the candidate
         // path below purely renderer-owned; the preview adapter supplies its
@@ -388,6 +484,7 @@ fn apply_with(
     } else {
         inner.preview_dock = None;
     }
+    inner.presenter_requested = presenter_requested;
     inner.snapshot = render.snapshot;
     inner.menu = render.menu;
     inner.menu_selected = render.menu_selected;
@@ -441,12 +538,28 @@ fn apply_with(
             .unwrap_or(false);
         let show = snap.engine_ready && (has_candidates || (snap.status.composing && has_preedit));
         if show {
-            window::show_candidate_window(&mut inner);
+            if presenter_requested {
+                // The host requires an owned popup in its own composition
+                // band. Keep layout/appearance/hit-testing here and publish
+                // pixels for TSF's minimal presenter window instead.
+                window::hide_window(inner.candidate_hwnd);
+                if let Some(frame) = window::render_candidate_frame(&mut inner) {
+                    if let Some(event) = inner.presenter.publish(frame) {
+                        inner.emit(event);
+                    }
+                }
+            } else {
+                window::show_candidate_window(&mut inner);
+            }
         } else {
             window::hide_window(inner.candidate_hwnd);
         }
     }
-    let hwnd = inner.candidate_hwnd.or(inner.menu_hwnd);
+    let hwnd = if presenter_requested && inner.menu.is_none() {
+        None
+    } else {
+        inner.candidate_hwnd.or(inner.menu_hwnd)
+    };
     // WM_PAINT borrows the same RefCell. Release our update borrow before
     // UpdateWindow sends it synchronously, otherwise paint is skipped and the
     // freshly shown window stays blank until an unrelated repaint.
@@ -661,6 +774,8 @@ fn main() {
             caret: None,
             caret_source: AnchorSource::Origin,
             anchor_policy: AnchorPolicy::default(),
+            presenter: PresenterPublisher::new(paths.clone()),
+            presenter_requested: false,
         })
     });
     let raw = Box::into_raw(Box::new(Rc::downgrade(&state)));
@@ -710,6 +825,21 @@ fn main() {
                     continue;
                 }
                 apply_preview(&state, *render, *appearance, dock);
+            }
+            Ok(HostCommand::PresenterPointer { x, y, button }) => {
+                let inner = state.borrow();
+                if inner.presenter_requested && inner.menu.is_none() {
+                    match button {
+                        PresenterPointerButton::Left => {
+                            if let Some(index) = inner.candidate_layout.hit(x, y) {
+                                inner.emit(HostEvent::CandidateClick { index });
+                            }
+                        }
+                        PresenterPointerButton::Right => {
+                            inner.emit(HostEvent::CandidateContext);
+                        }
+                    }
+                }
             }
             Ok(HostCommand::HideCandidate) => {
                 let inner = state.borrow();
