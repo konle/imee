@@ -14,6 +14,7 @@ pub mod config;
 #[cfg(windows)]
 pub mod context_menu;
 pub mod deploy;
+pub mod dictionaries;
 pub mod engine;
 pub mod error;
 pub mod fonts;

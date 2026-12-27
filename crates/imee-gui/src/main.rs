@@ -8,6 +8,7 @@ use imee_core::catalog::Catalog;
 use imee_core::client::{ensure_daemon, stop_daemon, try_ping};
 use imee_core::config::{AppPaths, Settings};
 use imee_core::deploy::{DeployOptions, DeployReport, deploy, load_report};
+use imee_core::dictionaries::{SchemaDictionaries, scan_schema_dictionaries};
 use imee_core::fonts as imee_fonts;
 use imee_core::github_auth::{
     GithubAuthStatus, has_saved_token, load_saved_token, remove_saved_token, save_pat,
@@ -29,6 +30,7 @@ use imee_core::voice_local::{
 };
 use imee_core::workspace::{SourceInspection, inspect_source};
 use rune::{Pixels, TextEdit};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -123,6 +125,7 @@ struct App {
     runtime: std::result::Result<RimeRuntime, String>,
     report: Option<DeployReport>,
     catalog: Option<Catalog>,
+    schema_dictionaries: BTreeMap<String, SchemaDictionaries>,
     enabled: Vec<String>,
     ping: Option<(u32, bool, String)>,
     live_menu: Option<MenuModel>,
@@ -253,6 +256,7 @@ impl App {
             runtime: Err("尚未检测".into()),
             report: None,
             catalog: None,
+            schema_dictionaries: BTreeMap::new(),
             enabled: Vec::new(),
             ping: None,
             live_menu: None,
@@ -343,6 +347,7 @@ impl App {
                 self.enabled.retain(|id| c.find(id).is_some());
             }
         }
+        self.refresh_schema_dictionaries();
         self.refresh_live_menu();
         self.tsf_registered = input_method_registered();
         let token_saved = has_saved_token(&self.paths);
@@ -354,6 +359,48 @@ impl App {
 
     fn refresh_live_menu(&mut self) {
         self.live_menu = self.fetch_live_menu();
+    }
+
+    fn refresh_schema_dictionaries(&mut self) {
+        self.schema_dictionaries.clear();
+        let root = PathBuf::from(self.path_text.trim().trim_matches('"'));
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        if !root.is_dir() {
+            return;
+        }
+        let cache = imee_core::dictionaries::extra_dict_cache_dir(&self.paths);
+        for schema in &catalog.schemas {
+            if let Ok(scan) = scan_schema_dictionaries(&root, &schema.id, &cache) {
+                if !scan.optional.is_empty() || !scan.core.is_empty() {
+                    self.schema_dictionaries.insert(schema.id.clone(), scan);
+                }
+            }
+        }
+    }
+
+    fn toggle_dictionary(&mut self, schema_id: &str, dictionary_id: &str) {
+        let Some(scan) = self.schema_dictionaries.get(schema_id) else {
+            return;
+        };
+        let mut selected = imee_core::dictionaries::selected_dictionary_ids(scan, &self.settings);
+        if let Some(position) = selected.iter().position(|id| id == dictionary_id) {
+            selected.remove(position);
+        } else if scan.optional.iter().any(|entry| entry.id == dictionary_id) {
+            selected.push(dictionary_id.to_string());
+        }
+        selected.retain(|id| scan.optional.iter().any(|entry| &entry.id == id));
+        selected.sort_by_key(|id| {
+            scan.optional
+                .iter()
+                .position(|entry| &entry.id == id)
+                .unwrap_or(usize::MAX)
+        });
+        self.settings
+            .enabled_dictionaries
+            .insert(schema_id.to_string(), selected);
+        self.menu_dirty = true;
     }
 
     fn ensure_menu_client(&mut self) -> bool {

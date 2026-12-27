@@ -1012,6 +1012,7 @@ fn library_path_changed(s: &mut App, _tx: &mut Tx) {
         s.need_inspect = false;
         s.inspection =
             inspect_source(&PathBuf::from(s.path_text.trim())).map_err(|error| error.to_string());
+        s.refresh_schema_dictionaries();
     } else {
         s.need_inspect = true;
     }
@@ -1022,6 +1023,7 @@ fn library_path_submitted(s: &mut App, _tx: &mut Tx) {
     s.need_inspect = false;
     s.inspection =
         inspect_source(&PathBuf::from(s.path_text.trim())).map_err(|error| error.to_string());
+    s.refresh_schema_dictionaries();
 }
 
 fn library_default_hint() -> String {
@@ -1250,7 +1252,7 @@ fn inspection_panel(info: &SourceInspection) -> El {
     for warning in &info.warnings {
         card_el = card_el.child(banner(warning, false, true));
     }
-    card_el.child(hint("词库保护：万象源目录只读；Imee 在独立数据目录生成工作副本、写入方案菜单补丁并编译。大型词典、OpenCC 与语法模型在同盘时优先硬链接，不复制也不改动源文件。"))
+    card_el.child(hint("词库保护：万象源目录只读；Imee 在独立数据目录生成工作副本、写入方案菜单补丁并编译。大型词典、OpenCC 与语法模型在同盘时优先硬链接，不复制也不改动源文件。可选附加词库（如物种、诗词）请在「方案与菜单」中按方案启用；部署时会下载到 Imee 缓存并转换，不修改源目录。"))
 }
 
 fn library_success_card(report: &DeployReport, live_menu: Option<&MenuModel>) -> El {
@@ -2366,6 +2368,113 @@ fn menus_page(s: &App) -> El {
             ));
         }
         list = list.child(schema_row);
+    }
+    if let Some(scan) = s.schema_dictionaries.get(&model.schema_id)
+        && !scan.optional.is_empty()
+    {
+        let selected_ids = imee_core::dictionaries::selected_dictionary_ids(scan, &s.settings);
+        let mut dictionaries = col()
+            .key("schema-dictionaries")
+            .w_full()
+            .gap(7.0)
+            .padding(12.0)
+            .radius(8.0)
+            .fill(bg())
+            .border(1.0, line())
+            .child(section("方案词库"))
+            .child(hint(format!(
+                "由「{}」的词典 import_tables 与官方附加词库目录扫描生成；核心词库保持启用。修改与方案启用一样，点击下方「应用方案并重启引擎」部署后生效。选择保存在 Imee 自己的 settings.json，万象词库更新不会覆盖。",
+                model.schema_name
+            )));
+        if !scan.core.is_empty() {
+            dictionaries = dictionaries.child(
+                text(format!(
+                    "核心词库：{}",
+                    scan.core
+                        .iter()
+                        .map(|entry| entry.label.clone())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                ))
+                .font(label_style(11.5, 450.0))
+                .color(muted())
+                .w_full()
+                .wrap(),
+            );
+        }
+        for entry in &scan.optional {
+            let selected = selected_ids.contains(&entry.id);
+            let can_toggle = !busy && (entry.available || entry.downloadable);
+            let schema_id = scan.schema_id.clone();
+            let dictionary_id = entry.id.clone();
+            let status = if selected {
+                if entry.available {
+                    "已启用"
+                } else {
+                    "已启用 · 部署时自动下载并转换"
+                }
+            } else if entry.available {
+                "可用"
+            } else if entry.downloadable {
+                "未下载 · 启用后自动下载"
+            } else {
+                "缺少词库文件"
+            };
+            let status_color = if selected {
+                accent()
+            } else if entry.available || entry.downloadable {
+                muted()
+            } else {
+                red()
+            };
+            let toggle_label = format!(
+                "{} {}",
+                if selected { "停用" } else { "启用" },
+                entry.label
+            );
+            dictionaries = dictionaries.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        compact_check(
+                            format!("dict-toggle-{}-{}", scan.schema_id, entry.id),
+                            toggle_label,
+                            selected,
+                        )
+                        .disabled(!can_toggle)
+                        .opacity(if can_toggle { 1.0 } else { 0.45 })
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.toggle_dictionary(&schema_id, &dictionary_id);
+                        }),
+                    )
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .child(
+                                text(entry.label.clone())
+                                    .font(label_style(12.5, 600.0))
+                                    .color(ink()),
+                            )
+                            .child(
+                                text(entry.table.clone())
+                                    .font(label_style(10.5, 400.0).mono())
+                                    .color(muted()),
+                            ),
+                    )
+                    .child(
+                        text(status)
+                            .font(label_style(11.0, 550.0))
+                            .color(status_color)
+                            .grow(1.0)
+                            .wrap(),
+                    ),
+            );
+        }
+        dictionaries = dictionaries.child(hint("Pro 方案的附加词库首次启用时，会从官方 rime-wanxiang-data 下载到 Imee 缓存并刷新辅助码；不会写入或修改万象源目录。"));
+        list = list.child(dictionaries);
     }
     if s.menu_dirty {
         list = list.child(

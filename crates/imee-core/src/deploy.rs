@@ -247,6 +247,11 @@ pub fn deploy(
             "至少需要启用一个有效的 Rime 方案。".into(),
         ));
     }
+    // Optional dictionary choices are persisted in Imee settings, never in the
+    // read-only Wanxiang source. Apply them to the fresh workspace mirror
+    // before librime compiles the dictionaries.
+    let _overlaid_dictionaries =
+        crate::dictionaries::apply_selected_dictionaries(paths, &paths.workspace, &enabled, settings)?;
     let patch = crate::catalog::write_rime_patch(
         &paths.workspace,
         &enabled,

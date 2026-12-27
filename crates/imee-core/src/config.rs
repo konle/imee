@@ -1,5 +1,6 @@
 use crate::error::{ImeeError, IoContext, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// User-editable settings. Stored as pretty JSON in `<home>/settings.json`.
@@ -14,6 +15,11 @@ pub struct Settings {
     pub shared_data_dir: Option<PathBuf>,
     /// Enabled schemas, in menu order. `None` means "inherit source default.yaml".
     pub enabled_schemas: Option<Vec<String>>,
+    /// Optional dictionaries enabled per schema, keyed by schema id. The values
+    /// are stable logical optional-dictionary ids such as `wuzhong`; the
+    /// schema's Pro/Lite/Base suffix is resolved at deploy time.
+    #[serde(default)]
+    pub enabled_dictionaries: BTreeMap<String, Vec<String>>,
     /// Candidate window palette: "ink" (warm paper), "midnight" (dark), "jade" (green).
     pub palette: String,
     /// Full appearance/theme contract. `None` keeps compatibility with 0.14.x
@@ -159,6 +165,7 @@ impl Default for Settings {
             shared_data_dir: None,
             enabled_schemas: None,
             palette: "ink".into(),
+            enabled_dictionaries: BTreeMap::new(),
             theme: Some(crate::appearance::ThemeSettings::default()),
             appearance: "light".into(),
             show_comments: true,
